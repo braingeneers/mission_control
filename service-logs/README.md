@@ -62,18 +62,31 @@ Every approved reader can access all configured sources. Keep credentials
 out of these settings. Configure opaque principal IDs only, without pasting
 any token into configuration or chat.
 
+For first-time setup, attach the running proxy to the isolated ingress network
+before starting the viewer. The new container's start event triggers normal
+nginx-proxy discovery.
+
 ```bash
 git pull --ff-only
 docker compose --profile service-logs pull service-logs service-logs-collector
-docker compose up -d --no-deps --pull never service-proxy
+docker compose --profile service-logs up --no-start --no-deps service-logs
+logs_container=$(docker compose --profile service-logs ps --all --quiet service-logs)
+logs_network=$(docker inspect \
+  --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+  "$logs_container")
+if [ "$(docker network inspect \
+  --format '{{range .Containers}}{{if eq .Name "service-proxy"}}attached{{end}}{{end}}' \
+  "$logs_network")" != attached ]; then
+  docker network connect --alias service-proxy "$logs_network" service-proxy
+fi
 docker compose --profile service-logs up -d --no-deps service-logs-collector service-logs
 ```
 
-The first rollout recreates the shared proxy to attach it to the isolated
-ingress network. This can briefly interrupt hosted ingress. For later
-application-only updates, pull and recreate just the two log components.
-Restarting either log component alone leaves source containers running.
-Use the same Compose project name as the source services.
+Compose declares the network for future proxy recreations. The live attachment
+preserves the current proxy container. A later `docker compose up` targeting
+the proxy can recreate it to adopt the updated Compose definition. For later
+log service updates, pull and recreate just the two log components. Use the same
+Compose project name as the source services.
 
 Verify HTTPS after certificate issuance. Check that an anonymous request is
 redirected to sign-in, an authenticated unlisted identity gets HTTP 403, and
