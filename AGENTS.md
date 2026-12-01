@@ -56,9 +56,10 @@
 ## Deployment Portability
 
 - Keep new service deployments reproducible from the checked-in Compose stack,
-  published images, and existing centrally managed configuration. Put non-sensitive
-  defaults in the owning repository or image and deliver private values through
-  the existing configuration or secret store.
+  published images, and existing centrally managed configuration. Prefer
+  packaging non-sensitive service defaults in images we maintain. Keep Compose
+  focused on deployment wiring and use the existing configuration or secret store
+  for private values.
 - Declare steady-state networks and service dependencies in Compose. Avoid
   required per-host `.env` edits, local policy files, daemon settings, cron jobs,
   and systemd units. Document one-time migration steps separately from fresh-host

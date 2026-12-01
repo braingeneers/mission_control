@@ -10,10 +10,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode
 
-from common import MAX_ENTRIES, SNAPSHOT_DIR, SNAPSHOT_MAX_BYTES, configured_services
+from common import (
+    MAX_ENTRIES,
+    READER_POLICY_FILE,
+    READER_POLICY_MAX_BYTES,
+    SERVICES,
+    SNAPSHOT_DIR,
+    SNAPSHOT_MAX_BYTES,
+    read_policy_json,
+    validate_readers,
+)
 
 DOCKER_SOCKET = "/var/run/docker.sock"
 DOCKER_API = "/v1.42"
+CENTRAL_READER_POLICY = Path("/secrets/service-logs-access/readers.json")
 MAX_RESPONSE = 2 * 1024 * 1024
 MAX_REPLICAS = 4
 MAX_MESSAGE = 2048
@@ -133,6 +143,39 @@ def read_logs(container):
     return entries, reduced
 
 
+def write_snapshot(name, contents):
+    with tempfile.NamedTemporaryFile(dir=SNAPSHOT_DIR, prefix=".snapshot-", delete=False) as staging:
+        try:
+            staging.write(contents)
+            staging.flush()
+            os.fchmod(staging.fileno(), 0o644)
+            os.replace(staging.name, SNAPSHOT_DIR / name)
+        finally:
+            Path(staging.name).unlink(missing_ok=True)
+
+
+def refresh_reader_policy():
+    projection = SNAPSHOT_DIR / READER_POLICY_FILE
+    try:
+        readers = validate_readers(read_policy_json(CENTRAL_READER_POLICY))
+        if any(readers.values()):
+            contents = json.dumps(
+                {"collected_at": time.time(), "readers": readers},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(contents) > READER_POLICY_MAX_BYTES:
+                raise ValueError("normalized reader policy exceeds size limit")
+            write_snapshot(READER_POLICY_FILE, contents)
+            return True
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        print("Could not publish the Service Logs reader policy", flush=True)
+    projection.unlink(missing_ok=True)
+    return False
+
+
 def publish(service, status, entries):
     records = []
     remaining = SNAPSHOT_MAX_BYTES - 256
@@ -144,14 +187,7 @@ def publish(service, status, entries):
             break
         records.append(record)
     metadata = json.dumps({"collected_at": time.time(), "status": status}).encode("ascii")
-    with tempfile.NamedTemporaryFile(dir=SNAPSHOT_DIR, prefix=".snapshot-", delete=False) as staging:
-        try:
-            staging.write(metadata[:-1] + b',"entries":[' + b",".join(records) + b"]}")
-            staging.flush()
-            os.fchmod(staging.fileno(), 0o644)
-            os.replace(staging.name, SNAPSHOT_DIR / f"{service}.json")
-        finally:
-            Path(staging.name).unlink(missing_ok=True)
+    write_snapshot(f"{service}.json", metadata[:-1] + b',"entries":[' + b",".join(records) + b"]}")
 
 
 def collect_service(service, containers):
@@ -182,20 +218,20 @@ def collect_service(service, containers):
 
 
 def main():
-    services = configured_services()
     project = os.environ["SERVICE_LOGS_PROJECT"]
     if not project:
         raise SystemExit("SERVICE_LOGS_PROJECT must be the active Compose project")
-    # Discard previous staging files and data for sources removed from the allowlist.
+    # Invalidate the old reader policy until it is reloaded. Discard interrupted
+    # writes and snapshots for services removed from the image's source list.
     for path in SNAPSHOT_DIR.iterdir():
-        if path.name.startswith(".snapshot-") or (path.suffix == ".json" and path.stem not in services):
+        if path.name.startswith(".snapshot-") or (path.suffix == ".json" and path.stem not in SERVICES):
             path.unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         while True:
             started = time.monotonic()
-            if services:
+            if refresh_reader_policy():
                 try:
-                    grouped = containers_by_service(project, services)
+                    grouped = containers_by_service(project, SERVICES)
                 except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
                     print("Could not list Compose containers", flush=True)
                 else:

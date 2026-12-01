@@ -3,7 +3,7 @@
 Use [the Service Logs viewer](https://service-logs.braingeneers.gi.ucsc.edu/)
 for interactive troubleshooting. Use the same origin's read-only HTTPS API
 for agent searches, after the operator enables the service and approves the
-reader. Authentication and token renewal follow
+reader in the central Service Logs policy. Authentication and token renewal follow
 [Access and Authentication](access-and-auth.md#local-https-api-diagnosis).
 Use an approved Braingeneers sign-in for the viewer and a standard service-account
 JWT with an approved subject for the API. A working lab credential can still

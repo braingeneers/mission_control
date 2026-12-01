@@ -906,7 +906,7 @@ services:
         max-file: "3"
 
   # Only the offline collector can reach Docker. The web service receives
-  # snapshots over a read-only volume and is reachable only from the edge proxy.
+  # snapshots and reader policy over a read-only volume behind the edge proxy.
   service-logs-collector:
     image: &service-logs-image braingeneers/service-logs:0.1.0@sha256:35ddc4020ee068856665b794d2e0335186ce896703df98aeb323c5d49d978d5b
     profiles: [service-logs]
@@ -919,7 +919,6 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       SERVICE_LOGS_PROJECT: "${COMPOSE_PROJECT_NAME}"
-      SERVICE_LOGS_SERVICES: &service-logs-sources "${SERVICE_LOGS_SERVICES:-}"
     volumes:
       - type: bind
         source: /var/run/docker.sock
@@ -928,6 +927,7 @@ services:
         bind:
           create_host_path: false
       - service-logs-snapshots:/snapshots
+      - secrets:/secrets:ro
     logging:
       driver: json-file
       options:
@@ -947,9 +947,6 @@ services:
       VIRTUAL_PORT: "8000"
       LETSENCRYPT_HOST: "service-logs.braingeneers.gi.ucsc.edu"
       LETSENCRYPT_EMAIL: "braingeneers-admins-group@ucsc.edu"
-      SERVICE_LOGS_SERVICES: *service-logs-sources
-      SERVICE_LOGS_READER_EMAILS: "${SERVICE_LOGS_READER_EMAILS:-}"
-      SERVICE_LOGS_READER_SUBJECTS: "${SERVICE_LOGS_READER_SUBJECTS:-}"
     networks:
       - service-logs-ingress
     volumes:
@@ -1232,7 +1229,7 @@ networks:
 # service-specific top-level volumes.
 volumes:
 
-  # One-way exchange for sensitive, disposable console snapshots.
+  # One-way exchange for console snapshots and the current reader policy.
   service-logs-snapshots:
     driver_opts:
       type: tmpfs

@@ -7,7 +7,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from common import MAX_ENTRIES, SNAPSHOT_DIR, SNAPSHOT_MAX_AGE, configured_services, csv_env
+from common import (
+    MAX_ENTRIES,
+    READER_POLICY_FILE,
+    SERVICES,
+    SNAPSHOT_DIR,
+    SNAPSHOT_MAX_AGE,
+    read_policy_json,
+    validate_readers,
+)
 
 STATIC = Path(__file__).with_name("static")
 ASSETS = {
@@ -27,6 +35,18 @@ def read_snapshot(service):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return {"collected_at": None, "status": "waiting", "entries": []}
+
+
+def active_readers():
+    try:
+        policy = read_policy_json(SNAPSHOT_DIR / READER_POLICY_FILE)
+        collected_at = policy["collected_at"]
+        now = time.time()
+        if now - SNAPSHOT_MAX_AGE <= collected_at <= now:
+            return validate_readers(policy["readers"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return {"emails": (), "subjects": ()}
 
 
 def describe(service, snapshot):
@@ -76,9 +96,6 @@ def search(snapshot, params):
 
 class LogServer(HTTPServer):
     def __init__(self, address, proxy_name="service-proxy"):
-        self.services = configured_services()
-        self.emails = {value.casefold() for value in csv_env("SERVICE_LOGS_READER_EMAILS")}
-        self.subjects = set(csv_env("SERVICE_LOGS_READER_SUBJECTS"))
         self.proxy_name = proxy_name
         super().__init__(address, Handler)
 
@@ -126,6 +143,15 @@ class Handler(BaseHTTPRequestHandler):
         identity = values[0]
         return (identity.casefold() if fold else identity) in readers
 
+    def can_read_logs(self):
+        if not self.server.from_proxy(self.client_address[0]):
+            return False
+        readers = active_readers()
+        return (
+            self.permitted("X-Email", readers["emails"], fold=True)
+            or self.permitted("X-User", readers["subjects"])
+        )
+
     def do_GET(self):
         if len(self.path) > 4096:
             self.send_json(414, {"error": "Request URI is too long"})
@@ -138,13 +164,7 @@ class Handler(BaseHTTPRequestHandler):
         if target.path == "/healthz":
             self.send_json(200, {"ok": True})
             return
-        if not (
-            self.server.from_proxy(self.client_address[0])
-            and (
-                self.permitted("X-Email", self.server.emails, fold=True)
-                or self.permitted("X-User", self.server.subjects)
-            )
-        ):
+        if not self.can_read_logs():
             message = "Your account does not have access to Mission Control console logs."
             if target.path.startswith("/api/"):
                 self.send_json(403, {"error": message})
@@ -156,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_content(200, (STATIC / name).read_bytes(), content_type)
         elif target.path == "/api/services":
             self.send_json(200, {"services": [
-                describe(service, read_snapshot(service)) for service in self.server.services
+                describe(service, read_snapshot(service)) for service in SERVICES
             ]})
         elif target.path == "/api/logs":
             self.get_logs(target.query)
@@ -176,7 +196,7 @@ class Handler(BaseHTTPRequestHandler):
             service = params.get("service")
             if not service:
                 raise ValueError("service is required")
-            if service not in self.server.services:
+            if service not in SERVICES:
                 self.send_json(404, {"error": "Unknown log service"})
                 return
             snapshot = read_snapshot(service)

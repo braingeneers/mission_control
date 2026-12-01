@@ -1,7 +1,7 @@
 # Mission Control service logs
 
 [Open the log viewer](https://service-logs.braingeneers.gi.ucsc.edu/) with your
-Braingeneers sign-in. Operators grant access to specific readers and services.
+Braingeneers sign-in. Operators grant access to the services selected in the image.
 Search the latest snapshot by literal text, time window, and Docker stream.
 The [agent reference](../skills/mission-control-services-management/references/service-logs.md)
 covers the read-only HTTP API.
@@ -9,7 +9,8 @@ covers the read-only HTTP API.
 ## Collection and access
 
 An offline collector queries the local Docker Engine for containers bearing
-the active Compose project's label and a selected service's label. It includes
+the active Compose project's label and a selected service's label. The image
+currently selects `workflows-backend` in [`common.py`](common.py). It includes
 stopped containers still present in Docker and skips Compose one-off jobs.
 Every 30 seconds it tries to refresh the latest 1,000 entries per service
 from up to four containers, newest first. Docker's logging driver and rotation
@@ -21,9 +22,13 @@ unavailable collection.
 
 Only the collector mounts the Docker socket. A read-only socket bind still
 confers Docker daemon privileges, so the collector runs without a network or
-listener and accepts no user input. It writes each snapshot atomically to a
-dedicated, bounded tmpfs volume. The unprivileged web container mounts it
-read-only. The viewer has a separate internal network shared only with
+listener and accepts no user input. The collector reads the approved readers
+from the central policy and writes only their validated email and subject lists
+to the same bounded tmpfs volume as the log snapshots. The unprivileged web
+container mounts it read-only and checks policy freshness on every request.
+An absent, empty, invalid, or stale policy denies access. Collection pauses
+when the collector cannot publish a valid policy with readers.
+The viewer has a separate internal network shared only with
 `service-proxy`. It checks the source address of the proxy connection before
 accepting the identity headers set by the shared OAuth route. The web container
 has no Docker socket, credentials, or published port.
@@ -46,21 +51,40 @@ Build from a clean commit. Use a new version tag for each release and update
 the shared Compose pin with the published digest. Both processes run from the
 same image.
 
+## Manage reader access
+
+The operator manages `readers.json` in the `service-logs-access` Kubernetes
+Secret in the Braingeneers namespace. Use the existing
+[`secret-fetcher` mechanism](../skills/mission-control-services-management/references/secrets.md).
+The same policy applies on every host using that namespace.
+
+```json
+{
+  "emails": ["reader@example.edu"],
+  "subjects": ["approved-client-id@clients"]
+}
+```
+
+Use the email reported by the institutional sign-in and the JWT subject
+reported by the proxy in `X-User`. Email matches are case-insensitive and
+subject matches are exact. Approve a shared subject only if every holder
+should have access. Every reader can access all selected sources. Each list
+may be empty and accepts up to 100 identities. The policy contains identity
+strings only.
+
+After creating or updating the Secret, recreate `secret-fetcher` on the
+server to materialize it. The collector publishes changes on its next cycle
+without recreating the log containers. To revoke all access, apply
+`{"emails":[],"subjects":[]}` and refresh the fetcher. The shared fetcher can
+retain previously materialized keys, so revocation requires publishing the
+new policy and verifying that it took effect. If a refresh fails, stop
+`service-logs` when immediate revocation is needed.
+
 ## Enable or update on the server
 
-The `service-logs` Compose profile is opt-in. In the operator-managed Compose
-environment (for example, the server's local `.env`), set the following.
-
-| Variable | Value |
-| --- | --- |
-| `SERVICE_LOGS_SERVICES` | Comma-separated Compose service keys, up to 12. Start with one reviewed source such as `workflows-backend`. |
-| `SERVICE_LOGS_READER_EMAILS` | Comma-separated exact institutional email addresses of approved browser users, matched case-insensitively. |
-| `SERVICE_LOGS_READER_SUBJECTS` | Comma-separated exact opaque IDs from the proxy's `X-User` for approved service accounts. OAuth2 Proxy uses the token's subject for the standard client-credentials JWT. Approve a shared subject only if every holder should have the same log access. |
-
-Empty source and reader lists enable no collection and grant no access.
-Every approved reader can access all configured sources. Keep credentials
-out of these settings. Configure opaque principal IDs only, without pasting
-any token into configuration or chat.
+The `service-logs` Compose profile is opt-in. Set up the central reader
+policy before enabling the profile. Carry any grants from the previous
+release into the central policy before upgrading.
 
 For first-time setup, attach the running proxy to the isolated ingress network
 before starting the viewer. The new container's start event triggers normal
@@ -84,8 +108,9 @@ docker compose --profile service-logs up -d --no-deps service-logs-collector ser
 
 Compose declares the network for future proxy recreations. The live attachment
 preserves the current proxy container. A later `docker compose up` targeting
-the proxy can recreate it to adopt the updated Compose definition. For later
-log service updates, pull and recreate just the two log components. Use the same
+the proxy can recreate it to adopt the updated Compose definition. A fresh
+stack started with the profile attaches the proxy through Compose. For later
+log service updates, pull and recreate the two log components. Use the same
 Compose project name as the source services.
 
 Verify HTTPS after certificate issuance. Check that an anonymous request is
@@ -93,6 +118,7 @@ redirected to sign-in, an authenticated unlisted identity gets HTTP 403, and
 an approved browser and approved service-account JWT can list and search an
 enabled service. Compare a recent harmless line with `docker compose logs`
 on the host. The viewer container's health check covers HTTP availability.
-Use the per-service snapshot timestamp and status to verify collection.
+Use an approved request and the per-service snapshot timestamp and status to
+verify policy delivery and collection.
 Stop both log components to disable the service. The snapshots are discarded
 when their tmpfs volume is unmounted.
