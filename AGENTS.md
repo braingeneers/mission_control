@@ -53,6 +53,18 @@
 
 - Use `trash` instead of `rm`.
 
+## Deployment Portability
+
+- Keep new service deployments reproducible from the checked-in Compose stack,
+  published images, and existing centrally managed configuration. Put non-sensitive
+  defaults in the owning repository or image and deliver private values through
+  the existing configuration or secret store.
+- Declare steady-state networks and service dependencies in Compose. Avoid
+  required per-host `.env` edits, local policy files, daemon settings, cron jobs,
+  and systemd units. Document one-time migration steps separately from fresh-host
+  setup. Explain any new host prerequisite and its portability tradeoff before
+  adopting it.
+
 ## Service Operations
 
 - Data Explorer `20261015-40ceaf2f7e9e` includes the recovery layout fix and
