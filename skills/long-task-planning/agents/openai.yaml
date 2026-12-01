@@ -1,0 +1,6 @@
+interface:
+  display_name: "Long Task Planning"
+  short_description: "Plan and resume long tasks with managed goals"
+
+policy:
+  allow_implicit_invocation: true
