@@ -5,6 +5,7 @@ SERVICE_LOGS_SERVICES=uploader,data-explorer SERVICE_LOGS_READER_EMAILS=reader@e
     docker compose --profile service-logs -p service-logs-contract config --format json |
     python3 -c '
 import json
+import re
 import sys
 
 config = json.load(sys.stdin)
@@ -12,7 +13,7 @@ services = config["services"]
 web = services["service-logs"]
 collector = services["service-logs-collector"]
 assert web["image"] == collector["image"]
-assert web["image"].startswith("braingeneers/service-logs:")
+assert re.fullmatch(r"braingeneers/service-logs:[\w.-]+@sha256:[0-9a-f]{64}", web["image"])
 assert "build" not in web and "build" not in collector
 assert web["profiles"] == collector["profiles"] == ["service-logs"]
 assert web["environment"]["SERVICE_LOGS_SERVICES"] == collector["environment"]["SERVICE_LOGS_SERVICES"]

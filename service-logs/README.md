@@ -43,7 +43,8 @@ make service-logs-push
 ```
 
 Build from a clean commit. Use a new version tag for each release and update
-the shared image pin in Compose. Both processes run from the same image.
+the shared Compose pin with the published digest. Both processes run from the
+same image.
 
 ## Enable or update on the server
 
@@ -64,7 +65,7 @@ any token into configuration or chat.
 ```bash
 git pull --ff-only
 docker compose --profile service-logs pull service-logs service-logs-collector
-docker compose up -d --no-deps service-proxy
+docker compose up -d --no-deps --pull never service-proxy
 docker compose --profile service-logs up -d --no-deps service-logs-collector service-logs
 ```
 
