@@ -7,15 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from common import (
-    MAX_ENTRIES,
-    READER_POLICY_FILE,
-    SERVICES,
-    SNAPSHOT_DIR,
-    SNAPSHOT_MAX_AGE,
-    read_policy_json,
-    validate_readers,
-)
+from common import MAX_ENTRIES, SERVICES, SNAPSHOT_DIR, SNAPSHOT_MAX_AGE
 
 STATIC = Path(__file__).with_name("static")
 ASSETS = {
@@ -35,18 +27,6 @@ def read_snapshot(service):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return {"collected_at": None, "status": "waiting", "entries": []}
-
-
-def active_readers():
-    try:
-        policy = read_policy_json(SNAPSHOT_DIR / READER_POLICY_FILE)
-        collected_at = policy["collected_at"]
-        now = time.time()
-        if now - SNAPSHOT_MAX_AGE <= collected_at <= now:
-            return validate_readers(policy["readers"])
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        pass
-    return {"emails": (), "subjects": ()}
 
 
 def describe(service, snapshot):
@@ -136,22 +116,6 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, data):
         self.send_content(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json")
 
-    def permitted(self, header, readers, *, fold=False):
-        values = self.headers.get_all(header, [])
-        if len(values) != 1:
-            return False
-        identity = values[0]
-        return (identity.casefold() if fold else identity) in readers
-
-    def can_read_logs(self):
-        if not self.server.from_proxy(self.client_address[0]):
-            return False
-        readers = active_readers()
-        return (
-            self.permitted("X-Email", readers["emails"], fold=True)
-            or self.permitted("X-User", readers["subjects"])
-        )
-
     def do_GET(self):
         if len(self.path) > 4096:
             self.send_json(414, {"error": "Request URI is too long"})
@@ -164,8 +128,8 @@ class Handler(BaseHTTPRequestHandler):
         if target.path == "/healthz":
             self.send_json(200, {"ok": True})
             return
-        if not self.can_read_logs():
-            message = "Your account does not have access to Mission Control console logs."
+        if not self.server.from_proxy(self.client_address[0]):
+            message = "Service Logs requests must come through the Mission Control proxy."
             if target.path.startswith("/api/"):
                 self.send_json(403, {"error": message})
             else:

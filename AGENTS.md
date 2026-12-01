@@ -68,6 +68,12 @@
 
 ## Service Operations
 
+- Shared CILogon/Auth0 proxy authentication grants access to ordinary private
+  Mission Control services, including Service Logs. The same policy covers
+  standard service-account JWTs accepted by the proxy. Add a per-service
+  allowlist or group check only when the service has an explicit separate
+  access requirement. Preserve the shared authentication boundary.
+
 - Data Explorer `20261015-40ceaf2f7e9e` includes the recovery layout fix and
   checks recorded status after an uncertain approval response without replaying
   approval. No migration is added. Recreate only `data-explorer`, then verify

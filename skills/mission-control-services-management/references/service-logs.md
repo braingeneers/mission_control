@@ -2,18 +2,15 @@
 
 Use [the Service Logs viewer](https://service-logs.braingeneers.gi.ucsc.edu/)
 for interactive troubleshooting. Use the same origin's read-only HTTPS API
-for agent searches, after the operator enables the service and approves the
-reader in the central Service Logs policy. Authentication and token renewal follow
-[Access and Authentication](access-and-auth.md#local-https-api-diagnosis).
-Use an approved Braingeneers sign-in for the viewer and a standard service-account
-JWT with an approved subject for the API. A working lab credential can still
-get HTTP 403 when its identity lacks log access. Ask the operator for access
-rather than renewing a valid credential or falling back to host SSH.
+for agent searches after the operator enables the service. Use the standard
+CILogon/Auth0 sign-in for the viewer and a standard service-account JWT for
+the API. Shared proxy authentication grants access. Authentication and token
+renewal follow [Access and Authentication](access-and-auth.md#local-https-api-diagnosis).
 
 ## API
 
 Use TLS verification and disable redirect following when sending the bearer
-token. Start with `GET /api/services` for the allowed Compose service names,
+token. Start with `GET /api/services` for the collected Compose service names,
 collection status, snapshot timestamps, and retained-entry counts. Search
 one of those names via `GET /api/logs` with the following query parameters.
 

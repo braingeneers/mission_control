@@ -83,9 +83,9 @@ docker compose ps
 ## Search service console logs
 
 The opt-in [Service Logs viewer](https://service-logs.braingeneers.gi.ucsc.edu/)
-and read-only API let approved readers search recent console output from
-selected Compose services. See [service-logs/README.md](service-logs/README.md)
-for operator setup and the agent API reference.
+and read-only API let callers authenticated by the shared proxy search recent
+console output from selected Compose services.
+See [operator setup and API guidance](service-logs/README.md).
 
 ## Docker maintenance
 
@@ -800,8 +800,11 @@ This section describes the automatic service discovery, automatic SSL certificat
 We use a reverse proxy (service-proxy) which terminates SSL, maintains certificates automatically, checks user and service-account authentication, 
 and provides a secure front end to all our web-services.
 The service-proxy auto discovers docker based web-services in our environment based on a few simple environment variables set by the service.
-Nothing needs to be updated or changed when a new service is brought online. SSL, DNS, authentication, and network security are all provided and managed automatically.
-By default, virtual hosts inherit browser authentication from `service-proxy/default`; a host-specific file under
+Ordinary private web services inherit authentication from `service-proxy/default`.
+Anyone authenticated by the shared CILogon/Auth0 proxy can use these services,
+including callers with a standard service-account JWT the proxy accepts.
+Add service-specific authorization only when the service has a separate
+access rule. A host-specific file under
 [`service-proxy/`](/home/davidparks21/myprojects/Braingeneers/mission_control/service-proxy) can override that behavior for intentionally public services such as
 [`spikelab.braingeneers.gi.ucsc.edu`](/home/davidparks21/myprojects/Braingeneers/mission_control/service-proxy/spikelab.braingeneers.gi.ucsc.edu). Because `service-proxy`
 bind-mounts each host override explicitly in [`docker-compose.yaml`](/home/davidparks21/myprojects/Braingeneers/mission_control/docker-compose.yaml:124), adding a new host override also requires adding the matching volume mount there.

@@ -20,12 +20,17 @@ normally remains `private-web` because `oauth2-proxy` validates that token.
 
 ## Private Web
 
+Shared CILogon/Auth0 proxy authentication grants access to ordinary private
+services, including Service Logs. Standard service-account JWTs accepted by
+the proxy have the same access. Add application-specific authorization when
+the service has an explicit separate access rule.
+
 Expected Compose wiring:
 
 - Registry-published `image:` and internal `expose:` port.
 - `VIRTUAL_HOST`, `VIRTUAL_PORT`, `LETSENCRYPT_HOST`, and
   `LETSENCRYPT_EMAIL` in dictionary-form `environment:`.
-- Membership in `braingeneers-net`.
+- A network shared with `service-proxy`, usually `braingeneers-net`.
 - Default authentication inherited from `service-proxy/default`.
 
 The protected proxy may supply these application-facing headers:

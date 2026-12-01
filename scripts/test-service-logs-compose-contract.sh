@@ -31,7 +31,6 @@ assert [(v["source"], v["target"], v.get("read_only")) for v in web["volumes"]] 
 assert {(v["source"], v["target"], v.get("read_only", False)) for v in collector["volumes"]} == {
     ("/var/run/docker.sock", "/var/run/docker.sock", True),
     ("service-logs-snapshots", "/snapshots", False),
-    ("secrets", "/secrets", True),
 }
 assert config["volumes"]["service-logs-snapshots"]["driver_opts"]["type"] == "tmpfs"
 print("Service logs collection, storage, and authenticated ingress wiring passed")

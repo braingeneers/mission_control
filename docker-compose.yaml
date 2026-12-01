@@ -906,7 +906,7 @@ services:
         max-file: "3"
 
   # Only the offline collector can reach Docker. The web service receives
-  # snapshots and reader policy over a read-only volume behind the edge proxy.
+  # snapshots over a read-only volume behind the authenticated edge proxy.
   service-logs-collector:
     image: &service-logs-image braingeneers/service-logs:0.2.0@sha256:cdadacc4af4219e82d40e22d192a89358aa1a4de4af5933e8d58fa7b36c37898
     profiles: [service-logs]
@@ -927,7 +927,6 @@ services:
         bind:
           create_host_path: false
       - service-logs-snapshots:/snapshots
-      - secrets:/secrets:ro
     logging:
       driver: json-file
       options:
@@ -1229,7 +1228,7 @@ networks:
 # service-specific top-level volumes.
 volumes:
 
-  # One-way exchange for console snapshots and the current reader policy.
+  # One-way exchange for sensitive, disposable console snapshots.
   service-logs-snapshots:
     driver_opts:
       type: tmpfs
