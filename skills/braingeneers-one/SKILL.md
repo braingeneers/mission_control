@@ -124,6 +124,15 @@ contracts, after deciding whether documentation alone answers the question.
 | Map or refresh a code repository's `.code-summaries/` navigation index before reading its source | `summarize-codebase` |
 | Trace a manuscript figure, caption, number, or paragraph to its builder, data, and render; keep paper figures in sync with code | `paper-map` |
 | Style, check, or assemble publication figures (legends, whitespace, role-based text sizes, the Styler) | `figure-style` |
+| Plan, execute, or resume a long task with durable phase plans and handoffs, when the user requests or confirms this approach | `long-task-planning` |
+
+If the user explicitly asks for long-task planning, use `long-task-planning`.
+Otherwise, offer it only when the agent's work clearly needs multiple context
+windows or will need to resume in a later session. Ask whether the user wants
+durable phase plans and handoffs, and wait for confirmation before installing
+or using the specialist. Continue in-scope work with ordinary planning while
+waiting for an answer or if the user declines. Use the relevant Workflows or
+NRP monitoring guidance when the long wait is for an external job.
 
 For Workflows portal runs, including Recipes that run on NRP, start with
 `workflow-authoring` and use its bundled run waiter for monitoring. Nextflow
