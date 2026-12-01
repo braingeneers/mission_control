@@ -72,9 +72,22 @@ should have access. Every reader can access all selected sources. Each list
 may be empty and accepts up to 100 identities. The policy contains identity
 strings only.
 
-After creating or updating the Secret, recreate `secret-fetcher` on the
-server to materialize it. The collector publishes changes on its next cycle
-without recreating the log containers. To revoke all access, apply
+From an authorized Kubernetes workstation, apply a private `readers.json` file.
+
+```bash
+kubectl --namespace braingeneers create secret generic service-logs-access \
+  --from-file=readers.json=./readers.json --dry-run=client -o yaml |
+  kubectl --namespace braingeneers apply -f -
+```
+
+On the Mission Control server, refresh the existing fetcher.
+
+```bash
+docker compose up -d --no-deps --force-recreate secret-fetcher
+```
+
+The collector publishes changes on its next cycle without recreating the log
+containers. To revoke all access, apply
 `{"emails":[],"subjects":[]}` and refresh the fetcher. The shared fetcher can
 retain previously materialized keys, so revocation requires publishing the
 new policy and verifying that it took effect. If a refresh fails, stop
