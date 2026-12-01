@@ -1,6 +1,6 @@
 ---
 name: mission-control-services-management
-description: Use Braingeneers notification-service to find/read Slack conversations and send messages or email; design, deploy, operate, or diagnose services managed by mission_control on braingeneers.gi.ucsc.edu. Use for protected HTTPS APIs, Compose wiring, proxy authentication, shared infrastructure, secrets, packaging, and targeted production operations. Do not use for ordinary application development that does not involve these service contracts.
+description: Search Mission Control service console logs; use Braingeneers notification-service to find/read Slack conversations and send messages or email; design, deploy, operate, or diagnose services managed by mission_control on braingeneers.gi.ucsc.edu. Use for protected HTTPS APIs, Compose wiring, proxy authentication, shared infrastructure, secrets, packaging, and targeted production operations. Do not use for ordinary application development that does not involve these service contracts.
 ---
 
 # Mission Control Services Management
@@ -42,6 +42,10 @@ Classify what the user needs before selecting tools or deployment topology:
   missing or expired, guide institutional login using the bundled helper,
   verify access, then resume the requested task. Do not leave the user with
   “token missing” or ask them to paste credentials into chat.
+- **Mission Control console logs:** use the read-only HTTPS search API for
+  investigation and the signed-in viewer for interactive review. Read
+  [references/service-logs.md](references/service-logs.md) for reader access,
+  the search contract, and coverage. Use Workflows run logs for NRP tasks.
 - **Slack conversations or notifications:** use `notification-service` to discover
   bot-joined conversations, read history/replies, and send requested messages or
   email. Read [references/notifications.md](references/notifications.md) and reuse

@@ -8,6 +8,8 @@ REPLICATED_VOLUME_BACKUP_IMAGE ?= braingeneers/replicated-volume-backup
 REPLICATED_VOLUME_BACKUP_TAG ?= $(IMAGE_DATE)-$(IMAGE_SHA)
 DOCKER_MAINTENANCE_IMAGE ?= braingeneers/docker-maintenance
 DOCKER_MAINTENANCE_TAG ?= $(IMAGE_DATE)-$(IMAGE_SHA)
+SERVICE_LOGS_IMAGE ?= braingeneers/service-logs
+SERVICE_LOGS_TAG ?= 0.1.0
 DATA_LIFECYCLE_IMAGE ?= braingeneers/data-lifecycle
 DATA_LIFECYCLE_VERSION ?= $(shell cat data-lifecycle/VERSION)
 DATA_LIFECYCLE_TAG ?= v$(DATA_LIFECYCLE_VERSION)
@@ -29,6 +31,7 @@ DATA_LIFECYCLE_STAGE4_POC_DESTINATION_URL ?= $(DATA_LIFECYCLE_STAGE4_POC_DESTINA
 .PHONY: help test compose-validate service-proxy-test notification-service-compose-test data-explorer-compose-test uploader-compose-test uploader-deployment-verifier-test workflows-compose-test replicated-volume-backup-compose-test verify-uploader-deployment sql-db-build sql-db-push sql-db-shell sql-db-test-backup replicated-volume-backup-build replicated-volume-backup-push replicated-volume-backup-shell replicated-volume-backup-test data-lifecycle-build data-lifecycle-test data-lifecycle-push data-lifecycle-shell data-lifecycle-run-local data-lifecycle-stage4-upload-repro
 .PHONY: docker-maintenance-build docker-maintenance-test docker-maintenance-push docker-maintenance-shell docker-maintenance-compose-test
 .PHONY: lit-map-compose-test
+.PHONY: service-logs-test service-logs-compose-test service-logs-build service-logs-push
 
 help:
 	@printf '%s\n' \
@@ -54,6 +57,9 @@ help:
 		'  make docker-maintenance-build' \
 		'  make docker-maintenance-test' \
 		'  make docker-maintenance-push' \
+		'  make service-logs-test' \
+		'  make service-logs-build' \
+		'  make service-logs-push' \
 		'  make docker-maintenance-shell' \
 		'  make docker-maintenance-compose-test' \
 		'  make data-lifecycle-build' \
@@ -66,7 +72,20 @@ help:
 compose-validate:
 	docker compose -f docker-compose.yaml config -q
 
-test: compose-validate service-proxy-test notification-service-compose-test data-explorer-compose-test uploader-compose-test uploader-deployment-verifier-test workflows-compose-test replicated-volume-backup-compose-test docker-maintenance-compose-test lit-map-compose-test
+test: compose-validate service-proxy-test notification-service-compose-test data-explorer-compose-test uploader-compose-test uploader-deployment-verifier-test workflows-compose-test replicated-volume-backup-compose-test docker-maintenance-compose-test lit-map-compose-test service-logs-test service-logs-compose-test
+
+service-logs-test:
+	python3 -m unittest discover -s service-logs -v
+
+service-logs-compose-test:
+	./scripts/test-service-logs-compose-contract.sh
+
+service-logs-build:
+	docker build --build-arg SOURCE_REVISION=$$(git rev-parse HEAD) \
+		-t $(SERVICE_LOGS_IMAGE):$(SERVICE_LOGS_TAG) service-logs
+
+service-logs-push:
+	docker push $(SERVICE_LOGS_IMAGE):$(SERVICE_LOGS_TAG)
 
 lit-map-compose-test:
 	./scripts/test-lit-map-compose-contract.sh

@@ -141,6 +141,7 @@ services:
       - ./service-proxy/lit-map.braingeneers.gi.ucsc.edu_location:/etc/nginx/vhost.d/lit-map.braingeneers.gi.ucsc.edu_location:ro
     networks:
       - braingeneers-net
+      - service-logs-ingress
 
   # The oauth2_proxy container is used to authenticate users to cilogon.org before they can access braingeneers services.
   oauth2-proxy:
@@ -904,6 +905,61 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # Only the offline collector can reach Docker. The web service receives
+  # snapshots over a read-only volume and is reachable only from the edge proxy.
+  service-logs-collector:
+    image: &service-logs-image braingeneers/service-logs:0.1.0
+    profiles: [service-logs]
+    restart: unless-stopped
+    command: ["collect.py"]
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      SERVICE_LOGS_PROJECT: "${COMPOSE_PROJECT_NAME}"
+      SERVICE_LOGS_SERVICES: &service-logs-sources "${SERVICE_LOGS_SERVICES:-}"
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - service-logs-snapshots:/snapshots
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  service-logs:
+    image: *service-logs-image
+    profiles: [service-logs]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    expose: ["8000"]
+    environment:
+      VIRTUAL_HOST: "service-logs.braingeneers.gi.ucsc.edu"
+      VIRTUAL_PORT: "8000"
+      LETSENCRYPT_HOST: "service-logs.braingeneers.gi.ucsc.edu"
+      LETSENCRYPT_EMAIL: "braingeneers-admins-group@ucsc.edu"
+      SERVICE_LOGS_SERVICES: *service-logs-sources
+      SERVICE_LOGS_READER_EMAILS: "${SERVICE_LOGS_READER_EMAILS:-}"
+      SERVICE_LOGS_READER_SUBJECTS: "${SERVICE_LOGS_READER_SUBJECTS:-}"
+    networks:
+      - service-logs-ingress
+    volumes:
+      - service-logs-snapshots:/snapshots:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
   # Data Explorer dataset browser
   data-explorer:
     image: braingeneers/data-explorer:20261201-f6c1ebe63ff1
@@ -1168,11 +1224,20 @@ services:
 networks:
   braingeneers-net:
     driver: bridge
+  service-logs-ingress:
+    internal: true
 
 # Volumes are persisted on the host machine. New services should use shared
 # service-scoped directories under local or replicated instead of creating
 # service-specific top-level volumes.
 volumes:
+
+  # One-way exchange for sensitive, disposable console snapshots.
+  service-logs-snapshots:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=16m,mode=0755
 
   # A shared volume for secrets only in-memory for security this is populated by the secret-fetcher service
   secrets:

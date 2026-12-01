@@ -80,6 +80,13 @@ docker compose logs my-service
 docker compose ps
 ```
 
+## Search service console logs
+
+The opt-in [Service Logs viewer](https://service-logs.braingeneers.gi.ucsc.edu/)
+and read-only API let approved readers search recent console output from
+selected Compose services. See [service-logs/README.md](service-logs/README.md)
+for operator setup and the agent API reference.
+
 ## Docker maintenance
 
 The independent `docker-maintenance` service removes unused images created more

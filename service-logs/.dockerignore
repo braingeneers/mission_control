@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!common.py
+!collect.py
+!web.py
+!static/
+!static/**
