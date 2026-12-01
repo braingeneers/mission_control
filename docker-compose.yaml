@@ -908,7 +908,7 @@ services:
   # Only the offline collector can reach Docker. The web service receives
   # snapshots over a read-only volume behind the authenticated edge proxy.
   service-logs-collector:
-    image: &service-logs-image braingeneers/service-logs:0.2.0@sha256:cdadacc4af4219e82d40e22d192a89358aa1a4de4af5933e8d58fa7b36c37898
+    image: &service-logs-image braingeneers/service-logs:0.3.0@sha256:e4499443b7f41e1c98563ed50414ee238afe19b138076b24e4dc9019936779be
     profiles: [service-logs]
     restart: unless-stopped
     command: ["collect.py"]
