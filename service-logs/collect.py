@@ -233,6 +233,7 @@ def main():
     for path in SNAPSHOT_DIR.glob(".snapshot-*"):
         if path.suffix != ".json":
             path.unlink(missing_ok=True)
+    print(f"Service Logs collector started for Compose project {project} (refresh every {INTERVAL}s)", flush=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         while True:
             started = time.monotonic()

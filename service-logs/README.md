@@ -4,7 +4,9 @@
 Braingeneers sign-in. A standard service-account JWT also works with the API.
 Search by literal text, time window, and Docker stream. The console displays
 logs in chronological order, with highlights and optional surrounding lines
-for search matches. Use **Wrap lines** for long output.
+for search matches. Use **Wrap lines** for long output. Copy the page URL to
+share the selected service, applied filters, and console display settings.
+Shared URLs include any applied search text.
 The [agent reference](../skills/mission-control-services-management/references/service-logs.md)
 covers the read-only HTTP API.
 
@@ -76,7 +78,8 @@ preserves the current proxy container. A later `docker compose up` targeting
 the proxy can recreate it to adopt the updated Compose definition. A fresh
 stack started with the profile attaches the proxy through Compose. For later
 log service updates, pull and recreate the two log components. Use the same
-Compose project name as the source services.
+Compose project name as the source services. Both containers print a startup
+message to their Docker console logs.
 
 Verify HTTPS after certificate issuance. Check that an anonymous request is
 redirected to sign-in and that a signed-in browser and a standard service-account

@@ -242,4 +242,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     with LogServer(("0.0.0.0", 8000)) as server:
+        print(f"Service Logs viewer listening on port {server.server_port}", flush=True)
         server.serve_forever()

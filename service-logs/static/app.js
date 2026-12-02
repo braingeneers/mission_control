@@ -6,11 +6,53 @@ const status = document.querySelector("#status");
 const searchButton = document.querySelector("#search");
 const refresh = document.querySelector("#refresh");
 const query = form.elements.q;
+const timeWindow = form.elements.minutes;
+const stream = form.elements.stream;
 const showContext = document.querySelector("#context");
 const wrap = document.querySelector("#wrap");
 const rowKeys = new WeakMap();
+let catalog;
 let request;
 let displayedQuery;
+
+function readView() {
+  const encoded = new URLSearchParams(location.search).get("view");
+  if (encoded && /^[A-Za-z0-9_-]{1,4096}$/.test(encoded)) {
+    try {
+      return new URLSearchParams(atob(encoded.replaceAll("-", "+").replaceAll("_", "/")));
+    } catch {
+      // A damaged link opens the default view.
+    }
+  }
+  return new URLSearchParams();
+}
+
+function saveView(params, replace = false) {
+  // A single URL-safe value survives the proxy's nested sign-in return URL.
+  const encoded = btoa(params.toString()).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const url = new URL(location.href);
+  url.search = `?view=${encoded}`;
+  if (url.search === location.search) return;
+  if (replace) history.replaceState(null, "", url);
+  else history.pushState(null, "", url);
+}
+
+function updateContextControl() {
+  showContext.disabled = !query.value;
+  if (showContext.disabled) showContext.checked = false;
+}
+
+function restoreControls(view) {
+  query.value = (view.get("q") || "").slice(0, query.maxLength);
+  for (const field of [timeWindow, stream]) {
+    field.value = view.get(field.name) || "";
+    if (field.selectedIndex < 0) field.value = "";
+  }
+  showContext.checked = view.get("context") === "3";
+  updateContextControl();
+  wrap.checked = view.get("wrap") !== "0";
+  results.classList.toggle("no-wrap", !wrap.checked);
+}
 
 function showStatus(message, tone = "") {
   status.textContent = message;
@@ -130,16 +172,26 @@ function renderRows(rows, highlights = [], preserveScroll = false) {
   }
 }
 
-async function searchLogs() {
+async function searchLogs({ replace = false } = {}) {
+  if (!service.value) return;
   request?.abort();
   const current = new AbortController();
   request = current;
-  const params = new URLSearchParams(new FormData(form));
+  const view = new URLSearchParams(new FormData(form));
   for (const name of ["q", "minutes", "stream"]) {
-    if (!params.get(name)) params.delete(name);
+    if (!view.get(name)) view.delete(name);
   }
+  if (view.has("q") && showContext.checked) view.set("context", "3");
+  if (!wrap.checked) view.set("wrap", "0");
+  saveView(view, replace);
+  if (service.selectedOptions[0].dataset.unavailable) {
+    renderRows([]);
+    showStatus(`Logs for ${service.value} are unavailable. Try Refresh shortly.`, "warning");
+    return;
+  }
+  const params = new URLSearchParams(view);
+  params.delete("wrap");
   params.set("limit", "1000");
-  if (params.has("q") && showContext.checked) params.set("context", "3");
   const search = params.toString();
   const preserveScroll = search === displayedQuery;
   showStatus("Loading logs…");
@@ -177,39 +229,51 @@ form.addEventListener("submit", event => {
   event.preventDefault();
   searchLogs();
 });
-service.addEventListener("change", () => form.requestSubmit());
-refresh.addEventListener("click", loadServices);
-query.addEventListener("input", () => {
-  showContext.disabled = !query.value;
-  if (showContext.disabled) showContext.checked = false;
-});
-showContext.addEventListener("change", () => form.requestSubmit());
+for (const control of [service, timeWindow, stream, showContext]) {
+  control.addEventListener("change", () => form.requestSubmit());
+}
+refresh.addEventListener("click", () => loadServices());
+query.addEventListener("input", updateContextControl);
 wrap.addEventListener("change", () => {
   const anchor = scrollAnchor();
   results.classList.toggle("no-wrap", !wrap.checked);
   if (!results.hidden) restoreScroll(anchor);
+  const view = readView();
+  if (wrap.checked) view.delete("wrap");
+  else view.set("wrap", "0");
+  saveView(view);
 });
+
+function selectService(selected, replace = false) {
+  service.replaceChildren(...catalog.map(item => new Option(item.name, item.name)));
+  if (selected && !catalog.some(item => item.name === selected)) {
+    const missing = new Option(`${selected} (unavailable)`, selected);
+    missing.dataset.unavailable = "true";
+    service.prepend(missing);
+  }
+  if (selected) service.value = selected;
+  if (!service.options.length) {
+    request?.abort();
+    request = undefined;
+    service.add(new Option("No services discovered", ""));
+    service.disabled = true;
+    searchButton.disabled = true;
+    renderRows([]);
+    showStatus("No services discovered yet. Try Refresh shortly.");
+    return;
+  }
+  service.disabled = false;
+  searchButton.disabled = false;
+  searchLogs({ replace });
+}
 
 async function loadServices() {
   refresh.disabled = true;
   try {
     const { services } = await getJSON("/api/services");
-    if (!services.length) {
-      request?.abort();
-      request = undefined;
-      service.replaceChildren(new Option("No services discovered", ""));
-      service.disabled = true;
-      searchButton.disabled = true;
-      renderRows([]);
-      showStatus("No services discovered yet. Try Refresh shortly.");
-      return;
-    }
-    const previous = service.value;
-    service.replaceChildren(...services.map(item => new Option(item.name, item.name)));
-    if (services.some(item => item.name === previous)) service.value = previous;
-    service.disabled = false;
-    searchButton.disabled = false;
-    form.requestSubmit();
+    const firstLoad = !catalog;
+    catalog = services;
+    selectService(service.value || readView().get("service"), firstLoad);
   } catch (error) {
     request?.abort();
     request = undefined;
@@ -220,4 +284,11 @@ async function loadServices() {
   }
 }
 
+window.addEventListener("popstate", () => {
+  const view = readView();
+  restoreControls(view);
+  if (catalog) selectService(view.get("service"), true);
+});
+
+restoreControls(readView());
 loadServices();
