@@ -47,21 +47,15 @@
 
       <div class="summary">
         <p id="status" role="status">Loading services…</p>
-        <button type="button" class="secondary" id="refresh" disabled>Refresh</button>
+        <div class="view-controls">
+          <label class="toggle"><input type="checkbox" id="context" disabled> Show context</label>
+          <label class="toggle"><input type="checkbox" id="wrap" checked> Wrap lines</label>
+          <button type="button" class="secondary" id="refresh" disabled>Refresh</button>
+        </div>
       </div>
 
-      <div class="results" id="results" tabindex="0" role="region" aria-label="Console log results" hidden>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Time (UTC)</th>
-              <th scope="col">Stream</th>
-              <th scope="col">Container</th>
-              <th scope="col">Message</th>
-            </tr>
-          </thead>
-          <tbody id="entries"></tbody>
-        </table>
+      <div class="console" id="results" tabindex="0" role="region" aria-label="Console log results" hidden>
+        <ol class="log-lines" id="entries" role="list"></ol>
       </div>
     </section>
   </main>

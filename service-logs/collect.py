@@ -10,7 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode
 
-from common import MAX_ENTRIES, SERVICES, SNAPSHOT_DIR, SNAPSHOT_MAX_BYTES
+from common import (
+    MAX_ENTRIES,
+    SNAPSHOT_DIR,
+    SNAPSHOT_GENERATION_MAX_BYTES,
+    SNAPSHOT_MAX_BYTES,
+    valid_service_name,
+)
 
 DOCKER_SOCKET = "/var/run/docker.sock"
 DOCKER_API = "/v1.42"
@@ -26,10 +32,12 @@ CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
 BEARER = re.compile(r"(?i)\b(?:Bearer|Basic)[ \t]+[a-z0-9._~+/=-]+")
 JWT = re.compile(r"\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+\b")
 COOKIE_LINE = re.compile(r"(?i)(\b(?:set-)?cookie:\s*).+")
+OAUTH_CALLBACK_QUERY = re.compile(r"""(?i)(/oauth2/callback\?)[^\s"'<>]+""")
 URI_PASSWORD = re.compile(r"(://[^\s/:]+:)[^\s/@]+(@)")
 LABELED_SECRET = re.compile(
     r"""(?i)(["']?\b(?:password|passwd|aws_secret_access_key|client_secret|"""
-    r"""access_token|refresh_token|id_token|api[-_]key|cookie|set-cookie)["']?\s*[:=]\s*)"""
+    r"""access_token|refresh_token|id_token|token|api[-_]key|cookie|set-cookie|"""
+    r"""x-amz-signature|x-amz-security-token|x-goog-signature)["']?\s*[:=]\s*)"""
     r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
 )
 
@@ -60,21 +68,33 @@ def docker_get(path, params):
         connection.close()
 
 
-def containers_by_service(project, services):
+def containers_by_service(project):
     filters = {"label": [f"com.docker.compose.project={project}"]}
     _, body = docker_get("/containers/json", {"all": 1, "filters": json.dumps(filters)})
-    matches = {service: [] for service in services}
-    for item in sorted(json.loads(body), key=lambda item: (item["Created"], item["Id"]), reverse=True):
-        labels = item["Labels"] or {}
+    inventory = json.loads(body)
+    if not isinstance(inventory, list):
+        raise ValueError("Unexpected Docker container inventory")
+    matches = {}
+    for item in inventory:
+        if not isinstance(item, dict) or not isinstance(item.get("Labels"), dict):
+            continue
+        labels = item["Labels"]
         service = labels.get("com.docker.compose.service")
+        oneoff = labels.get("com.docker.compose.oneoff", "")
+        container = item.get("Id")
+        created = item.get("Created")
         if (
-            service in matches
-            and labels.get("com.docker.compose.project") == project
-            and labels.get("com.docker.compose.oneoff", "").lower() != "true"
-            and CONTAINER_ID.fullmatch(item["Id"])
+            labels.get("com.docker.compose.project") == project
+            and valid_service_name(service)
+            and isinstance(oneoff, str) and oneoff.lower() != "true"
+            and isinstance(container, str) and CONTAINER_ID.fullmatch(container)
+            and type(created) is int
         ):
-            matches[service].append(item["Id"])
-    return matches
+            matches.setdefault(service, []).append((created, container))
+    return {
+        service: [container for _, container in sorted(replicas, reverse=True)]
+        for service, replicas in matches.items()
+    }
 
 
 def frames(content_type, body):
@@ -100,6 +120,7 @@ def clean_message(message):
     message = COOKIE_LINE.sub(r"\1[redacted]", message)
     message = BEARER.sub("[redacted]", message)
     message = JWT.sub("[redacted]", message)
+    message = OAUTH_CALLBACK_QUERY.sub(r"\1[redacted]", message)
     message = URI_PASSWORD.sub(r"\1[redacted]\2", message)
     message = LABELED_SECRET.sub(r"\1[redacted]", message)
     if len(message) > MAX_MESSAGE:
@@ -133,9 +154,9 @@ def read_logs(container):
     return entries, reduced
 
 
-def publish(service, status, entries):
+def publish(service, status, entries, max_bytes=SNAPSHOT_MAX_BYTES):
     records = []
-    remaining = SNAPSHOT_MAX_BYTES - 256
+    remaining = max_bytes - 256
     for entry in entries:
         record = json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         remaining -= len(record) + 1
@@ -144,9 +165,12 @@ def publish(service, status, entries):
             break
         records.append(record)
     metadata = json.dumps({"collected_at": time.time(), "status": status}).encode("ascii")
+    payload = metadata[:-1] + b',"entries":[' + b",".join(records) + b"]}"
+    if len(payload) > max_bytes:
+        raise ValueError("Snapshot budget is too small for metadata")
     with tempfile.NamedTemporaryFile(dir=SNAPSHOT_DIR, prefix=".snapshot-", delete=False) as staging:
         try:
-            staging.write(metadata[:-1] + b',"entries":[' + b",".join(records) + b"]}")
+            staging.write(payload)
             staging.flush()
             os.fchmod(staging.fileno(), 0o644)
             os.replace(staging.name, SNAPSHOT_DIR / f"{service}.json")
@@ -154,7 +178,7 @@ def publish(service, status, entries):
             Path(staging.name).unlink(missing_ok=True)
 
 
-def collect_service(service, containers):
+def collect_service(service, containers, max_bytes):
     try:
         partial = len(containers) > MAX_REPLICAS
         successful_reads = 0
@@ -176,28 +200,43 @@ def collect_service(service, containers):
             status = "partial" if partial else "ready"
         # Docker emits RFC3339 with a fixed nine-digit fractional field.
         entries.sort(key=lambda entry: entry["timestamp"], reverse=True)
-        publish(service, status, entries[:MAX_ENTRIES])
-    except OSError:
+        publish(service, status, entries[:MAX_ENTRIES], max_bytes)
+    except (OSError, ValueError):
         print(f"Could not publish snapshot for {service}", flush=True)
+
+
+def collect_generation(project, pool):
+    try:
+        grouped = containers_by_service(project)
+    except (OSError, ValueError, http.client.HTTPException):
+        print("Could not list Compose containers", flush=True)
+        return
+    for path in SNAPSHOT_DIR.glob("*.json"):
+        if path.stem not in grouped:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                print("Could not remove obsolete snapshot", flush=True)
+    if grouped:
+        max_bytes = min(SNAPSHOT_MAX_BYTES, SNAPSHOT_GENERATION_MAX_BYTES // len(grouped))
+        list(pool.map(
+            collect_service, grouped, grouped.values(),
+            (max_bytes for _ in grouped),
+        ))
 
 
 def main():
     project = os.environ["SERVICE_LOGS_PROJECT"]
     if not project:
         raise SystemExit("SERVICE_LOGS_PROJECT must be the active Compose project")
-    # Discard interrupted writes and snapshots for services removed from the source list.
-    for path in SNAPSHOT_DIR.iterdir():
-        if path.name.startswith(".snapshot-") or (path.suffix == ".json" and path.stem not in SERVICES):
+    # Discard interrupted writes, including ones from the previous collector version.
+    for path in SNAPSHOT_DIR.glob(".snapshot-*"):
+        if path.suffix != ".json":
             path.unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         while True:
             started = time.monotonic()
-            try:
-                grouped = containers_by_service(project, SERVICES)
-            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-                print("Could not list Compose containers", flush=True)
-            else:
-                list(pool.map(collect_service, grouped, grouped.values()))
+            collect_generation(project, pool)
             time.sleep(max(1, INTERVAL - (time.monotonic() - started)))
 
 

@@ -4,7 +4,8 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,16 +18,41 @@ def frame(stream, text):
 
 
 class CollectorTest(unittest.TestCase):
-    def test_docker_inventory_filters_project_services_and_one_offs(self):
+    def test_docker_inventory_discovers_project_services_and_excludes_one_offs(self):
         labels = {"com.docker.compose.project": "test", "com.docker.compose.service": "uploader"}
         containers = [
             {"Id": "a" * 64, "Created": 1, "Labels": labels},
             {"Id": "b" * 64, "Created": 2, "Labels": {**labels, "com.docker.compose.oneoff": "True"}},
             {"Id": "c" * 64, "Created": 3, "Labels": {**labels, "com.docker.compose.project": "other"}},
-            {"Id": "d" * 64, "Created": 4, "Labels": {**labels, "com.docker.compose.service": "private"}},
+            {"Id": "d" * 64, "Created": 4, "State": "exited",
+             "Labels": {**labels, "com.docker.compose.service": "new-service"}},
+            {"Id": "e" * 64, "Created": 5, "Labels": {**labels, "com.docker.compose.service": "../private"}},
+            {"Id": "f" * 64, "Created": 6, "Labels": labels},
         ]
-        with patch.object(collect, "docker_get", return_value=("application/json", json.dumps(containers))):
-            self.assertEqual(collect.containers_by_service("test", ["uploader"]), {"uploader": ["a" * 64]})
+        with patch.object(collect, "docker_get", return_value=("application/json", json.dumps(containers))) as get:
+            self.assertEqual(collect.containers_by_service("test"), {
+                "uploader": ["f" * 64, "a" * 64], "new-service": ["d" * 64],
+            })
+            self.assertEqual(get.call_args.args[1]["all"], 1)
+
+    def test_inventory_failure_preserves_catalog_and_success_prunes_obsolete_snapshots(self):
+        grouped = {f"app-{index}": ["a" * 64] for index in range(10)}
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(max_workers=1) as pool:
+            snapshots = Path(directory)
+            obsolete = snapshots / "old-service.json"
+            obsolete.write_text("{}")
+            with patch.object(collect, "SNAPSHOT_DIR", snapshots), patch.object(
+                collect, "containers_by_service", side_effect=(ValueError("offline"), grouped)
+            ), patch.object(collect, "collect_service") as snapshot:
+                collect.collect_generation("test", pool)
+                self.assertTrue(obsolete.exists())
+                snapshot.assert_not_called()
+                collect.collect_generation("test", pool)
+                self.assertFalse(obsolete.exists())
+                self.assertEqual({call.args[0] for call in snapshot.call_args_list}, set(grouped))
+                self.assertLessEqual(
+                    sum(call.args[2] for call in snapshot.call_args_list), collect.SNAPSHOT_GENERATION_MAX_BYTES
+                )
 
     def test_bounds_streams_and_masks_common_secrets(self):
         timestamp = b"2026-12-01T01:02:03.123456789Z "
@@ -41,6 +67,14 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual([row["stream"] for row in rows], ["stdout", "stderr"])
         self.assertEqual(rows[0]["message"], "Authorization: [redacted]")
         self.assertEqual(rows[1]["message"], '{"api_key": [redacted], "cookie": [redacted]}')
+        self.assertEqual(
+            collect.clean_message(b"GET /oauth2/callback?code=example&state=example HTTP/2"),
+            "GET /oauth2/callback?[redacted] HTTP/2",
+        )
+        self.assertEqual(
+            collect.clean_message(b"URL /object?X-Amz-Signature=example&partNumber=1"),
+            "URL /object?X-Amz-Signature=[redacted]&partNumber=1",
+        )
         with self.assertRaises(ValueError):
             list(collect.frames("application/vnd.docker.multiplexed-stream", body[:9]))
         self.assertEqual(list(collect.frames("application/vnd.docker.raw-stream", body)), [("combined", body)])
@@ -108,14 +142,86 @@ class WebTest(unittest.TestCase):
         code, headers, data = self.request(self.logs_path + "&q=ERROR&stream=stderr&limit=1&minutes=15")
         self.assertEqual(code, 200)
         self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(json.loads(data)["entries"], self.entries[:1])
+        result = json.loads(data)
+        self.assertEqual(result["entries"], self.entries[:1])
+        self.assertEqual(result["highlights"], [[[0, 5]]])
         self.assertEqual(self.request(self.logs_path + "&limit=50000")[0], 400)
         self.assertEqual(self.request(self.logs_path + "&service=other")[0], 400)
         self.assertEqual(self.request("/api/logs?service=../private")[0], 404)
 
+    def test_context_respects_filters_and_prioritizes_matches_within_limit(self):
+        now = datetime.now(timezone.utc)
+        self.entries = [
+            {
+                "timestamp": (now - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z",
+                "stream": stream,
+                "container": "a" * 12,
+                "message": message,
+            }
+            for minutes, stream, message in (
+                (0, "stdout", "far newer"),
+                (1, "stderr", "different stream"),
+                (2, "stdout", "near newer"),
+                (3, "stdout", "Match one"),
+                (4, "stdout", "between"),
+                (5, "stdout", "Match two"),
+                (6, "stdout", "near older"),
+                (16, "stdout", "outside time range"),
+            )
+        ]
+        self.snapshot()
+        path = self.logs_path + "&q=match&stream=stdout&minutes=15&context=2"
+        for limit, indices in ((10, [0, 2, 3, 4, 5, 6]), (4, [2, 3, 4, 5]), (1, [3])):
+            with self.subTest(limit=limit):
+                code, _, data = self.request(f"{path}&limit={limit}")
+                self.assertEqual(code, 200)
+                result = json.loads(data)
+                self.assertEqual(result["matched"], 2)
+                self.assertEqual(result["entries"], [self.entries[index] for index in indices])
+                self.assertEqual(result["highlights"], [[[0, 5]] if index in (3, 5) else [] for index in indices])
+
+    def test_context_requires_one_value_from_one_to_ten(self):
+        for value in ("", "0", "-1", "11", "1.5", "one", "%EF%BC%91", "1&context=2"):
+            with self.subTest(value=value):
+                self.assertEqual(self.request(self.logs_path + "&context=" + value)[0], 400)
+        code, _, data = self.request(self.logs_path + "&q=&context=10")
+        self.assertEqual(code, 200)
+        result = json.loads(data)
+        self.assertEqual(result["matched"], len(self.entries))
+        self.assertEqual(result["entries"], self.entries)
+        self.assertNotIn("highlights", result)
+
+    def test_highlights_map_casefold_expansion_to_original_code_points(self):
+        self.entries = [
+            {**self.entries[0], "message": "🙂Straße STRASSE"},
+            {**self.entries[1], "message": "ß" + "s" * web.MAX_HIGHLIGHTS},
+        ]
+        self.snapshot()
+        code, _, data = self.request(self.logs_path + "&q=STRASSE")
+        self.assertEqual(code, 200)
+        result = json.loads(data)
+        self.assertEqual(result["entries"], self.entries[:1])
+        self.assertEqual(result["highlights"], [[[1, 7], [8, 15]]])
+
+        code, _, data = self.request(self.logs_path + "&q=s")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(data)["highlights"][1], [[index, index + 1] for index in range(web.MAX_HIGHLIGHTS)])
+
+    def test_service_catalog_follows_published_snapshots(self):
+        path = self.directory / "new-service.json"
+        path.write_text(json.dumps({"collected_at": time.time(), "status": "ready", "entries": self.entries}))
+        (self.directory / "bad directory.json").write_text(path.read_text())
+        (self.directory / ".readers.json").write_text(json.dumps({"collected_at": time.time(), "readers": {}}))
+        code, _, data = self.request("/api/services")
+        self.assertEqual(code, 200)
+        self.assertEqual([service["name"] for service in json.loads(data)["services"]], ["new-service", self.service])
+        self.assertEqual(self.request("/api/logs?service=new-service")[0], 200)
+        path.unlink()
+        self.assertEqual(self.request("/api/logs?service=new-service")[0], 404)
+
     def test_missing_and_stale_snapshots_return_no_logs(self):
         (self.directory / f"{self.service}.json").unlink()
-        self.assertEqual(self.request(self.logs_path)[0], 503)
+        self.assertEqual(self.request(self.logs_path)[0], 404)
         self.snapshot(age=web.SNAPSHOT_MAX_AGE + 1)
         code, _, data = self.request(self.logs_path)
         self.assertEqual(code, 503)

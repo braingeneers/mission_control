@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from common import MAX_ENTRIES, SERVICES, SNAPSHOT_DIR, SNAPSHOT_MAX_AGE
+from common import MAX_ENTRIES, SNAPSHOT_DIR, SNAPSHOT_MAX_AGE, valid_service_name
 
 STATIC = Path(__file__).with_name("static")
 ASSETS = {
@@ -16,16 +16,21 @@ ASSETS = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 STREAMS = ("stdout", "stderr", "combined")
+MAX_HIGHLIGHTS = 64
 
 
 def read_snapshot(service):
     try:
         with (SNAPSHOT_DIR / f"{service}.json").open(encoding="utf-8") as snapshot_file:
             snapshot = json.load(snapshot_file)
+        if snapshot["status"] not in {"ready", "partial", "unavailable", "no_container"} or not isinstance(
+            snapshot["entries"], list
+        ):
+            return None
         if 0 <= time.time() - snapshot["collected_at"] <= SNAPSHOT_MAX_AGE:
             return snapshot
     except (OSError, ValueError, KeyError, TypeError):
-        pass
+        return None
     return {"collected_at": None, "status": "waiting", "entries": []}
 
 
@@ -37,6 +42,15 @@ def describe(service, snapshot):
         "collected_at": datetime.fromtimestamp(stamp, timezone.utc).isoformat() if stamp else None,
         "retained_entries": len(snapshot["entries"]),
     }
+
+
+def service_catalog():
+    services = []
+    for path in sorted(SNAPSHOT_DIR.glob("*.json")):
+        service = path.stem
+        if valid_service_name(service) and (snapshot := read_snapshot(service)) is not None:
+            services.append(describe(service, snapshot))
+    return services
 
 
 def bounded_int(params, key, default, maximum):
@@ -51,6 +65,29 @@ def bounded_int(params, key, default, maximum):
     return result
 
 
+def highlight_ranges(message, query):
+    folded = message.casefold()
+    positions = None
+    if len(folded) != len(message):
+        # A character such as ß contributes multiple characters to the folded text.
+        positions = [index for index, char in enumerate(message) for _ in char.casefold()]
+    ranges = []
+    offset = 0
+    while len(ranges) < MAX_HIGHLIGHTS:
+        start = folded.find(query, offset)
+        if start == -1:
+            break
+        offset = start + len(query)
+        original_start, original_end = start, offset
+        if positions is not None:
+            original_start, original_end = positions[start], positions[offset - 1] + 1
+        if ranges and original_start < ranges[-1][1]:
+            ranges[-1][1] = original_end
+        else:
+            ranges.append([original_start, original_end])
+    return ranges
+
+
 def search(snapshot, params):
     query = params.get("q", "")
     if len(query) > 200:
@@ -60,18 +97,46 @@ def search(snapshot, params):
         raise ValueError("stream must be stdout, stderr or combined")
     limit = bounded_int(params, "limit", 200, MAX_ENTRIES)
     minutes = bounded_int(params, "minutes", None, 7 * 24 * 60)
+    context = bounded_int(params, "context", 0, 10)
     cutoff = ""
     if minutes is not None:
         since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
         cutoff = since.strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"
     query = query.casefold()
-    matched = [
+    filtered = [
         row for row in snapshot["entries"]
         if (not stream or stream == row["stream"])
-        and (not query or query in row["message"].casefold())
         and row["timestamp"] >= cutoff
     ]
-    return {"matched": len(matched), "entries": matched[:limit]}
+    if not query:
+        return {"matched": len(filtered), "entries": filtered[:limit]}
+
+    matched = [
+        index for index, row in enumerate(filtered)
+        if query in row["message"].casefold()
+    ]
+    selected = set(matched[:limit])
+    if len(selected) < limit:
+        for distance in range(1, context + 1):
+            neighbors = {
+                neighbor for index in matched
+                for neighbor in (index - distance, index + distance)
+                if 0 <= neighbor < len(filtered)
+            }
+            selected.update(sorted(neighbors - selected)[:limit - len(selected)])
+            if len(selected) == limit:
+                break
+    indices = sorted(selected)
+    entries = [filtered[index] for index in indices]
+    matching_indices = set(matched)
+    return {
+        "matched": len(matched),
+        "entries": entries,
+        "highlights": [
+            highlight_ranges(row["message"], query) if index in matching_indices else []
+            for index, row in zip(indices, entries)
+        ],
+    }
 
 
 class LogServer(HTTPServer):
@@ -139,9 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             name, content_type = ASSETS[target.path]
             self.send_content(200, (STATIC / name).read_bytes(), content_type)
         elif target.path == "/api/services":
-            self.send_json(200, {"services": [
-                describe(service, read_snapshot(service)) for service in SERVICES
-            ]})
+            self.send_json(200, {"services": service_catalog()})
         elif target.path == "/api/logs":
             self.get_logs(target.query)
         else:
@@ -151,8 +214,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_logs(self, query):
         try:
-            fields = parse_qs(query, keep_blank_values=True, max_num_fields=5)
-            if fields.keys() - {"service", "q", "stream", "limit", "minutes"}:
+            fields = parse_qs(query, keep_blank_values=True, max_num_fields=6)
+            if fields.keys() - {"service", "q", "stream", "limit", "minutes", "context"}:
                 raise ValueError("Unknown search parameter")
             if any(len(values) != 1 for values in fields.values()):
                 raise ValueError("Each search parameter can appear only once")
@@ -160,10 +223,10 @@ class Handler(BaseHTTPRequestHandler):
             service = params.get("service")
             if not service:
                 raise ValueError("service is required")
-            if service not in SERVICES:
+            snapshot = read_snapshot(service) if valid_service_name(service) else None
+            if snapshot is None:
                 self.send_json(404, {"error": "Unknown log service"})
                 return
-            snapshot = read_snapshot(service)
             results = search(snapshot, params)
         except ValueError as error:
             self.send_json(400, {"error": str(error)})

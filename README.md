@@ -84,7 +84,7 @@ docker compose ps
 
 The opt-in [Service Logs viewer](https://service-logs.braingeneers.gi.ucsc.edu/)
 and read-only API let callers authenticated by the shared proxy search recent
-console output from selected Compose services.
+console output from services in the Mission Control Compose project.
 See [operator setup and API guidance](service-logs/README.md).
 
 ## Docker maintenance

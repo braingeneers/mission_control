@@ -2,23 +2,26 @@
 
 [Open the log viewer](https://service-logs.braingeneers.gi.ucsc.edu/) with your
 Braingeneers sign-in. A standard service-account JWT also works with the API.
-Search the latest snapshot by literal text, time window, and Docker stream.
+Search by literal text, time window, and Docker stream. The console displays
+logs in chronological order, with highlights and optional surrounding lines
+for search matches. Use **Wrap lines** for long output.
 The [agent reference](../skills/mission-control-services-management/references/service-logs.md)
 covers the read-only HTTP API.
 
 ## Collection and access
 
-An offline collector queries the local Docker Engine for containers bearing
-the active Compose project's label and a selected service's label. The image
-currently selects `workflows-backend` in [`common.py`](common.py). It includes
-stopped containers still present in Docker and skips Compose one-off jobs.
+An offline collector discovers services from the active Compose project's
+Docker container labels. It includes stopped containers still present in
+Docker and skips Compose one-off jobs and other projects. New services appear
+after the next collection. **Refresh** updates both the service list and the
+current log view.
 Every 30 seconds it tries to refresh the latest 1,000 entries per service
-from up to four containers, newest first. Docker's logging driver and rotation
+from up to four containers per service. Docker's logging driver and rotation
 policy determine the available history. Recreating a source container can
 remove its earlier history from the next snapshot. TTY streams are marked
-`combined`. Long messages and byte-heavy snapshots are bounded, and snapshots
-older than three minutes are withheld. The viewer reports incomplete or
-unavailable collection.
+`combined`. Services share a bounded snapshot budget. Large messages and
+busy services can have less retained history, and snapshots older than three
+minutes are withheld. The viewer reports incomplete or unavailable collection.
 
 Only the collector mounts the Docker socket. A read-only socket bind still
 confers Docker daemon privileges, so the collector runs without a network or
@@ -28,10 +31,9 @@ with `service-proxy` and checks that incoming UI and API requests come from
 that proxy. The standard CILogon/Auth0 proxy authentication grants access
 to the UI and API.
 
-Review each service's console output before adding it to the image. Masking
-covers common credential formats, and arbitrary private data can still appear
-in logs. Use diagnostic search terms because the proxy can record searches
-in its access log.
+Masking covers common credential formats, and arbitrary private data can still
+appear in logs. Use diagnostic search terms because the proxy can record
+searches in its access log.
 
 ## Build and test
 
@@ -78,8 +80,8 @@ Compose project name as the source services.
 
 Verify HTTPS after certificate issuance. Check that an anonymous request is
 redirected to sign-in and that a signed-in browser and a standard service-account
-JWT can list and search `workflows-backend`. Compare a recent harmless line with
-`docker compose logs` on the host. The viewer health check covers HTTP
+JWT can list services and search a known service such as `workflows-backend`.
+Compare a recent harmless line with `docker compose logs` on the host. The viewer health check covers HTTP
 availability. Use the per-service snapshot timestamp and status to verify
 collection.
 Stop both log components to disable the service. The snapshots are discarded
