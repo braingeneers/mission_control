@@ -574,6 +574,7 @@ def render_slack_summary(
         online = any(item.get("phase") != "glacier" for item in candidates)
         archive_only = any(item.get("phase") == "glacier" for item in candidates)
         report_date = _display_date(pd.to_datetime(generated_at, utc=True))
+        first_cleanup_date = _display_date(pd.to_datetime(candidates[0]["policy_eligible_at"], utc=True))
         dataset_label = "dataset" if dataset_count == 1 else "datasets"
         file_label = "file" if file_count == 1 else "files"
         lines = [
@@ -581,14 +582,21 @@ def render_slack_summary(
             "",
             report_link,
             "",
+            "*When could my data be removed?*",
+            f"The first items listed could be removed on or after *{first_cleanup_date} (UTC)*. "
+            "Each date heading shows when cleanup could begin for the items beneath it. "
             "The lab keeps research data online for a limited time to make room for new work. "
-            "The dates below show when listed data reaches its storage limit and could be removed.",
+            "If you still need something, please act before its date.",
         ]
         if online:
-            lines.append(
-                "For data that is still online, cleanup removes the online copy after its backup is confirmed. "
-                "The archived copy can be restored if you need it later."
-            )
+            lines.extend([
+                "",
+                "*What happens to files removed from S3?*",
+                "S3 is where you normally open and download lab files. Before removing a file from S3, "
+                "the lab confirms its backup in Glacier, our long-term backup storage. "
+                "The Glacier copy stays available. Reply in this Slack thread if you need it restored. "
+                "Restoring from Glacier takes longer than downloading from S3.",
+            ])
             if any(item.get("phase") != "glacier" and item.get("target_type") == "atomic_dataset" for item in candidates):
                 explorer = _slack_link(data_explorer_url, "Data Explorer")
                 lines.extend([
@@ -607,12 +615,12 @@ def render_slack_summary(
         if archive_only:
             lines.extend([
                 "",
-                "Items marked *Archive only* are already in long-term backup storage. Their date applies "
-                "to the archived copy. Reply in this Slack thread before that date if you still need it.",
+                "Items marked *Archive only* are already stored only in Glacier. Their dates apply "
+                "to the Glacier copy itself. Reply in this Slack thread before that date if you still need it.",
             ])
         lines.extend([
             "",
-            f"*Review dates (UTC)* · {dataset_count:,} {dataset_label} and "
+            f"*When cleanup could begin (UTC)* · {dataset_count:,} {dataset_label} and "
             f"{file_count:,} standalone {file_label} as of {report_date}",
         ])
         compact_names = compact_candidate_names(candidates)
@@ -629,7 +637,7 @@ def render_slack_summary(
                 details.append("Archive only")
             detail = f" ({', '.join(details)})" if details else ""
             candidate_line = f"• `{safe_name}`{detail}"
-            new_lines = (["", f"*{deletion_date}*"] if deletion_date != current_date else []) + [candidate_line]
+            new_lines = (["", f"*On or after {deletion_date}*"] if deletion_date != current_date else []) + [candidate_line]
             remaining = len(candidates) - included - 1
             suffix = ["", f"See the report for {remaining:,} more."] if remaining else []
             if len("\n".join(lines + new_lines + suffix)) > MAX_SLACK_TEXT_CHARS:

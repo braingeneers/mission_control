@@ -55,10 +55,11 @@ is complete.
 
 Each report bundle contains interactive HTML, printable PDF, machine-readable
 CSV and JSON, and a bounded Slack announcement for data owners. The
-announcement leads with the report PDF, explains how to keep a dataset
-online in Data Explorer, and groups candidate names by their review date in
-UTC. Archive-only entries direct readers to ask for help in Slack. Workflows
-owns recipient selection and delivery.
+announcement leads with the report PDF and groups candidates by the earliest
+date cleanup could begin in UTC. It explains how to keep a dataset online
+in Data Explorer and how to request restoration from Glacier after the online
+S3 copy is removed. Archive-only entries give the separate cleanup date for
+the Glacier copy. Workflows owns recipient selection and delivery.
 
 ## Backup stages
 

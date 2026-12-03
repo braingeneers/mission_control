@@ -114,17 +114,19 @@ deletion:
                 "*Please review data approaching its storage limit*\n\n"
                 "<https://data-explorer.example/report-1|Download the report (PDF)>\n\n"
             ))
-            self.assertIn("storage limit and could be removed", slack_summary)
+            self.assertIn("on or after *Jan 11, 2026 (UTC)*", slack_summary)
+            self.assertIn("Each date heading shows when cleanup could begin", slack_summary)
             self.assertIn("1 dataset and 2 standalone files", slack_summary)
             self.assertIn(
                 "Open *Dataset management* and choose *Keep data longer* under *Protect this data*.",
                 slack_summary,
             )
-            self.assertIn("The archived copy can be restored", slack_summary)
-            self.assertIn("Their date applies to the archived copy.", slack_summary)
+            self.assertIn("Before removing a file from S3", slack_summary)
+            self.assertIn("The Glacier copy stays available. Reply in this Slack thread if you need it restored.", slack_summary)
+            self.assertIn("Their dates apply to the Glacier copy itself.", slack_summary)
             self.assertIn(
-                "\n\n*Jan 11, 2026*\n• `run-a` (2 files)\n• `file.bin`\n\n"
-                "*Mar 2, 2026*\n• `only.bin` (Archive only)\n",
+                "\n\n*On or after Jan 11, 2026*\n• `run-a` (2 files)\n• `file.bin`\n\n"
+                "*On or after Mar 2, 2026*\n• `only.bin` (Archive only)\n",
                 slack_summary,
             )
             self.assertNotIn("bucket/ephys", slack_summary)
@@ -157,7 +159,7 @@ deletion:
 
             self.assertTrue(summary.startswith("*Research data storage update*\n\n"))
             self.assertIn("No datasets or files are due for cleanup in this reporting window.", summary)
-            self.assertNotIn("*Review dates (UTC)*", summary)
+            self.assertNotIn("*When cleanup could begin (UTC)*", summary)
             self.assertEqual(summary.count("https://"), 1)
             self.assertLessEqual(len(summary.rstrip("\n")), MAX_SLACK_TEXT_CHARS)
 
@@ -202,7 +204,7 @@ deletion:
             self.assertEqual(summary.count("https://"), 2)
             self.assertNotIn("data-explorer.example/dataset-", summary)
             self.assertIn("See the report for", summary)
-            self.assertIn("\n\n*Jan 1, 2026*\n• ", summary)
+            self.assertIn("\n\n*On or after Jan 1, 2026*\n• ", summary)
 
     def test_slack_summary_only_offers_dataset_action_when_applicable(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -225,7 +227,9 @@ deletion:
                     summary = path.read_text(encoding="utf-8")
                     self.assertNotIn("*Keep data longer*", summary)
                     self.assertIn("1 standalone file", summary)
-                    self.assertIn("\n\n*Jan 19, 2026*\n", summary)
+                    self.assertIn("\n\n*On or after Jan 19, 2026*\n", summary)
                     self.assertIn("• `notes &amp; &lt;!channel&gt; 'a'.txt`", summary)
                     self.assertIn("reply in this slack thread", summary.lower())
                     self.assertEqual("Archive only" in summary, phase == "glacier")
+                    self.assertEqual("The Glacier copy stays available." in summary, phase == "s3")
+                    self.assertEqual("Their dates apply to the Glacier copy itself." in summary, phase == "glacier")

@@ -15,3 +15,4 @@
 2026-08-27 | v39 | replace the 9 GB Braingeneers/Anaconda base with a digest-pinned Python slim runtime, install only workflow dependencies and pinned command-line tools, and replace the sole `braingeneerspy` wrapper with the existing explicit NRP boto3 client
 2026-10-25 | v40 | copy stored object bytes with smart_open compression disabled on source and destination; cover compressed and ordinary objects with real stream-wrapper regression tests
 2026-12-03 | v41 | present Slack retention reports as data-owner notices with storage guidance, a prominent PDF link, and clearly separated date groups
+2026-12-03 | v42 | label the first possible cleanup dates and explain which files remain restorable from Glacier
