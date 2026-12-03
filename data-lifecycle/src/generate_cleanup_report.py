@@ -279,11 +279,6 @@ def _shorten_middle(value: str, limit: int) -> str:
     return f"{value[:side]}...{value[-side:]}"
 
 
-def _object_count_label(value: object) -> str:
-    count = int(value or 0)
-    return f"{count:,} object" if count == 1 else f"{count:,} objects"
-
-
 def _pdf_footer(figure, page_number: int, page_count: int) -> None:
     figure.add_artist(
         Rectangle((0.055, 0.055), 0.89, 0.002, transform=figure.transFigure, color=PDF_RULE, linewidth=0)
@@ -562,51 +557,88 @@ def render_slack_summary(
     generated_at: datetime,
     candidates: list[dict[str, object]],
     report_url: str,
+    data_explorer_url: str,
 ) -> None:
     dataset_count = sum(item.get("target_type") == "atomic_dataset" for item in candidates)
     file_count = len(candidates) - dataset_count
-    object_count = sum(int(item.get("object_count") or 0) for item in candidates)
-    lines = [
-        "*Data retention policy report*",
-        generated_at.strftime("Generated %Y-%m-%d %H:%M UTC"),
-        (
-            f"Affected items: {len(candidates):,} "
-            f"(datasets: {dataset_count:,}; files: {file_count:,}; objects: {object_count:,})"
-        ),
-    ]
-    report_line = f"*Full PDF report:* {_slack_link(report_url, 'Open in Data Explorer')}"
+    report_link = _slack_link(report_url, "Download the report (PDF)")
     if not candidates:
-        lines.append("No deletions are scheduled in this reporting window.")
+        lines = [
+            "*Research data storage update*",
+            "",
+            "No datasets or files are due for cleanup in this reporting window.",
+            "",
+            report_link,
+        ]
     else:
-        first_date = _display_date(candidates[0]["policy_eligible_at"])
-        last_date = _display_date(candidates[-1]["policy_eligible_at"])
-        date_window = first_date if first_date == last_date else f"{first_date} to {last_date}"
-        lines.extend([f"Scheduled deletion window: {date_window}", "*Scheduled deletions*"])
+        online = any(item.get("phase") != "glacier" for item in candidates)
+        archive_only = any(item.get("phase") == "glacier" for item in candidates)
+        report_date = _display_date(pd.to_datetime(generated_at, utc=True))
+        dataset_label = "dataset" if dataset_count == 1 else "datasets"
+        file_label = "file" if file_count == 1 else "files"
+        lines = [
+            "*Please review data approaching its storage limit*",
+            "",
+            report_link,
+            "",
+            "The lab keeps research data online for a limited time to make room for new work. "
+            "The dates below show when listed data reaches its storage limit and could be removed.",
+        ]
+        if online:
+            lines.append(
+                "For data that is still online, cleanup removes the online copy after its backup is confirmed. "
+                "The archived copy can be restored if you need it later."
+            )
+            if any(item.get("phase") != "glacier" and item.get("target_type") == "atomic_dataset" for item in candidates):
+                explorer = _slack_link(data_explorer_url, "Data Explorer")
+                lines.extend([
+                    "",
+                    "*Still working with a listed dataset?* Before its date, find the dataset by name in "
+                    f"{explorer}. Open *Dataset management* and choose *Keep data longer* under *Protect this data*. "
+                    "This moves the cleanup date forward without changing your files.",
+                    "If you need to keep a standalone file online or can't find the button, "
+                    "reply in this Slack thread with the name before its date.",
+                ])
+            else:
+                lines.extend([
+                    "",
+                    "*Still need a file online?* Reply in this Slack thread with its name before the date shown.",
+                ])
+        if archive_only:
+            lines.extend([
+                "",
+                "Items marked *Archive only* are already in long-term backup storage. Their date applies "
+                "to the archived copy. Reply in this Slack thread before that date if you still need it.",
+            ])
+        lines.extend([
+            "",
+            f"*Review dates (UTC)* · {dataset_count:,} {dataset_label} and "
+            f"{file_count:,} standalone {file_label} as of {report_date}",
+        ])
         compact_names = compact_candidate_names(candidates)
         included = 0
         current_date = ""
         for item, compact_name in zip(candidates, compact_names):
-            deletion_date = _display_date(item["policy_eligible_at"])
-            safe_name = _slack_text(compact_name).replace("`", "'")
-            detail = (
-                f" · {_object_count_label(item['object_count'])}"
-                if item.get("target_type") == "atomic_dataset"
-                else ""
-            )
-            if str(item.get("phase")) == "glacier":
-                detail += " · Glacier"
+            deletion_date = _display_date(pd.to_datetime(item["policy_eligible_at"], utc=True))
+            safe_name = _slack_text(" ".join(compact_name.splitlines())).replace("`", "'")
+            details = []
+            if item.get("target_type") == "atomic_dataset":
+                count = int(item["object_count"])
+                details.append(f"{count:,} {'file' if count == 1 else 'files'}")
+            if item.get("phase") == "glacier":
+                details.append("Archive only")
+            detail = f" ({', '.join(details)})" if details else ""
             candidate_line = f"• `{safe_name}`{detail}"
-            new_lines = ([f"*{deletion_date}*"] if deletion_date != current_date else []) + [candidate_line]
+            new_lines = (["", f"*{deletion_date}*"] if deletion_date != current_date else []) + [candidate_line]
             remaining = len(candidates) - included - 1
-            suffix = [f"...and {remaining:,} more item(s) in the full PDF."] if remaining else []
-            if len("\n".join(lines + new_lines + suffix + [report_line])) > MAX_SLACK_TEXT_CHARS:
+            suffix = ["", f"See the report for {remaining:,} more."] if remaining else []
+            if len("\n".join(lines + new_lines + suffix)) > MAX_SLACK_TEXT_CHARS:
                 break
             lines.extend(new_lines)
             current_date = deletion_date
             included += 1
         if included < len(candidates):
-            lines.append(f"...and {len(candidates) - included:,} more item(s) in the full PDF.")
-    lines.append(report_line)
+            lines.extend(["", f"See the report for {len(candidates) - included:,} more."])
     rendered = "\n".join(lines)
     if len(rendered) > MAX_SLACK_TEXT_CHARS:
         raise ValueError("Slack-ready report summary exceeds its safe text limit.")
@@ -677,6 +709,7 @@ def main(args: argparse.Namespace) -> None:
         generated_at,
         candidates,
         report_url,
+        args.data_explorer_url,
     )
     completion = {
         "schema_version": 1,

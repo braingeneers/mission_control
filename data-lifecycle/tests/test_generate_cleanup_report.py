@@ -110,15 +110,26 @@ deletion:
             slack_summary = (output_dir / "cleanup-report-slack.txt").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("*Data retention policy report*", slack_summary)
-            self.assertIn("Affected items: 3 (datasets: 1; files: 2; objects: 4)", slack_summary)
-            self.assertIn("*Scheduled deletions*", slack_summary)
-            self.assertIn("`run-a` · 2 objects", slack_summary)
-            self.assertIn("`file.bin`", slack_summary)
-            self.assertIn("`only.bin`", slack_summary)
+            self.assertTrue(slack_summary.startswith(
+                "*Please review data approaching its storage limit*\n\n"
+                "<https://data-explorer.example/report-1|Download the report (PDF)>\n\n"
+            ))
+            self.assertIn("storage limit and could be removed", slack_summary)
+            self.assertIn("1 dataset and 2 standalone files", slack_summary)
+            self.assertIn(
+                "Open *Dataset management* and choose *Keep data longer* under *Protect this data*.",
+                slack_summary,
+            )
+            self.assertIn("The archived copy can be restored", slack_summary)
+            self.assertIn("Their date applies to the archived copy.", slack_summary)
+            self.assertIn(
+                "\n\n*Jan 11, 2026*\n• `run-a` (2 files)\n• `file.bin`\n\n"
+                "*Mar 2, 2026*\n• `only.bin` (Archive only)\n",
+                slack_summary,
+            )
             self.assertNotIn("bucket/ephys", slack_summary)
-            self.assertIn("*Full PDF report:*", slack_summary)
-            self.assertEqual(slack_summary.count("https://"), 1)
+            self.assertIn("<https://data-explorer.example|Data Explorer>", slack_summary)
+            self.assertEqual(slack_summary.count("https://"), 2)
             self.assertNotIn("Automatic deletion", slack_summary)
             self.assertLessEqual(len(slack_summary.rstrip("\n")), MAX_SLACK_TEXT_CHARS)
             self.assertFalse((output_dir / "completion-notification.json").exists())
@@ -140,12 +151,13 @@ deletion:
                 datetime(2026, 1, 1, tzinfo=timezone.utc),
                 [],
                 "https://data-explorer.example/report-1",
+                "https://data-explorer.example",
             )
             summary = path.read_text(encoding="utf-8")
 
-            self.assertIn("Affected items: 0 (datasets: 0; files: 0; objects: 0)", summary)
-            self.assertIn("No deletions are scheduled", summary)
-            self.assertNotIn("*Scheduled deletions*", summary)
+            self.assertTrue(summary.startswith("*Research data storage update*\n\n"))
+            self.assertIn("No datasets or files are due for cleanup in this reporting window.", summary)
+            self.assertNotIn("*Review dates (UTC)*", summary)
             self.assertEqual(summary.count("https://"), 1)
             self.assertLessEqual(len(summary.rstrip("\n")), MAX_SLACK_TEXT_CHARS)
 
@@ -182,10 +194,38 @@ deletion:
                 datetime(2026, 1, 1, tzinfo=timezone.utc),
                 candidates,
                 "https://data-explorer.example/?file=cleanup-report.pdf",
+                "https://data-explorer.example",
             )
             summary = path.read_text(encoding="utf-8")
 
             self.assertLessEqual(len(summary.rstrip("\n")), MAX_SLACK_TEXT_CHARS)
-            self.assertEqual(summary.count("https://"), 1)
+            self.assertEqual(summary.count("https://"), 2)
             self.assertNotIn("data-explorer.example/dataset-", summary)
-            self.assertIn("more item(s) in the full PDF", summary)
+            self.assertIn("See the report for", summary)
+            self.assertIn("\n\n*Jan 1, 2026*\n• ", summary)
+
+    def test_slack_summary_only_offers_dataset_action_when_applicable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "cleanup-report-slack.txt"
+            candidate = {
+                "target_type": "file",
+                "target": "bucket/notes & <!channel>\n`a`.txt",
+                "object_count": 1,
+                "policy_eligible_at": "2026-01-20T00:00:00+01:00",
+            }
+            for phase in ("s3", "glacier"):
+                with self.subTest(phase=phase):
+                    render_slack_summary(
+                        path,
+                        datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        [{**candidate, "phase": phase}],
+                        "https://data-explorer.example/?file=cleanup-report.pdf",
+                        "https://data-explorer.example",
+                    )
+                    summary = path.read_text(encoding="utf-8")
+                    self.assertNotIn("*Keep data longer*", summary)
+                    self.assertIn("1 standalone file", summary)
+                    self.assertIn("\n\n*Jan 19, 2026*\n", summary)
+                    self.assertIn("• `notes &amp; &lt;!channel&gt; 'a'.txt`", summary)
+                    self.assertIn("reply in this slack thread", summary.lower())
+                    self.assertEqual("Archive only" in summary, phase == "glacier")

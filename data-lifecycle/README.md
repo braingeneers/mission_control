@@ -54,9 +54,11 @@ The latest pointers advance only after the corresponding immutable run bundle
 is complete.
 
 Each report bundle contains interactive HTML, printable PDF, machine-readable
-CSV and JSON, and a bounded Slack-mrkdwn text summary. The workflow only
-publishes these artifacts; selecting and delivering an artifact through Slack
-or email belongs to the Workflows website.
+CSV and JSON, and a bounded Slack announcement for data owners. The
+announcement leads with the report PDF, explains how to keep a dataset
+online in Data Explorer, and groups candidate names by their review date in
+UTC. Archive-only entries direct readers to ask for help in Slack. Workflows
+owns recipient selection and delivery.
 
 ## Backup stages
 
