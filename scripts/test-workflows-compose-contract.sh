@@ -3,8 +3,7 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 compose_file="${repo_dir}/docker-compose.yaml"
-compose_json="$(env -u DATA_LIFECYCLE_S3_DELETE_MODE -u DATA_LIFECYCLE_GLACIER_DELETE_MODE \
-    docker compose -f "${compose_file}" config --format json)"
+compose_json="$(docker compose -f "${compose_file}" config --format json)"
 
 fail() {
     echo "$1" >&2
@@ -81,14 +80,5 @@ assert_equal \
     "$(service_value workflows-backend '.environment.NOTIFICATION_SERVICE_URL')" \
     "http://notification-service:8000" \
     "Workflows notification service URL"
-
-assert_equal \
-    "$(service_value workflows-backend '.environment.DATA_LIFECYCLE_S3_DELETE_MODE')" \
-    "dry_run" \
-    "Online S3 cleanup mode default"
-assert_equal \
-    "$(service_value workflows-backend '.environment.DATA_LIFECYCLE_GLACIER_DELETE_MODE')" \
-    "dry_run" \
-    "Glacier cleanup mode default"
 
 echo "Workflows Compose contracts are valid."

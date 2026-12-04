@@ -1097,7 +1097,7 @@ services:
   # Braingeneers workflow launch and run-monitoring web app.
   # Images are built and pushed from github.com/braingeneers/workflows.
   workflows-backend:
-    image: braingeneers/workflows-backend:20261204-b447968beb32
+    image: braingeneers/workflows-backend:20261203-5466f3ef87a2
     container_name: workflows-backend
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
@@ -1129,9 +1129,6 @@ services:
       LAUNCH_BUNDLE_FETCHER_IMAGE: "braingeneers/workflows-launch-bundle-fetcher@sha256:c553b9cf073dbbe0619d38ee2ba76228e76d21998fdc93668cc8054891525cca"
       NOTIFICATION_DISPATCH_ENABLED: "true"
       NOTIFICATION_SERVICE_URL: "http://notification-service:8000"
-      # Both tiers are independently configured. The cleanup preview release accepts dry_run only.
-      DATA_LIFECYCLE_S3_DELETE_MODE: "${DATA_LIFECYCLE_S3_DELETE_MODE:-dry_run}"
-      DATA_LIFECYCLE_GLACIER_DELETE_MODE: "${DATA_LIFECYCLE_GLACIER_DELETE_MODE:-dry_run}"
       DATA_EXPLORER_INTERNAL_URL: "http://data-explorer:8000"
       DANDI_ADMISSION_TIMEOUT_SECONDS: "30"
     healthcheck:
@@ -1151,7 +1148,7 @@ services:
         condition: service_healthy
 
   workflows:
-    image: braingeneers/workflows-frontend:20261204-b447968beb32
+    image: braingeneers/workflows-frontend:20261203-5466f3ef87a2
     container_name: workflows
     restart: unless-stopped
     expose:
