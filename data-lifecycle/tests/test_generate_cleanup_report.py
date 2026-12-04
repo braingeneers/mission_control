@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pandas as pd
 from unittest.mock import patch
 
 
@@ -15,14 +17,51 @@ sys.path.insert(0, str(SRC))
 
 from generate_cleanup_report import (  # noqa: E402
     MAX_SLACK_TEXT_CHARS,
+    build_candidates,
+    build_cleanup_window_entries,
     compact_candidate_names,
     main,
+    monthly_notice_window,
     parse_args,
     render_slack_summary,
 )
 
 
 class CleanupReportTest(unittest.TestCase):
+    def test_monthly_notices_include_each_boundary_date_exactly_twice(self):
+        def inventory(rows):
+            frame = pd.DataFrame(rows, columns=["BucketKey", "LastModified"])
+            frame["LastModified"] = pd.to_datetime(frame["LastModified"], utc=True)
+            return frame
+
+        local = inventory([("bucket/ephys/run/a.bin", "2027-02-15T23:59:59Z")])
+        glacier = inventory([
+            ("bucket/ephys/run/a.bin", "2027-02-15T23:59:59Z"),
+            ("bucket/archive/on-the-boundary.bin", "2027-02-15T00:00:00Z"),
+            ("bucket/archive/after-the-boundary.bin", "2027-02-16T00:00:00Z"),
+        ])
+        expected = {
+            "2026-11-15T17:00:00Z": set(),
+            "2026-12-15T17:00:00Z": {"bucket/ephys/run/", "bucket/archive/on-the-boundary.bin"},
+            "2026-12-18T21:00:00Z": {"bucket/ephys/run/", "bucket/archive/on-the-boundary.bin"},
+            "2027-01-15T17:00:00Z": {
+                "bucket/ephys/run/", "bucket/archive/on-the-boundary.bin", "bucket/archive/after-the-boundary.bin",
+            },
+            "2027-02-15T17:00:00Z": {"bucket/archive/after-the-boundary.bin"},
+            "2027-03-15T16:00:00Z": set(),
+        }
+        for run_at, targets in expected.items():
+            with self.subTest(run_at=run_at):
+                as_of = datetime.fromisoformat(run_at.replace("Z", "+00:00"))
+                entries = build_cleanup_window_entries(
+                    local, glacier, s3_expire_days=0, cold_storage_expire_days=0,
+                    notification_days=90, atomic_directories=["bucket/ephys/*"],
+                    now_utc=as_of, notice_window=monthly_notice_window(as_of, 2),
+                )
+                candidates = build_candidates(entries, "https://data-explorer.example")
+                self.assertEqual({row["target"] for row in candidates}, targets)
+                self.assertTrue(all(row["deletion_enabled"] is False for row in candidates))
+
     def test_report_groups_atomic_dataset_and_keeps_non_atomic_files(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             tmp_path = Path(temp_dir)
@@ -208,6 +247,20 @@ deletion:
             self.assertNotIn("data-explorer.example/dataset-", summary)
             self.assertIn("See the report for", summary)
             self.assertIn("\n\n*On or after Jan 1, 2026*\n• ", summary)
+
+            with patch("generate_cleanup_report.MAX_PDF_CANDIDATES", 100):
+                render_slack_summary(
+                    path,
+                    datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    candidates,
+                    "https://data-explorer.example/?file=cleanup-report.pdf",
+                    "https://data-explorer.example",
+                    candidates_url="https://data-explorer.example/?file=cleanup-candidates.csv",
+                )
+            summary = path.read_text(encoding="utf-8")
+            self.assertIn("<https://data-explorer.example/?file=cleanup-candidates.csv|Download the complete file and dataset list (CSV)>", summary)
+            self.assertIn("See the complete list above for", summary)
+            self.assertLessEqual(len(summary.rstrip("\n")), MAX_SLACK_TEXT_CHARS)
 
     def test_slack_summary_only_offers_dataset_action_when_applicable(self):
         with tempfile.TemporaryDirectory() as temp_dir:

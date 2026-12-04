@@ -417,7 +417,9 @@ def build_cleanup_window_entries(primary_inventory_df: pd.DataFrame,
                                  cold_storage_expire_days,
                                  notification_days,
                                  atomic_directories,
-                                 now_utc=None):
+                                 now_utc=None,
+                                 *,
+                                 notice_window=None):
     if now_utc is None:
         now_utc = datetime.now(timezone.utc)
 
@@ -460,12 +462,13 @@ def build_cleanup_window_entries(primary_inventory_df: pd.DataFrame,
     cleanup_df['ScheduledCleanupDate'] = pd.to_datetime(cleanup_df['ScheduledCleanupDate'], errors='coerce', utc=True)
     cleanup_df.dropna(subset=['SourceLastModified', 'ScheduledCleanupDate'], inplace=True)
 
-    cleanup_df = cleanup_df[
-        (cleanup_df['ScheduledCleanupDate'] >= now_ts) & (cleanup_df['ScheduledCleanupDate'] <= window_end)
-    ].copy()
-
-    if cleanup_df.empty:
-        return cleanup_df
+    dates = cleanup_df['ScheduledCleanupDate']
+    if notice_window is None:
+        in_window = dates.between(now_ts, window_end)
+    else:
+        start, end = notice_window
+        in_window = dates.between(start, end, inclusive='left')
+    cleanup_df = cleanup_df[in_window].copy()
 
     day_delta = cleanup_df['ScheduledCleanupDate'] - now_ts
     cleanup_df['DaysUntilCleanup'] = day_delta.dt.total_seconds().apply(lambda seconds: max(0, math.ceil(seconds / 86400)))

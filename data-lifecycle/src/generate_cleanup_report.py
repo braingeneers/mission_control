@@ -69,9 +69,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--report-uri", required=True)
     parser.add_argument("--report-url", help="Authenticated browser URL included in report summaries")
+    parser.add_argument("--candidates-url", help="Authenticated download URL for the complete candidate CSV")
     parser.add_argument("--data-explorer-url", default="https://data-explorer.braingeneers.gi.ucsc.edu")
     parser.add_argument("--as-of", help="UTC date/time for reproducible reports")
     return parser.parse_args()
+
+
+def monthly_notice_window(generated_at: datetime, months: int) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Use whole UTC dates between the monthly notices on the 15th."""
+    today = pd.Timestamp(generated_at).tz_convert("UTC").normalize()
+    notice_day = today.replace(day=15)
+    if notice_day > today:
+        notice_day -= pd.DateOffset(months=1)
+    day = pd.Timedelta(days=1)
+    return notice_day + day, notice_day + pd.DateOffset(months=months) + day
 
 
 def candidate_identifier(row: dict[str, object]) -> str:
@@ -558,6 +569,8 @@ def render_slack_summary(
     candidates: list[dict[str, object]],
     report_url: str,
     data_explorer_url: str,
+    *,
+    candidates_url: str | None = None,
 ) -> None:
     dataset_count = sum(item.get("target_type") == "atomic_dataset" for item in candidates)
     file_count = len(candidates) - dataset_count
@@ -586,11 +599,16 @@ def render_slack_summary(
             "and follow the steps to keep it available.",
             "",
             report_link,
+        ]
+        has_complete_list_link = bool(candidates_url and len(candidates) > MAX_PDF_CANDIDATES)
+        if has_complete_list_link:
+            lines.append(_slack_link(candidates_url, "Download the complete file and dataset list (CSV)"))
+        lines.extend([
             "",
             "*When could my data be removed?*",
             f"The first items listed could be removed on or after *{first_cleanup_date} (UTC)*. "
             "Each date heading shows when cleanup could begin for the items beneath it.",
-        ]
+        ])
         if online:
             lines.extend([
                 "",
@@ -628,6 +646,7 @@ def render_slack_summary(
         compact_names = compact_candidate_names(candidates)
         included = 0
         current_date = ""
+        more_destination = "the complete list above" if has_complete_list_link else "the report"
         for item, compact_name in zip(candidates, compact_names):
             deletion_date = _display_date(pd.to_datetime(item["policy_eligible_at"], utc=True))
             safe_name = _slack_text(" ".join(compact_name.splitlines())).replace("`", "'")
@@ -641,14 +660,14 @@ def render_slack_summary(
             candidate_line = f"• `{safe_name}`{detail}"
             new_lines = (["", f"*On or after {deletion_date}*"] if deletion_date != current_date else []) + [candidate_line]
             remaining = len(candidates) - included - 1
-            suffix = ["", f"See the report for {remaining:,} more."] if remaining else []
+            suffix = ["", f"See {more_destination} for {remaining:,} more."] if remaining else []
             if len("\n".join(lines + new_lines + suffix)) > MAX_SLACK_TEXT_CHARS:
                 break
             lines.extend(new_lines)
             current_date = deletion_date
             included += 1
         if included < len(candidates):
-            lines.extend(["", f"See the report for {len(candidates) - included:,} more."])
+            lines.extend(["", f"See {more_destination} for {len(candidates) - included:,} more."])
     rendered = "\n".join(lines)
     if len(rendered) > MAX_SLACK_TEXT_CHARS:
         raise ValueError("Slack-ready report summary exceeds its safe text limit.")
@@ -682,6 +701,8 @@ def main(args: argparse.Namespace) -> None:
         authoritative_markers=local,
     )
     deletion = config.get("deletion") or {}
+    months = deletion.get("notification_months")
+    notice_window = monthly_notice_window(generated_at, int(months)) if months is not None else None
     cleanup = build_cleanup_window_entries(
         local,
         glacier,
@@ -690,6 +711,7 @@ def main(args: argparse.Namespace) -> None:
         notification_days=int(deletion["notification_days"]),
         atomic_directories=(config.get("backup") or {}).get("atomic_directories") or [],
         now_utc=generated_at,
+        notice_window=notice_window,
     )
     candidates = build_candidates(cleanup, args.data_explorer_url)
     cost_rows = cost_appendix(
@@ -720,6 +742,7 @@ def main(args: argparse.Namespace) -> None:
         candidates,
         report_url,
         args.data_explorer_url,
+        candidates_url=args.candidates_url,
     )
     completion = {
         "schema_version": 1,

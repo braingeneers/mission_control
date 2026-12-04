@@ -57,7 +57,8 @@ Each report bundle contains interactive HTML, printable PDF, machine-readable
 CSV and JSON, and a bounded Slack announcement for data owners. The
 announcement explains why owners and users are being asked to review their data,
 links to the report PDF near the top, and groups candidates by the earliest date
-cleanup could begin in UTC. It explains how to keep a dataset online
+cleanup could begin in UTC. When the PDF cannot fit the full list, the notice
+also links to the complete candidate CSV. It explains how to keep a dataset online
 in Data Explorer and how to request restoration from Glacier after the online
 S3 copy is removed. Archive-only entries give the separate cleanup date for
 the Glacier copy. Workflows owns recipient selection and delivery.
@@ -87,6 +88,13 @@ Endpoint resolution remains `NRP_ENDPOINT`, then `ENDPOINT`, then
 An explicitly empty `GLACIER_PROFILE` selects the default AWS credential chain.
 
 ## Retention controls
+
+The pilot online S3 age is 2,531 days. The monthly report includes policy
+eligibility dates from the day after the latest UTC 15th through the 15th two
+calendar months later, inclusive. This gives unchanged candidates two scheduled
+notices before their eligibility day, including candidates dated on the 15th.
+Archive-only items use the same notification window and their own retention age.
+The backup comparison still uses its `notification_days` advisory window.
 
 The current Ceph `LastModified` timestamp on a zero-byte marker is the sole
 renewal signal:

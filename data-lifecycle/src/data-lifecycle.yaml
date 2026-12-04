@@ -10,11 +10,13 @@ aws_s3_glacier:
 # Data archival and retention-policy parameters
 deletion:
   # Age (in days) when current Ceph/S3 data is scheduled for deletion
-  s3_expire_days: 2160
+  s3_expire_days: 2531
   # Age (in days) when Glacier-only data is scheduled for deletion
   cold_storage_expire_days: 3650
-  # Forward-looking scheduled deletion window included in reports
+  # Forward-looking window used by the backup comparison's advisory output
   notification_days: 90
+  # Monthly retention notices use the UTC 15th and this many calendar months
+  notification_months: 2
 
 # Backup parameters
 backup:
