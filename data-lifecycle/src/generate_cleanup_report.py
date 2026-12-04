@@ -578,15 +578,18 @@ def render_slack_summary(
         dataset_label = "dataset" if dataset_count == 1 else "datasets"
         file_label = "file" if file_count == 1 else "files"
         lines = [
-            "*Please review data approaching its storage limit*",
+            "*Lab data storage notice · please check your datasets*",
+            "",
+            "We’re sharing this notice to give anyone who owns or uses the listed datasets or files "
+            "time to review them before cleanup begins. The lab keeps research data online for a "
+            "limited time to make room for new work. If you still need something, check its date below "
+            "and follow the steps to keep it available.",
             "",
             report_link,
             "",
             "*When could my data be removed?*",
             f"The first items listed could be removed on or after *{first_cleanup_date} (UTC)*. "
-            "Each date heading shows when cleanup could begin for the items beneath it. "
-            "The lab keeps research data online for a limited time to make room for new work. "
-            "If you still need something, please act before its date.",
+            "Each date heading shows when cleanup could begin for the items beneath it.",
         ]
         if online:
             lines.extend([
@@ -594,8 +597,7 @@ def render_slack_summary(
                 "*What happens to files removed from S3?*",
                 "S3 is where you normally open and download lab files. Before removing a file from S3, "
                 "the lab confirms its backup in Glacier, our long-term backup storage. "
-                "The Glacier copy stays available. Reply in this Slack thread if you need it restored. "
-                "Restoring from Glacier takes longer than downloading from S3.",
+                "The Glacier copy stays available. Reply in this Slack thread if you need it restored.",
             ])
             if any(item.get("phase") != "glacier" and item.get("target_type") == "atomic_dataset" for item in candidates):
                 explorer = _slack_link(data_explorer_url, "Data Explorer")

@@ -111,9 +111,11 @@ deletion:
                 encoding="utf-8"
             )
             self.assertTrue(slack_summary.startswith(
-                "*Please review data approaching its storage limit*\n\n"
-                "<https://data-explorer.example/report-1|Download the report (PDF)>\n\n"
+                "*Lab data storage notice · please check your datasets*\n\n"
+                "We’re sharing this notice to give anyone who owns or uses the listed datasets or files "
+                "time to review them before cleanup begins."
             ))
+            self.assertIn("<https://data-explorer.example/report-1|Download the report (PDF)>\n\n", slack_summary)
             self.assertIn("on or after *Jan 11, 2026 (UTC)*", slack_summary)
             self.assertIn("Each date heading shows when cleanup could begin", slack_summary)
             self.assertIn("1 dataset and 2 standalone files", slack_summary)
@@ -123,6 +125,7 @@ deletion:
             )
             self.assertIn("Before removing a file from S3", slack_summary)
             self.assertIn("The Glacier copy stays available. Reply in this Slack thread if you need it restored.", slack_summary)
+            self.assertNotIn("takes longer", slack_summary)
             self.assertIn("Their dates apply to the Glacier copy itself.", slack_summary)
             self.assertIn(
                 "\n\n*On or after Jan 11, 2026*\n• `run-a` (2 files)\n• `file.bin`\n\n"
