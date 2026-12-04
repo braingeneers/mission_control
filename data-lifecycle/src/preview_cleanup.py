@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import csv
 import hashlib
 import io
@@ -14,7 +13,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
@@ -40,9 +39,12 @@ REPORT_BUCKET = "braingeneers"
 REPORT_PREFIX = "services/data-lifecycle/cleanup-reports/"
 ARCHIVE_BUCKET = "braingeneers-backups-glacier"
 ARCHIVE_CLASSES = {"GLACIER", "DEEP_ARCHIVE"}
-HELPDESK_CHANNEL = "C08NSDULLR1"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 MAX_REPORT_BYTES = 64 * 1024 * 1024
+COMPLETION_FILE = "completion-manifest.json"
+REPORT_JSON = "cleanup-report.json"
+REPORT_CSV = "cleanup-candidates.csv"
+REPORT_NOTICE = "cleanup-report-slack.txt"
 READ_WORKERS = 8
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 UNSAFE_KEY = re.compile(r"[\x00-\x1f\x7f]")
@@ -53,13 +55,9 @@ class ValidationError(ValueError):
 
 
 @dataclass(frozen=True)
-class Notice:
+class ReportPublication:
     run_id: str
-    scheduled: datetime
-    accepted: datetime
-    report_sha256: str
-    csv_sha256: str
-    slack_ts: str
+    published_at: datetime
 
 
 class StorageReader:
@@ -80,17 +78,17 @@ class StorageReader:
         for page in self._client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
             yield from page.get("Contents", ())
 
-    def report_file(self, run_id: str, filename: str, digest: str) -> bytes:
-        if not DIGEST.fullmatch(digest):
-            raise ValidationError(f"invalid {filename} digest for notice run {run_id}")
+    def report_file(self, run_id: str, filename: str, published_at: datetime) -> bytes:
         key = f"{REPORT_PREFIX}{run_id}/{filename}"
         response = self._client.get_object(Bucket=REPORT_BUCKET, Key=key)
         with response["Body"] as body:
-            if not 0 <= response["ContentLength"] <= MAX_REPORT_BYTES:
-                raise ValidationError(f"{filename} exceeds the preview read limit for notice run {run_id}")
+            if utc_datetime(response["LastModified"]) > published_at:
+                raise ValidationError(f"{filename} is newer than the completion marker for report {run_id}")
+            if not 0 < response["ContentLength"] <= MAX_REPORT_BYTES:
+                raise ValidationError(f"{filename} is empty or exceeds the preview read limit for report {run_id}")
             data = body.read(MAX_REPORT_BYTES + 1)
-        if len(data) != response["ContentLength"] or hashlib.sha256(data).hexdigest() != digest:
-            raise ValidationError(f"{filename} digest does not match accepted Slack notice for run {run_id}")
+        if len(data) != response["ContentLength"]:
+            raise ValidationError(f"{filename} could not be read in full for report {run_id}")
         return data
 
 
@@ -107,35 +105,25 @@ def build_readers(nrp_endpoint: str) -> tuple[StorageReader, StorageReader]:
     return StorageReader(online), StorageReader(archive)
 
 
-def validate_context(encoded: str) -> tuple[datetime, dict, list[Notice]]:
-    if not encoded:
-        raise ValidationError("trusted cleanup launch context is missing")
-    context = json.loads(base64.b64decode(encoded, validate=True))
-    if context["schema_version"] != 1:
-        raise ValidationError("unsupported cleanup launch context version")
-    modes = {tier: context.get(f"{tier}_mode", "dry_run") for tier in ("s3", "glacier")}
-    if any(value != "dry_run" for value in modes.values()):
-        raise ValidationError("this release requires dry_run for both S3 and Glacier")
-    as_of = utc_datetime(context["as_of_utc"])
-    if as_of > datetime.now(timezone.utc):
-        raise ValidationError("cleanup launch context is dated in the future")
-    notices = {}
-    for row in context["notices"]:
-        run_id = str(UUID(str(row["run_id"])))
-        UUID(str(row["schedule_id"]))
-        scheduled = utc_datetime(row["scheduled_for"])
-        accepted = utc_datetime(row["delivered_at"])
-        local = scheduled.astimezone(PACIFIC)
-        if (
-            row["channel_id"] != HELPDESK_CHANNEL
-            or not re.fullmatch(r"\d{10,}\.\d{6}", row["slack_ts"])
-            or (local.day, local.hour, local.minute, local.second, local.microsecond) != (15, 9, 0, 0, 0)
-            or not scheduled <= accepted < as_of
-            or run_id in notices
-        ):
-            raise ValidationError(f"invalid accepted helpdesk notice evidence for run {run_id}")
-        notices[run_id] = Notice(run_id, scheduled, accepted, row["report_sha256"], row["csv_sha256"], row["slack_ts"])
-    return as_of, modes, sorted(notices.values(), key=lambda item: (item.scheduled, item.run_id))
+def report_publications(online: StorageReader, first_report: date, as_of: datetime) -> list[ReportPublication]:
+    publications = []
+    for entry in online.list(REPORT_BUCKET, REPORT_PREFIX):
+        key = entry["Key"]
+        if not key.startswith(REPORT_PREFIX):
+            raise ValidationError("storage listing escaped the retention report prefix")
+        run_id, _, filename = key.removeprefix(REPORT_PREFIX).partition("/")
+        if filename != COMPLETION_FILE:
+            continue
+        try:
+            if str(UUID(run_id)) != run_id:
+                continue
+        except ValueError:
+            continue
+        published_at = utc_datetime(entry["LastModified"])
+        local = published_at.astimezone(PACIFIC)
+        if local.date() >= first_report and local.day == 15 and local.hour >= 9 and published_at < as_of:
+            publications.append(ReportPublication(run_id, published_at))
+    return sorted(publications, key=lambda item: (item.published_at, item.run_id))
 
 
 def maturity_cutoff(as_of: datetime) -> datetime:
@@ -144,25 +132,44 @@ def maturity_cutoff(as_of: datetime) -> datetime:
     return datetime(year, month + 1, 15, 9, tzinfo=PACIFIC).astimezone(timezone.utc)
 
 
-def load_candidates(online: StorageReader, notice: Notice) -> list[dict]:
-    report = json.loads(online.report_file(notice.run_id, "cleanup-report.json", notice.report_sha256))
-    csv_data = online.report_file(notice.run_id, "cleanup-candidates.csv", notice.csv_sha256)
+def load_candidates(online: StorageReader, publication: ReportPublication) -> tuple[list[dict], dict]:
+    run_id = publication.run_id
+    root = f"s3://{REPORT_BUCKET}/{REPORT_PREFIX}{run_id}/"
+    manifest = json.loads(online.report_file(run_id, COMPLETION_FILE, publication.published_at))
+    generated_at = utc_datetime(manifest["completed_at_utc"])
+    local = generated_at.astimezone(PACIFIC)
+    if (
+        manifest["schema_version"] != 1 or manifest["status"] != "complete"
+        or manifest["run_id"] != run_id or manifest["report_uri"] != root
+        or any(manifest["artifacts"].get(name) != root + name for name in (REPORT_JSON, REPORT_CSV, REPORT_NOTICE))
+        or local.date() != publication.published_at.astimezone(PACIFIC).date()
+        or local.hour < 9 or generated_at > publication.published_at
+    ):
+        raise ValidationError(f"invalid monthly completion manifest for report {run_id}")
+
+    notice_artifact = online.head(REPORT_BUCKET, f"{REPORT_PREFIX}{run_id}/{REPORT_NOTICE}")
+    if (not notice_artifact or notice_artifact["ContentLength"] < 1
+            or utc_datetime(notice_artifact["LastModified"]) > publication.published_at):
+        raise ValidationError(f"missing or changed notice text artifact for report {run_id}")
+    report_bytes = online.report_file(run_id, REPORT_JSON, publication.published_at)
+    report = json.loads(report_bytes)
+    csv_data = online.report_file(run_id, REPORT_CSV, publication.published_at)
     fields = (
         "candidate_id", "phase", "target_type", "target", "object_count",
         "effective_last_modified", "policy_eligible_at", "membership_sha256",
     )
     reader = csv.DictReader(io.StringIO(csv_data.decode("utf-8"), newline=""), strict=True)
     if reader.fieldnames is None or not set(fields).issubset(reader.fieldnames):
-        raise ValidationError(f"invalid announced CSV columns for run {notice.run_id}")
+        raise ValidationError(f"invalid candidate CSV columns for report {run_id}")
     rows = list(reader)
     candidates = report["candidates"]
     if (
-        report["schema_version"] != 1 or report["run_id"] != notice.run_id
+        report["schema_version"] != 1 or report["run_id"] != run_id
         or report["status"] != "complete" or report["deletion_enabled"] is not False
-        or not notice.scheduled <= utc_datetime(report["generated_at_utc"]) <= notice.accepted
+        or utc_datetime(report["generated_at_utc"]) != generated_at
         or report["candidate_count"] != len(candidates) or len(rows) != len(candidates)
     ):
-        raise ValidationError(f"invalid report or incomplete notice roster for run {notice.run_id}")
+        raise ValidationError(f"invalid or incomplete candidate list for report {run_id}")
     seen = set()
     for candidate, row in zip(candidates, rows):
         if (
@@ -171,9 +178,16 @@ def load_candidates(online: StorageReader, notice: Notice) -> list[dict]:
             or candidate["deletion_enabled"] is not False
             or any(row[field] != ("" if candidate[field] is None else str(candidate[field])) for field in fields)
         ):
-            raise ValidationError(f"report does not agree with the announced CSV for run {notice.run_id}")
+            raise ValidationError(f"report JSON does not agree with candidate CSV for report {run_id}")
         seen.add((candidate["phase"], candidate["target"]))
-    return candidates
+    proof = {
+        "run_id": run_id,
+        "manifest_uri": root + COMPLETION_FILE,
+        "published_at_utc": publication.published_at.isoformat(),
+        "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+        "csv_sha256": hashlib.sha256(csv_data).hexdigest(),
+    }
+    return candidates, proof
 
 
 def member(key: str, length: int, modified: datetime) -> Member:
@@ -234,7 +248,7 @@ class CandidateValidator:
             raise ValidationError(f"nonzero lifecycle control object {found.key}")
         return found
 
-    def validate(self, candidate: dict, notice: Notice) -> tuple[str, list[dict]]:
+    def validate(self, candidate: dict, report_run_id: str) -> tuple[str, list[dict]]:
         phase, target, kind = (candidate[key] for key in ("phase", "target", "target_type"))
         eligible = utc_datetime(candidate["policy_eligible_at"])
         effective = utc_datetime(candidate["effective_last_modified"])
@@ -251,7 +265,7 @@ class CandidateValidator:
         if eligible > self.as_of or effective + timedelta(days=self.ages[phase]) > self.as_of:
             return "not_yet_eligible", []
         if eligible != effective + timedelta(days=self.ages[phase]):
-            raise ValidationError("current retention policy does not match the accepted notice")
+            raise ValidationError("current retention policy does not match the published report")
         proof = candidate["membership_sha256"]
         if not isinstance(proof, str) or not DIGEST.fullmatch(proof):
             raise ValidationError("notice does not identify exact object membership")
@@ -310,7 +324,7 @@ class CandidateValidator:
                 "key": name.split("/", 1)[1] if phase == "s3" else name,
                 "size": info.size,
                 "candidate_id": candidate["candidate_id"],
-                "notice_run_id": notice.run_id,
+                "report_run_id": report_run_id,
                 "policy_eligible_at": candidate["policy_eligible_at"],
             })
         return "verified", operations
@@ -326,42 +340,47 @@ READ_FAILURES = (BotoCoreError, ClientError, csv.Error, KeyError, TypeError, Val
 PREVIEW_FAILURES = (*READ_FAILURES, OSError, yaml.YAMLError)
 
 
-def preview(encoded: str, config_path: Path, nrp_endpoint: str, make_readers=build_readers) -> tuple[dict, list[dict]]:
+def preview(
+    config_path: Path, nrp_endpoint: str, *, s3_mode: str = "dry_run", glacier_mode: str = "dry_run",
+    as_of: datetime | None = None, make_readers=build_readers,
+) -> tuple[dict, list[dict]]:
     report = {"schema_version": 1, "status": "blocked", "deletion_enabled": False, "errors": []}
     try:
-        as_of, modes, notices = validate_context(encoded)
+        as_of = utc_datetime(as_of or datetime.now(timezone.utc))
         cutoff = maturity_cutoff(as_of)
-        report.update(as_of_utc=as_of.isoformat(), mature_notice_cutoff_utc=cutoff.isoformat(), modes=modes)
-        if not notices:
-            raise ValidationError("no accepted prior retention notice in #braingeneers-helpdesk")
+        cutoff_date = cutoff.astimezone(PACIFIC).date()
+        modes = {"s3": s3_mode, "glacier": glacier_mode}
+        report.update(as_of_utc=as_of.isoformat(), mature_report_cutoff_date=cutoff_date.isoformat(), modes=modes,
+                      notice_evidence="completed_retention_report_in_s3", prior_reports=[])
+        if any(mode != "dry_run" for mode in modes.values()):
+            raise ValidationError("this release requires dry_run for both S3 and Glacier")
         config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        first_report = date.fromisoformat(config["cleanup_preview"]["first_monthly_report_date"])
         online, archive = make_readers(nrp_endpoint)
+        publications = report_publications(online, first_report, as_of)
+        if not publications:
+            raise ValidationError("no completed prior monthly retention report in S3")
         selected = {}
-        cutoff_month = cutoff.astimezone(PACIFIC).date().replace(day=1)
-        for notice in notices:
-            candidates = load_candidates(online, notice)
-            acceptance_month = notice.accepted.astimezone(PACIFIC).date().replace(day=1)
-            if notice.scheduled > cutoff or acceptance_month > cutoff_month:
+        for publication in publications:
+            candidates, proof = load_candidates(online, publication)
+            report["prior_reports"].append(proof)
+            if publication.published_at.astimezone(PACIFIC).date() > cutoff_date:
                 continue
             for candidate in candidates:
                 target = candidate["phase"], candidate["target"]
                 prior = selected.get(target)
                 identity = candidate["candidate_id"], candidate["membership_sha256"]
                 if prior is None or (prior[0]["candidate_id"], prior[0]["membership_sha256"]) != identity:
-                    selected[target] = candidate, notice
-        report["accepted_notices"] = [
-            {"run_id": notice.run_id, "scheduled_for": notice.scheduled.isoformat(), "slack_ts": notice.slack_ts}
-            for notice in notices
-        ]
+                    selected[target] = candidate, publication.run_id
         validator = CandidateValidator(config, online, archive, as_of)
     except PREVIEW_FAILURES as error:
         report["errors"].append(failed_read(error))
         return report, []
 
     def verify(pair):
-        candidate, notice = pair
+        candidate, report_run_id = pair
         try:
-            outcome, operations = validator.validate(candidate, notice)
+            outcome, operations = validator.validate(candidate, report_run_id)
             return outcome, operations, None
         except READ_FAILURES as error:
             return "blocked", [], f"{candidate['phase']} {candidate['target']}: {failed_read(error)}"
@@ -390,14 +409,14 @@ def write_preview(output: Path, report: dict, rows: list[dict]) -> None:
     report["operations_by_tier"] = dict(Counter(row["operation"] for row in rows))
     (output / "cleanup-preview.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     with (output / "cleanup-operations.csv").open("w", encoding="utf-8", newline="") as stream:
-        columns = ["operation", "bucket", "key", "size", "candidate_id", "notice_run_id", "policy_eligible_at"]
+        columns = ["operation", "bucket", "key", "size", "candidate_id", "report_run_id", "policy_eligible_at"]
         writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
     human = ["# Data retention cleanup preview", "", "Both storage tiers are in dry run. No data was removed.", "",
              f"Validation result: **{report['status']}**", f"Objects proposed: **{len(rows):,}**", ""]
     if rows:
-        human.append("See `cleanup-operations.csv` for every exact object path and its accepted notice run.")
+        human.append("See `cleanup-operations.csv` for every exact object path and its completed retention report.")
     if report.get("target_outcomes"):
         human.extend(["", "## Candidate outcomes", ""])
         human.extend(f"- {outcome.replace('_', ' ')}: {count:,}" for outcome, count in sorted(report["target_outcomes"].items()))
@@ -410,12 +429,13 @@ def write_preview(output: Path, report: dict, rows: list[dict]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--context-b64", required=True)
+    parser.add_argument("--s3-mode", default="dry_run")
+    parser.add_argument("--glacier-mode", default="dry_run")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--nrp-endpoint", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    report, rows = preview(args.context_b64, args.config, args.nrp_endpoint)
+    report, rows = preview(args.config, args.nrp_endpoint, s3_mode=args.s3_mode, glacier_mode=args.glacier_mode)
     write_preview(args.output_dir, report, rows)
 
 

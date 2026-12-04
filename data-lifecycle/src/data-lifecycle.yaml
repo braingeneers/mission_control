@@ -18,6 +18,10 @@ deletion:
   # Monthly retention notices use the UTC 15th and this many calendar months
   notification_months: 2
 
+# Start of the production 15th-of-month retention report schedule.
+cleanup_preview:
+  first_monthly_report_date: '2026-12-15'
+
 # Backup parameters
 backup:
   # Base paths to include in backup

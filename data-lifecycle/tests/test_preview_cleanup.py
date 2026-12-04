@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import base64
 import csv
-import hashlib
 import io
 import json
 import sys
@@ -18,16 +16,16 @@ from botocore.exceptions import ClientError
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from cleanup_membership import Member, candidate_identifier, membership_sha256
+from cleanup_membership import Member, candidate_identifier, membership_sha256, utc_datetime
 from preview_cleanup import ARCHIVE_BUCKET, REPORT_PREFIX, StorageReader, maturity_cutoff, preview, write_preview
 
 RUN_ID = "50476cfd-1d37-4b10-9a67-d6ea0ab4fff0"
-SCHEDULE_ID = "1eb9482f-74dc-4998-99e8-dc516801ff15"
 STAMP = datetime(2026, 1, 4, 10, tzinfo=timezone.utc)
 SCHEDULED = "2026-01-15T17:00:00Z"
 AS_OF = "2026-03-10T16:00:00Z"
 CONFIG = {"backup": {"include_paths": ["s3://braingeneers/"], "atomic_directories": ["braingeneers/ephys/*"]},
-          "deletion": {"s3_expire_days": 30, "cold_storage_expire_days": 60}}
+          "deletion": {"s3_expire_days": 30, "cold_storage_expire_days": 60},
+          "cleanup_preview": {"first_monthly_report_date": "2026-01-15"}}
 
 
 class RecordingStorage:
@@ -60,8 +58,10 @@ class RecordingStorage:
 
     def get_object(self, Bucket, Key):
         self.calls.append(("get_object", Bucket, Key))
-        content = self.objects[Bucket, Key]["content"]
-        return {"ContentLength": len(content), "Body": io.BytesIO(content)}
+        if (Bucket, Key) not in self.objects:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        data = self.objects[Bucket, Key]
+        return {**data, "Body": io.BytesIO(data["content"])}
 
     def add(self, bucket, key, size, when=STAMP, **other):
         self.objects[bucket, key] = {"ContentLength": size, "LastModified": when, **other}
@@ -86,8 +86,9 @@ class CleanupPreviewTest(unittest.TestCase):
         self.archive = RecordingStorage()
         self.reader_factory = Mock(return_value=(StorageReader(self.online), StorageReader(self.archive)))
 
-    def walk(self, candidates=(), *, as_of=AS_OF, patch_notice=None, patch_context=None, csv_rows=None):
-        report = {"schema_version": 1, "run_id": RUN_ID, "generated_at_utc": "2026-01-15T17:30:00Z", "status": "complete",
+    def publish(self, candidates=(), *, generated="2026-01-15T17:30:00Z", published="2026-01-15T17:40:00Z",
+                manifest_patch=None, csv_rows=None, omit=None, run_id=RUN_ID):
+        report = {"schema_version": 1, "run_id": run_id, "generated_at_utc": generated, "status": "complete",
                   "deletion_enabled": False, "candidate_count": len(candidates), "candidates": candidates}
         report_bytes = json.dumps(report).encode()
         keys = ["candidate_id", "phase", "target_type", "target", "object_count", "effective_last_modified",
@@ -96,37 +97,44 @@ class CleanupPreviewTest(unittest.TestCase):
         writer = csv.DictWriter(stream, fieldnames=keys)
         writer.writeheader()
         writer.writerows(candidates if csv_rows is None else csv_rows)
-        csv_bytes = stream.getvalue().encode()
-        for name, data in [("cleanup-report.json", report_bytes), ("cleanup-candidates.csv", csv_bytes)]:
-            self.online.objects["braingeneers", f"{REPORT_PREFIX}{RUN_ID}/{name}"] = {"content": data}
-        notice = {"run_id": RUN_ID, "schedule_id": SCHEDULE_ID, "scheduled_for": SCHEDULED,
-                  "delivered_at": "2026-01-15T17:40:00Z", "channel_id": "C08NSDULLR1", "slack_ts": "1768498800.000001",
-                  "report_sha256": hashlib.sha256(report_bytes).hexdigest(), "csv_sha256": hashlib.sha256(csv_bytes).hexdigest()}
-        notice.update(patch_notice or {})
-        context = {"schema_version": 1, "as_of_utc": as_of, "notices": [notice]}
-        context.update(patch_context or {})
-        return preview(base64.b64encode(json.dumps(context).encode()).decode(), self.config, "http://storage", self.reader_factory)
+        files = {"cleanup-report.json": report_bytes, "cleanup-candidates.csv": stream.getvalue().encode(),
+                 "cleanup-report-slack.txt": b"Notice text and candidate CSV link."}
+        root = f"s3://braingeneers/{REPORT_PREFIX}{run_id}/"
+        manifest = {"schema_version": 1, "run_id": run_id, "status": "complete", "completed_at_utc": generated,
+                    "report_uri": root, "artifacts": {name: root + name for name in files}}
+        manifest.update(manifest_patch or {})
+        files["completion-manifest.json"] = json.dumps(manifest).encode()
+        for name, data in files.items():
+            key = "braingeneers", f"{REPORT_PREFIX}{run_id}/{name}"
+            if name == omit:
+                self.online.objects.pop(key, None)
+                continue
+            self.online.add(*key, len(data), utc_datetime(published), content=data)
+
+    def evaluate(self, *, as_of=AS_OF, **modes):
+        return preview(self.config, "http://storage", as_of=utc_datetime(as_of), make_readers=self.reader_factory, **modes)
+
+    def walk(self, candidates=(), *, as_of=AS_OF, modes=None, **publication):
+        self.publish(candidates, **publication)
+        return self.evaluate(as_of=as_of, **(modes or {}))
 
     def add_standard(self, key="personal/files.bin"):
         self.online.add("braingeneers", key, 8)
         self.archive.add(ARCHIVE_BUCKET, f"braingeneers/{key}", 8, STAMP + timedelta(days=1), StorageClass="DEEP_ARCHIVE")
         return make_candidate("s3", "file", f"braingeneers/{key}", [Member(f"braingeneers/{key}", 8, STAMP)], 30)
 
-    def test_december_no_notice_fails_before_any_storage_client(self):
-        result, rows = self.walk(as_of="2026-12-01T18:00:00Z", patch_context={"notices": []})
+    def test_december_start_rejects_older_canaries_and_writes_blocked_audit(self):
+        config = {**CONFIG, "cleanup_preview": {"first_monthly_report_date": "2026-12-15"}}
+        self.config.write_text(yaml.safe_dump(config))
+        self.publish(generated="2026-10-15T16:03:00Z", published="2026-10-15T16:05:00Z")
+        result, rows = self.evaluate(as_of="2026-12-10T17:00:00Z")
         self.assertEqual((result["status"], rows), ("blocked", []))
-        self.assertIn("no accepted prior retention notice", result["errors"][0])
-        self.reader_factory.assert_not_called()
+        self.assertEqual(result["errors"], ["no completed prior monthly retention report in S3"])
+        self.assertEqual(self.online.calls, [("list_objects_v2", "braingeneers", REPORT_PREFIX)])
+        self.assertEqual(self.archive.calls, [])
         write_preview(self.temp, result, rows)
         self.assertIn("No operations were proposed", (self.temp / "cleanup-preview.md").read_text())
         self.assertEqual(len((self.temp / "cleanup-operations.csv").read_text().splitlines()), 1)
-
-    def test_missing_bad_and_future_context_fail_before_storage(self):
-        for invalid in ("", "not-base64!!", base64.b64encode(b'{"schema_version":1,"as_of_utc":"2099-01-01T00:00:00Z"}').decode()):
-            with self.subTest(invalid=invalid):
-                result, rows = preview(invalid, self.config, "http://storage", self.reader_factory)
-                self.assertEqual((result["status"], rows), ("blocked", []))
-        self.reader_factory.assert_not_called()
 
     def test_both_modes_default_to_dry_run_and_either_active_mode_blocks(self):
         good = self.add_standard()
@@ -138,27 +146,45 @@ class CleanupPreviewTest(unittest.TestCase):
         for settings in ({"s3_mode": "production"}, {"glacier_mode": "production"},
                          {"s3_mode": "DRY_RUN"}, {"glacier_mode": False}):
             with self.subTest(settings=settings):
-                result, rows = self.walk([good], patch_context=settings)
+                result, rows = self.walk([good], modes=settings)
                 self.assertEqual((result["status"], rows), ("blocked", []))
                 self.assertIn("requires dry_run for both", result["errors"][0])
         self.reader_factory.assert_not_called()
 
-    def test_wrong_helpdesk_and_unscheduled_or_late_acceptance_fail(self):
-        for invalid in ({"channel_id": "C0BQXR5NQ5D"}, {"scheduled_for": "2026-01-14T17:00:00Z"},
-                        {"delivered_at": AS_OF}, {"slack_ts": ""}, {"run_id": 123}):
-            with self.subTest(invalid=invalid):
-                result, rows = self.walk(patch_notice=invalid)
+    def test_unpublished_ad_hoc_early_and_future_artifacts_do_not_count(self):
+        publications = ({"omit": "completion-manifest.json"},
+                        {"generated": "2026-01-14T17:30:00Z", "published": "2026-01-14T17:40:00Z"},
+                        {"generated": "2026-01-15T16:45:00Z", "published": "2026-01-15T16:50:00Z"},
+                        {"generated": "2026-03-15T16:40:00Z", "published": "2026-03-15T16:45:00Z"},
+                        {"run_id": "manual-run"})
+        for publication in publications:
+            with self.subTest(publication=publication):
+                self.online.objects.clear()
+                result, rows = self.walk(**publication)
                 self.assertEqual((result["status"], rows), ("blocked", []))
-        self.reader_factory.assert_not_called()
+                self.assertIn("no completed prior monthly retention report", result["errors"][0])
+        self.assertEqual(self.archive.calls, [])
 
-    def test_digest_mismatch_and_csv_roster_mismatch_block(self):
+    def test_manifest_partial_objects_and_roster_mismatch_block(self):
         good = self.add_standard()
-        for changes in ({"patch_notice": {"report_sha256": "a" * 64}}, {"csv_rows": []},
+        for changes in ({"manifest_patch": {"status": "partial"}}, {"manifest_patch": {"artifacts": {}}},
+                        {"manifest_patch": {"report_uri": "s3://other/report/"}},
+                        {"omit": "cleanup-report-slack.txt"}, {"omit": "cleanup-report.json"}, {"csv_rows": []},
                         {"csv_rows": [{**good, "target": "braingeneers/personal/other.bin"}]}):
             with self.subTest(changes=changes):
                 result, rows = self.walk([good], **changes)
                 self.assertEqual((result["status"], rows), ("blocked", []))
-        self.assertTrue(all(op == "get_object" for op, _, _ in self.online.calls))
+        self.assertEqual(self.archive.calls, [])
+
+    def test_candidate_artifact_rewritten_after_completion_blocks(self):
+        good = self.add_standard()
+        self.publish([good])
+        key = "braingeneers", f"{REPORT_PREFIX}{RUN_ID}/cleanup-candidates.csv"
+        self.online.objects[key]["LastModified"] += timedelta(seconds=1)
+        result, rows = self.evaluate()
+        self.assertEqual((result["status"], rows), ("blocked", []))
+        self.assertIn("newer than the completion marker", result["errors"][0])
+        self.assertEqual(self.archive.calls, [])
 
     def test_two_report_cycles_and_delayed_eligibility(self):
         self.assertEqual(maturity_cutoff(datetime.fromisoformat("2026-03-10T16:00:00+00:00")).isoformat(), SCHEDULED.replace("Z", "+00:00"))
@@ -166,7 +192,7 @@ class CleanupPreviewTest(unittest.TestCase):
         good = self.add_standard()
         result, rows = self.walk([good], as_of="2026-02-10T17:00:00Z")
         self.assertEqual((result["status"], rows), ("no_work", []))
-        self.assertTrue(all(op == "get_object" for op, _, _ in self.online.calls))
+        self.assertEqual(self.archive.calls, [])
         late = make_candidate("s3", "file", good["target"], [], 30, effective=datetime(2026, 2, 13, tzinfo=timezone.utc))
         late["object_count"] = 1
         result, rows = self.walk([late])
@@ -175,13 +201,17 @@ class CleanupPreviewTest(unittest.TestCase):
         result, rows = self.walk([good], as_of="2026-04-10T16:00:00Z")
         self.assertEqual((result["status"], len(rows)), ("ready", 1))
 
-    def test_late_delivery_cannot_start_maturity_in_its_earlier_scheduled_month(self):
+    def test_published_report_evidence_records_canonical_manifest_and_hashes(self):
         good = self.add_standard()
-        late = {"delivered_at": "2026-02-01T20:00:00Z"}
-        result, rows = self.walk([good], patch_notice=late)
-        self.assertEqual((result["status"], rows), ("no_work", []))
-        result, rows = self.walk([good], patch_notice=late, as_of="2026-04-10T16:00:00Z")
+        result, rows = self.walk([good])
         self.assertEqual((result["status"], len(rows)), ("ready", 1))
+        self.assertEqual(result["notice_evidence"], "completed_retention_report_in_s3")
+        self.assertEqual(rows[0]["report_run_id"], RUN_ID)
+        evidence = result["prior_reports"][0]
+        self.assertEqual(evidence["manifest_uri"], f"s3://braingeneers/{REPORT_PREFIX}{RUN_ID}/completion-manifest.json")
+        self.assertEqual(evidence["published_at_utc"], "2026-01-15T17:40:00+00:00")
+        for field in ("report_sha256", "csv_sha256"):
+            self.assertRegex(evidence[field], "^[a-f0-9]{64}$")
 
     def test_required_archive_absence_and_permission_errors_block_entire_batch(self):
         good = self.add_standard()

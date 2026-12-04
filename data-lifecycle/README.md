@@ -112,25 +112,24 @@ marker does not extend retention after its current Ceph marker is removed.
 
 ## Monthly cleanup preview
 
-Workflows runs this job on the 10th. It requires a previous successful
-helpdesk notice with a Slack receipt bound to the exact report JSON and the
-complete announced CSV. The report JSON and CSV include a membership
-fingerprint of exact key, size, and modification time for each candidate.
-An ambiguous source key or missing inventory metadata cannot be used as proof.
+Workflows runs this job on the 10th. It looks for a completed retention
+policy report in S3 and uses publication of the report as evidence of notice.
+The preview checks the run-specific completion manifest, candidate JSON and
+CSV, and notice text artifact. The production reporting calendar starts
+December 15, 2026, so older trial bundles cannot satisfy the check.
 
-An item can be proposed after the 15th notice of two cycles earlier and
-its own eligibility timestamp. Items due later than the 10th carry forward.
-The preview checks live keys, sizes, timestamps and Ceph retention controls.
-It also requires a current same-key and same-size long-term Glacier copy
-at least as new as each S3 object, or live Ceph absence for a Glacier-only
+An item can be proposed after a qualifying report from two cycles earlier
+and its own eligibility timestamp. Items due later than the 10th carry
+forward. Preview checks live keys, sizes, timestamps and Ceph retention
+controls. It also requires a current same-key and same-size long-term Glacier
+copy at least as new as each S3 object, or live Ceph absence for a Glacier-only
 candidate. These metadata checks do not compare archive object content hashes.
 
-`DATA_LIFECYCLE_S3_DELETE_MODE` and `DATA_LIFECYCLE_GLACIER_DELETE_MODE` are
-owned by Workflows backend Compose and default independently to `dry_run`.
-The preview validates the frozen launch settings and rejects any other mode.
-The worker has no delete operation. It lists the exact targets in a per-run
-CSV and writes a validation report. If a required check fails, the workflow
-publishes the blocked report and fails with an empty operation list.
+The independent Workflows parameters `s3_mode` and `glacier_mode` default
+to `dry_run`. The preview rejects any other value. The worker has no delete
+operation. Every run writes a separate validation report and a CSV of exact
+targets. If a required check fails, the workflow publishes the blocked
+report and fails with an empty operation list.
 
 ## Build, test, and publish
 
