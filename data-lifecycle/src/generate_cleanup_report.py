@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import html
 import json
 from collections import Counter
@@ -21,6 +20,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
 
+from cleanup_membership import Member, candidate_identifier, membership_sha256
 from generate_puts_deletes import (
     apply_last_modified_updates,
     build_cleanup_window_entries,
@@ -83,14 +83,6 @@ def monthly_notice_window(generated_at: datetime, months: int) -> tuple[pd.Times
         notice_day -= pd.DateOffset(months=1)
     day = pd.Timedelta(days=1)
     return notice_day + day, notice_day + pd.DateOffset(months=months) + day
-
-
-def candidate_identifier(row: dict[str, object]) -> str:
-    payload = "|".join(
-        str(row.get(key) or "")
-        for key in ("phase", "target_type", "target", "effective_last_modified", "policy_eligible_at")
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()[:32]
 
 
 def deep_link(base_url: str, phase: str, grouping_type: str, grouping_key: str, bucket_key: str, candidate_id: str) -> str:
@@ -169,6 +161,32 @@ def build_candidates(cleanup: pd.DataFrame, base_url: str) -> list[dict[str, obj
     return candidates
 
 
+def add_membership_proofs(candidates: list[dict], cleanup: pd.DataFrame, inventories: dict) -> None:
+    """Fingerprint only exact raw keys with unambiguous inventory metadata."""
+    if not candidates:
+        return
+    groups = cleanup.groupby(["CleanupPhase", "GroupingType", "GroupingKey"])["BucketKey"].agg(list)
+    by_phase = {}
+    for phase, inventory in inventories.items():
+        keys = set(cleanup.loc[cleanup["CleanupPhase"] == phase, "BucketKey"])
+        rows = inventory.loc[inventory["BucketKey"].isin(keys)]
+        rows = rows.loc[~rows["BucketKey"].duplicated(keep=False)]
+        rows = rows.assign(Size=pd.to_numeric(rows["Size"], errors="coerce"))
+        rows = rows.dropna(subset=["RawBucketKey", "LastModified", "Size"])
+        rows = rows.loc[(rows["BucketKey"] == rows["RawBucketKey"]) & (rows["Size"] >= 0) & (rows["Size"] % 1 == 0)]
+        by_phase[phase] = {
+            row.BucketKey: Member(row.BucketKey, int(row.Size), row.LastModified)
+            for row in rows.itertuples(index=False)
+        }
+    for item in candidates:
+        phase, target = item["phase"], item["target"]
+        keys = groups.get((phase, "atomic", target), ()) if item["target_type"] == "atomic_dataset" else [target]
+        available = by_phase[phase]
+        item["membership_sha256"] = None
+        if len(keys) == item["object_count"] == len(set(keys)) and all(key in available for key in keys):
+            item["membership_sha256"] = membership_sha256(available[key] for key in keys)
+
+
 def write_candidates_csv(path: Path, candidates: list[dict[str, object]]) -> None:
     fields = [
         "candidate_id",
@@ -181,6 +199,7 @@ def write_candidates_csv(path: Path, candidates: list[dict[str, object]]) -> Non
         "policy_eligible_at",
         "deletion_enabled",
         "data_explorer_url",
+        "membership_sha256",
     ]
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=fields)
@@ -575,6 +594,7 @@ def render_slack_summary(
     dataset_count = sum(item.get("target_type") == "atomic_dataset" for item in candidates)
     file_count = len(candidates) - dataset_count
     report_link = _slack_link(report_url, "Download the report (PDF)")
+    csv_link = _slack_link(candidates_url, "Download the complete file and dataset list (CSV)") if candidates_url else None
     if not candidates:
         lines = [
             "*Research data storage update*",
@@ -583,6 +603,8 @@ def render_slack_summary(
             "",
             report_link,
         ]
+        if csv_link:
+            lines.append(csv_link)
     else:
         online = any(item.get("phase") != "glacier" for item in candidates)
         archive_only = any(item.get("phase") == "glacier" for item in candidates)
@@ -600,9 +622,8 @@ def render_slack_summary(
             "",
             report_link,
         ]
-        has_complete_list_link = bool(candidates_url and len(candidates) > MAX_PDF_CANDIDATES)
-        if has_complete_list_link:
-            lines.append(_slack_link(candidates_url, "Download the complete file and dataset list (CSV)"))
+        if csv_link:
+            lines.append(csv_link)
         lines.extend([
             "",
             "*When could my data be removed?*",
@@ -646,7 +667,7 @@ def render_slack_summary(
         compact_names = compact_candidate_names(candidates)
         included = 0
         current_date = ""
-        more_destination = "the complete list above" if has_complete_list_link else "the report"
+        more_destination = "the complete list above" if csv_link else "the report"
         for item, compact_name in zip(candidates, compact_names):
             deletion_date = _display_date(pd.to_datetime(item["policy_eligible_at"], utc=True))
             safe_name = _slack_text(" ".join(compact_name.splitlines())).replace("`", "'")
@@ -693,10 +714,12 @@ def main(args: argparse.Namespace) -> None:
     if generated_at.tzinfo is None:
         generated_at = generated_at.replace(tzinfo=timezone.utc)
 
-    local, glacier, _bad_keys = load_inventories(args.local_inventory, args.glacier_inventory)
-    local = apply_last_modified_updates(local, config)
+    raw_local, raw_glacier, _bad_keys = load_inventories(
+        args.local_inventory, args.glacier_inventory, preserve_raw_keys=True,
+    )
+    local = apply_last_modified_updates(raw_local, config)
     glacier = apply_last_modified_updates(
-        glacier,
+        raw_glacier,
         config,
         authoritative_markers=local,
     )
@@ -714,6 +737,8 @@ def main(args: argparse.Namespace) -> None:
         notice_window=notice_window,
     )
     candidates = build_candidates(cleanup, args.data_explorer_url)
+    add_membership_proofs(candidates, cleanup, {"s3": raw_local, "glacier": raw_glacier})
+    del raw_local, raw_glacier, local, glacier, cleanup
     cost_rows = cost_appendix(
         Path(args.glacier_inventory),
         output / "glacier-retention-cost.csv",

@@ -136,7 +136,7 @@ def load_config_file(config_path):
             print(exc)
 
 
-def load_inventories(prp_inventory_path, aws_inventory_path, stats=None):
+def load_inventories(prp_inventory_path, aws_inventory_path, stats=None, *, preserve_raw_keys=False):
     stats = stats if stats is not None else {}
     try:
         prp_inventory_raw = pd.read_csv(
@@ -161,7 +161,9 @@ def load_inventories(prp_inventory_path, aws_inventory_path, stats=None):
             "or 3 columns (LastModified,BucketKey,Size)."
         )
 
-    prp_inventory_raw['LastModified'] = pd.to_datetime(prp_inventory_raw['LastModified'], errors='coerce', utc=True)
+    prp_inventory_raw['LastModified'] = pd.to_datetime(
+        prp_inventory_raw['LastModified'], format='ISO8601', errors='coerce', utc=True,
+    )
     prp_inventory_raw['Size'] = pd.to_numeric(prp_inventory_raw['Size'], errors='coerce').astype('Int64')
     prp_inventory = prp_inventory_raw
 
@@ -197,6 +199,8 @@ def load_inventories(prp_inventory_path, aws_inventory_path, stats=None):
                 f"Normalized {changed} {inventory_name} inventory key(s) for canonical comparison "
                 "(rclone dot segments and embedded s3:/ text)."
             )
+        if preserve_raw_keys:
+            filtered['RawBucketKey'] = original_bucket_keys
         filtered['BucketKey'] = normalized_bucket_keys.astype('string')
         return filtered
 

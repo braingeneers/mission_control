@@ -83,6 +83,17 @@ class TestGeneratePutAndDeleteLists(unittest.TestCase):
         self.assertEqual(puts.tolist(), ['bucket/file3'])
         self.assertEqual(deletes.tolist(), ['bucket/file1'])
 
+    def test_load_inventories_accepts_fractional_and_legacy_whole_seconds(self):
+        local = StringIO(
+            "2026-01-01T13:00:00+00:00,braingeneers/a,8\n"
+            "2026-01-01T13:00:00.801522+00:00,braingeneers/b,8\n"
+        )
+        archive = StringIO("archive,braingeneers/a,8,2026-01-02T00:00:00.000Z,DEEP_ARCHIVE\n")
+        online, _, _ = load_inventories(local, archive)
+        self.assertEqual(online["LastModified"].tolist(), [
+            pd.Timestamp("2026-01-01T13:00:00Z"), pd.Timestamp("2026-01-01T13:00:00.801522Z"),
+        ])
+
     def test_load_inventories_excludes_prefix_marker_keys(self):
         with tempfile.NamedTemporaryFile('w', delete=False) as prp_tmp, tempfile.NamedTemporaryFile(
             'w', delete=False

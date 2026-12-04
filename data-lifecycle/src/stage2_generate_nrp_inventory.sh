@@ -280,7 +280,7 @@ with open(out_path, "a", encoding="utf-8") as out_f, \
             continue
         mod_time = obj.get("ModTime", "") or ""
         if mod_time:
-            mod_time = re.sub(r"\.[0-9]+Z$", "Z", mod_time)
+            # Keep subsecond Ceph timestamps for exact cleanup-membership checks.
             mod_time = re.sub(r"Z$", "+00:00", mod_time)
             mod_time = mod_time.replace(" ", "T")
         size_val = obj.get("Size", "")

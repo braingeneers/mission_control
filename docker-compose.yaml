@@ -1129,6 +1129,9 @@ services:
       LAUNCH_BUNDLE_FETCHER_IMAGE: "braingeneers/workflows-launch-bundle-fetcher@sha256:c553b9cf073dbbe0619d38ee2ba76228e76d21998fdc93668cc8054891525cca"
       NOTIFICATION_DISPATCH_ENABLED: "true"
       NOTIFICATION_SERVICE_URL: "http://notification-service:8000"
+      # Both tiers are independently configured. The cleanup preview release accepts dry_run only.
+      DATA_LIFECYCLE_S3_DELETE_MODE: "${DATA_LIFECYCLE_S3_DELETE_MODE:-dry_run}"
+      DATA_LIFECYCLE_GLACIER_DELETE_MODE: "${DATA_LIFECYCLE_GLACIER_DELETE_MODE:-dry_run}"
       DATA_EXPLORER_INTERNAL_URL: "http://data-explorer:8000"
       DANDI_ADMISSION_TIMEOUT_SECONDS: "30"
     healthcheck:

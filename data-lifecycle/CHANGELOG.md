@@ -17,3 +17,4 @@
 2026-12-03 | v41 | present Slack retention reports as data-owner notices with storage guidance, a prominent PDF link, and clearly separated date groups
 2026-12-03 | v42 | label the first possible cleanup dates and explain which files remain restorable from Glacier
 2026-12-04 | v43 | use a two-calendar-month window for monthly notices, set the pilot S3 age to 2531 days, and link the complete list when the PDF is abbreviated
+2026-12-04 | v44 | bind notice candidates to exact object membership and add the read-only cleanup preview worker

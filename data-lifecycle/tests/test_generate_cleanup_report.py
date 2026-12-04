@@ -140,6 +140,7 @@ deletion:
             ]
             self.assertEqual(len(atomic), 1)
             self.assertEqual(atomic[0]["object_count"], 2)
+            self.assertTrue(all(len(item["membership_sha256"]) == 64 for item in report["candidates"]))
             self.assertTrue(
                 all(
                     "DATA_LIFECYCLE_RETENTION" not in item["target"]

@@ -56,9 +56,8 @@ is complete.
 Each report bundle contains interactive HTML, printable PDF, machine-readable
 CSV and JSON, and a bounded Slack announcement for data owners. The
 announcement explains why owners and users are being asked to review their data,
-links to the report PDF near the top, and groups candidates by the earliest date
-cleanup could begin in UTC. When the PDF cannot fit the full list, the notice
-also links to the complete candidate CSV. It explains how to keep a dataset online
+links to the report PDF and complete candidate CSV near the top, and groups
+candidates by the earliest date cleanup could begin in UTC. It explains how to keep a dataset online
 in Data Explorer and how to request restoration from Glacier after the online
 S3 copy is removed. Archive-only entries give the separate cleanup date for
 the Glacier copy. Workflows owns recipient selection and delivery.
@@ -85,7 +84,9 @@ not audit or replace backups written by older images.
 Endpoint resolution remains `NRP_ENDPOINT`, then `ENDPOINT`, then
 `https://s3.braingeneers.gi.ucsc.edu`. Stage 2 and Stage 3 resolve
 `DATA_LIFECYCLE_CONFIG_PATH`; their default is the policy beside the scripts.
-An explicitly empty `GLACIER_PROFILE` selects the default AWS credential chain.
+An explicitly empty `GLACIER_PROFILE` selects the default AWS credential chain. Stage 2 retains
+subsecond Ceph timestamps for exact membership checks, and Stage 3 still reads
+legacy whole-second inventory rows.
 
 ## Retention controls
 
@@ -108,6 +109,28 @@ renewal signal:
 re-include it. Scientific objects are never self-copied to renew retention.
 Markers are copied to Glacier for backup completeness, but a stale Glacier
 marker does not extend retention after its current Ceph marker is removed.
+
+## Monthly cleanup preview
+
+Workflows runs this job on the 10th. It requires a previous successful
+helpdesk notice with a Slack receipt bound to the exact report JSON and the
+complete announced CSV. The report JSON and CSV include a membership
+fingerprint of exact key, size, and modification time for each candidate.
+An ambiguous source key or missing inventory metadata cannot be used as proof.
+
+An item can be proposed after the 15th notice of two cycles earlier and
+its own eligibility timestamp. Items due later than the 10th carry forward.
+The preview checks live keys, sizes, timestamps and Ceph retention controls.
+It also requires a current same-key and same-size long-term Glacier copy
+at least as new as each S3 object, or live Ceph absence for a Glacier-only
+candidate. These metadata checks do not compare archive object content hashes.
+
+`DATA_LIFECYCLE_S3_DELETE_MODE` and `DATA_LIFECYCLE_GLACIER_DELETE_MODE` are
+owned by Workflows backend Compose and default independently to `dry_run`.
+The preview validates the frozen launch settings and rejects any other mode.
+The worker has no delete operation. It lists the exact targets in a per-run
+CSV and writes a validation report. If a required check fails, the workflow
+publishes the blocked report and fails with an empty operation list.
 
 ## Build, test, and publish
 
