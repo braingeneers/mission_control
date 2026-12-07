@@ -1,5 +1,7 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-docker build -f Dockerfile -t braingeneers/rustdesk-server:latest .
-docker push braingeneers/rustdesk-server:latest
+cd "$(dirname "$0")"
+tag=${1:?Provide the immutable RustDesk state image tag}
+docker buildx build --platform linux/amd64 \
+    --tag "braingeneers/rustdesk-server:${tag}" --push .
