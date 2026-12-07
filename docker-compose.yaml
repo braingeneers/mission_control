@@ -123,6 +123,7 @@ services:
       - /var/run/docker.sock:/tmp/docker.sock:ro
       - ./service-proxy/default:/etc/nginx/vhost.d/default:ro
       - ./service-proxy/auth.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/auth.braingeneers.gi.ucsc.edu:ro
+      - ./service-proxy/auth-keycloak.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/auth-keycloak.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/service-accounts.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/service-accounts.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/oauth2.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/oauth2.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/uploader.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/uploader.braingeneers.gi.ucsc.edu:ro
@@ -166,6 +167,33 @@ services:
       - ./oauth2-proxy/oauth2-proxy.cfg:/etc/oauth2-proxy/oauth2-proxy.cfg
       - ./oauth2-proxy/error.html:/etc/oauth2_custom_templates/error.html
       - secrets:/secrets
+    depends_on:
+      secret-fetcher:
+        condition: service_healthy
+
+  # Opt-in pilot for Keycloak browser sign-in. No existing app routes here.
+  oauth2-proxy-keycloak:
+    profiles: [keycloak-pilot]
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6-alpine@sha256:398b6e2ee5b8c9d61ae8f099236568b9eae9cdc28f5645542bb1e03d57d477ed
+    restart: unless-stopped
+    entrypoint: /secrets/entrypoint-secrets-setup.sh
+    command:
+      - '--env'
+      - '/secrets/oauth2-proxy-keycloak/oauth2.env'
+      - '/bin/oauth2-proxy'
+      - '--config=/etc/oauth2-proxy/oauth2-proxy.cfg'
+    expose:
+      - "4180"
+    environment:
+      VIRTUAL_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu"
+      VIRTUAL_PORT: "4180"
+      LETSENCRYPT_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu"
+      LETSENCRYPT_EMAIL: "braingeneers-admins-group@ucsc.edu"
+    networks:
+      - braingeneers-net
+    volumes:
+      - ./oauth2-proxy/keycloak.cfg:/etc/oauth2-proxy/oauth2-proxy.cfg:ro
+      - secrets:/secrets:ro
     depends_on:
       secret-fetcher:
         condition: service_healthy

@@ -1,0 +1,3 @@
+# OAuth2 Proxy serves its own callback and enforces session admission on the pilot.
+auth_request off;
+access_log off;
