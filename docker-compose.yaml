@@ -659,6 +659,29 @@ services:
       secret-fetcher:
         condition: service_healthy
 
+  rustdesk-state:
+    image: &rustdesk-release-image braingeneers/rustdesk-server:20261207-ae84e93ccc29@sha256:0f56a437b130e42a5b2c62107d80f893b4bbecd75a79fb3d7f37be2b3a7a9088
+    environment:
+      AWS_SHARED_CREDENTIALS_FILE: /secrets/prp-s3-credentials/credentials
+      RUSTDESK_PUBLIC_KEY_SHA256: &rustdesk-key-fingerprint "69cb6b08ba8d503ae5d50bc65359a0e3394ca40125bdb1b85ba9bb78af635fcb"
+    volumes:
+      - rustdesk-data:/data
+      - rustdesk-relay-key:/relay-key
+      - secrets:/secrets:ro
+    tmpfs:
+      - /run
+    networks:
+      - braingeneers-net
+    depends_on:
+      secret-fetcher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/rustdesk-state-ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
   rustdesk-hbbs:
     container_name: rustdesk-hbbs
     ports:
@@ -666,31 +689,19 @@ services:
       - 21116:21116
       - 21116:21116/udp
       - 21118:21118
-    image: braingeneers/rustdesk-server:latest
-    entrypoint: /secrets/entrypoint-secrets-setup.sh
-    command:
-      - '--copy'
-      - '/secrets/prp-s3-credentials/credentials:/root/.aws/credentials'
-      - '--copy'
-      - '/secrets/rustdesk-credentials/id_ed25519:/root/.ssh/id_ed25519'
-      - '--copy'
-      - '/secrets/rustdesk-credentials/id_ed25519.pub:/root/.ssh/id_ed25519.pub'
-      - '/usr/bin/bash'
-      - '-c'
-      - 'hbbs -r rustdesk.example.com:21117'
+    image: *rustdesk-release-image
+    environment:
+      RUSTDESK_PUBLIC_KEY_SHA256: *rustdesk-key-fingerprint
+    command: ["hbbs", "-r", "braingeneers.gi.ucsc.edu:21117"]
     volumes:
-      #      - rustdesk-data:/root/db_v2.sqlite3
-      #      - rustdesk-data:/root/db_v2.sqlite3-shm
-      #      - rustdesk-data:/root/db_v2.sqlite3-wal
-      - rustdesk-data:/root/rustdesk-data
-      - secrets:/secrets
+      - rustdesk-data:/data
     networks:
       - braingeneers-net
     depends_on:
+      rustdesk-state:
+        condition: service_healthy
       rustdesk-hbbr:
         condition: service_started
-      secret-fetcher:
-        condition: service_healthy
     restart: unless-stopped
 
   rustdesk-hbbr:
@@ -698,28 +709,16 @@ services:
     ports:
       - 21117:21117
       - 21119:21119
-    image: braingeneers/rustdesk-server:latest
-    entrypoint: /secrets/entrypoint-secrets-setup.sh
-    command:
-      - '--copy'
-      - '/secrets/prp-s3-credentials/credentials:/root/.aws/credentials'
-      - '--copy'
-      - '/secrets/rustdesk-credentials/id_ed25519:/root/.ssh/id_ed25519'
-      - '--copy'
-      - '/secrets/rustdesk-credentials/id_ed25519.pub:/root/.ssh/id_ed25519.pub'
-      - '/usr/bin/bash'
-      - '-c'
-      - './hbbr_entrypoint.sh'
+    image: *rustdesk-release-image
+    environment:
+      RUSTDESK_PUBLIC_KEY_SHA256: *rustdesk-key-fingerprint
+    command: ["hbbr"]
     volumes:
-      #      - rustdesk-data:/root/db_v2.sqlite3
-      #      - rustdesk-data:/root/db_v2.sqlite3-shm
-      #      - rustdesk-data:/root/db_v2.sqlite3-wal
-      - rustdesk-data:/root/rustdesk-data
-      - secrets:/secrets
+      - rustdesk-relay-key:/relay-key:ro
     networks:
       - braingeneers-net
     depends_on:
-      secret-fetcher:
+      rustdesk-state:
         condition: service_healthy
     restart: unless-stopped
 
@@ -1281,6 +1280,7 @@ volumes:
 
   # Volume for rustdesk
   rustdesk-data:
+  rustdesk-relay-key:
 
   # Volume for self-hosted OIDC broker database
   oauth2-broker-db-data:
