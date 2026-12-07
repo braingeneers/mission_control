@@ -96,6 +96,8 @@ services:
     container_name: service-account-jwt-token-refresh
     user: root
     restart: unless-stopped
+    environment:
+      SERVICE_ACCOUNTS_URL: "http://service-accounts:5000/generate_token"
     volumes:
       - ~/.kube/config:/root/.kube/config
     networks:
