@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import stage4_process_puts_deletes as stage4
 from archive_audit import ArchiveAuditReport, ISSUE_FIELDS, verify_archive_candidate
 from generate_puts_deletes import find_no_backup_prefixes, load_inventories, write_archive_audit_candidates
+from stage4_keys import archive_audit_exclusion_uri
 
 STAMP = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
@@ -62,6 +63,32 @@ class SelectCandidates(unittest.TestCase):
             'bucket/ephys/a/metadata.json', 'bucket/ephys/a/_uploader/history.json',
             'bucket/ephys/a/./key%name', 'bucket/ephys/c/bad\x01key',
         ])
+
+    def test_generated_state_exclusions_leave_other_objects_in_the_audit(self):
+        keys = [
+            'bucket/services/lifecycle/inventory/current.csv',
+            'bucket/services/lifecycle/inventory-copy/current.csv',
+            'bucket/services/lifecycle/latest-backup-state.json',
+            'bucket/services/lifecycle/latest-backup-state.json.old',
+            'bucket/services/lifecycle/runs/real-run/latest-backup-state.json',
+        ]
+        source = io.StringIO(''.join(f'2026-12-01T00:00:01Z,{key},8\n' for key in keys))
+        glacier = io.StringIO(''.join(f'archive,{key},7,2026-12-01T00:00:02Z,STANDARD\n' for key in keys))
+        local, archive, _ = load_inventories(source, glacier)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'candidates.csv'
+            write_archive_audit_candidates(path, local, archive, [], [], excluded_uris=[
+                's3://bucket/services/lifecycle/inventory/',
+                's3://bucket/services/lifecycle/latest-backup-state.json',
+            ])
+            with path.open(newline='') as handle:
+                self.assertEqual([row['bucket_key'] for row in csv.DictReader(handle)], [keys[1], *keys[3:]])
+
+    def test_rejects_noncanonical_exclusion_paths(self):
+        for uri in ('bucket/prefix/', 's3://bucket', 's3:///key', 's3://bucket/prefix/．/key'):
+            with self.subTest(uri=uri), self.assertRaises(ValueError):
+                archive_audit_exclusion_uri(uri)
+
 
 
 class VerifyArchive(unittest.TestCase):
@@ -180,6 +207,81 @@ class RunWorker(unittest.TestCase):
                 self.assertEqual(
                     {row['BucketKey']: row['Result'] for row in csv.DictReader(handle)},
                     {'bucket/changing': 'uploaded', 'bucket/upload': 'uploaded', 'bucket/lagged': 'already_present_skipped'},
+                )
+
+    def test_excluded_state_still_runs_ordinary_puts_and_reports_transfer_failures(self):
+        prefix = 'bucket/services/lifecycle/'
+        exact = prefix + 'latest-backup-state.json'
+        seen = prefix + 'inventory/existing.csv'
+        fresh = prefix + 'inventory/new.csv'
+        failed = prefix + 'inventory/failed.csv'
+        lookalike = exact + '.old'
+        run_artifact = prefix + 'runs/real-run/backup-verification.json'
+        source_heads = Counter()
+        writes = Counter()
+        archive = {seen: head(size=2), lookalike: head(size=2), run_artifact: head(size=2)}
+
+        def source_head(key, _client=None):
+            source_heads[key] += 1
+            return head()
+
+        def archive_head(_bucket, key, s3_client=None):
+            if key not in archive:
+                raise s3_error('404')
+            return archive[key]
+
+        def stream(_source_url, destination_url, **_kwargs):
+            key = destination_url.removeprefix('s3://archive/')
+            writes[key] += 1
+            if key == failed:
+                raise EndpointConnectionError(endpoint_url='https://unreachable.invalid')
+            return 8
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidates = root / 'candidates.csv'
+            issues = root / 'issues.csv'
+            summary = root / 'summary.json'
+            (root / 'puts.txt').write_text('\n'.join([seen, fresh, failed]) + '\n')
+            candidates.write_text('\n'.join(['bucket_key', exact, lookalike, run_artifact]) + '\n')
+            exclusions = [f's3://{prefix}inventory/', f's3://{exact}']
+            argv = [
+                'stage4', '--workers', '1', '--retries', '0', '--progress-interval-seconds', '0',
+                '--archive-audit-candidates', str(candidates),
+                '--archive-audit-issues', str(issues), '--archive-audit-summary', str(summary),
+                '--archive-audit-exclude', exclusions[0], '--archive-audit-exclude', exclusions[1],
+            ]
+            with (
+                patch.object(sys, 'argv', argv),
+                patch.dict('os.environ', {'STAGE4_AWS_REGION': 'us-west-2'}),
+                patch.object(stage4, 'LOCAL_SCRATCH_DIR', temp),
+                patch.object(stage4, 'GLACIER_BUCKET', 'archive'),
+                patch.object(stage4, 'head_object_exists', side_effect=archive_head),
+                patch.object(stage4, 'audit_head_source', side_effect=source_head),
+                patch.object(stage4, 'get_s3_client', return_value=object()),
+                patch.object(stage4, 'stream_upload', side_effect=stream),
+                self.assertRaises(SystemExit) as exit_status,
+            ):
+                stage4.main()
+
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertEqual(dict(writes), {fresh: 1, failed: 1})
+            self.assertEqual(set(source_heads), {lookalike, run_artifact})
+            with issues.open(newline='') as handle:
+                self.assertEqual(
+                    {row['bucket_key']: row['reason'] for row in csv.DictReader(handle)},
+                    {lookalike: 'size_mismatch', run_artifact: 'size_mismatch', failed: 'upload_failed'},
+                )
+            result = json.loads(summary.read_text())
+            self.assertEqual(result['excluded_generated_state_uris'], exclusions)
+            self.assertEqual(result['excluded_put_failure_count'], 1)
+            self.assertEqual(result['candidate_objects_checked'], 2)
+            self.assertEqual(result['put_objects_checked'], 0)
+            self.assertEqual(result['issue_count'], 3)
+            with (root / 'activity.log').open(newline='') as handle:
+                self.assertEqual(
+                    {row['BucketKey']: row['Result'] for row in csv.DictReader(handle)},
+                    {fresh: 'uploaded', seen: 'already_present_skipped'},
                 )
 
 

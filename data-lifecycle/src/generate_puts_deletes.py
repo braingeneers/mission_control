@@ -9,7 +9,10 @@ import pandas as pd
 import yaml
 from badkeys import make_badkey_record, write_badkeys_tsv
 from datetime import datetime, timedelta, timezone
-from stage4_keys import ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, normalize_bucket_object_key
+from stage4_keys import (
+    ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, ArchiveAuditExclusions, archive_audit_exclusion_uri,
+    normalize_bucket_object_key,
+)
 from lifecycle_controls import (
     apply_effective_last_modified,
     is_retention_marker,
@@ -121,12 +124,19 @@ def parse_arguments():
     )
     parser.add_argument('--archive-audit-candidates', help='Path to the optional archive audit candidates CSV')
     parser.add_argument(
+        '--archive-audit-exclude', action='append', type=archive_audit_exclusion_uri, default=[],
+        help='Skip a canonical S3 URI in the archive audit only. A trailing slash denotes a prefix.',
+    )
+    parser.add_argument(
         '--progress-interval-seconds',
         type=float,
         default=float(os.getenv('STAGE3_PROGRESS_INTERVAL_SECONDS', DEFAULT_PROGRESS_INTERVAL_SECONDS)),
         help='Heartbeat interval while Stage 3 is processing; set to 0 to disable',
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.archive_audit_exclude and args.archive_audit_candidates is None:
+        parser.error('--archive-audit-exclude requires --archive-audit-candidates')
+    return args
 
 
 def load_config_file(config_path):
@@ -332,7 +342,18 @@ def find_no_backup_prefixes(prp_inventory: pd.DataFrame):
     return prefixes
 
 
-def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad_source_keys):
+def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad_source_keys, excluded_uris=()):
+    exclusions = ArchiveAuditExclusions(excluded_uris)
+    excluded_prefixes = (*no_backup_prefixes, *exclusions.prefixes)
+
+    def eligible_keys(keys):
+        mask = ~lifecycle_control_mask(keys)
+        if exclusions.exact:
+            mask &= ~keys.isin(exclusions.exact)
+        if excluded_prefixes:
+            mask &= ~keys.str.startswith(excluded_prefixes, na=False)
+        return mask
+
     # Keep the only full-width inventory data in the existing Stage 3 frames.
     # Work in bounded slices and reuse one index over the archive keys.
     archive_keys = pd.Index(archive['BucketKey'])
@@ -355,10 +376,7 @@ def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad
 
         for position in range(0, len(local), 100_000):
             chunk = local.iloc[position:position + 100_000]
-            mask = ~lifecycle_control_mask(chunk['BucketKey'])
-            if no_backup_prefixes:
-                mask &= ~chunk['BucketKey'].str.startswith(tuple(no_backup_prefixes), na=False)
-            chunk = chunk.loc[mask]
+            chunk = chunk.loc[eligible_keys(chunk['BucketKey'])]
             locations = archive_keys.get_indexer(chunk['BucketKey'])
             shared = locations >= 0
             source = chunk.loc[shared].reset_index(drop=True)
@@ -374,10 +392,7 @@ def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad
             write_keys(source.loc[suspect, 'BucketKey'])
 
         keys = pd.Series(bad_source_keys, dtype='string')
-        eligible = ~lifecycle_control_mask(keys)
-        if no_backup_prefixes:
-            eligible &= ~keys.str.startswith(tuple(no_backup_prefixes), na=False)
-        write_keys(keys.loc[eligible])
+        write_keys(keys.loc[eligible_keys(keys)])
     print(f'Saved {len(written)} archive audit candidate(s) to {path}', flush=True)
 
 
@@ -807,7 +822,8 @@ def main(config: str,
          cleanup_slack_message_output: str,
          comparison_summary_output: str = None,
          progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
-         archive_audit_candidates: str = None):
+         archive_audit_candidates: str = None,
+         archive_audit_exclude=()):
     progress = Stage3ProgressReporter(progress_interval_seconds)
     progress.start()
     inventory_stats = {}
@@ -831,7 +847,7 @@ def main(config: str,
             progress.set_phase('select_archive_audit_candidates')
             write_archive_audit_candidates(
                 archive_audit_candidates, df_prp_inventory, df_aws_inventory,
-                no_backup_prefixes, audit_bad_source_keys,
+                no_backup_prefixes, audit_bad_source_keys, archive_audit_exclude,
             )
         progress.set_phase(
             'apply_atomic_timestamps',
@@ -944,4 +960,5 @@ if __name__ == "__main__":
         args.comparison_summary_output,
         args.progress_interval_seconds,
         args.archive_audit_candidates,
+        args.archive_audit_exclude,
     )

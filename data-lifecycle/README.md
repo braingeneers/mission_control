@@ -111,7 +111,13 @@ stored bytes. They do not overwrite existing data objects.
 The issues CSV records canonical keys, machine-readable reasons, and the live
 source and archive measurements available for each finding. The summary
 records the metadata method, the numbers of checked candidates and PUTs, and
-the number of issue rows. Ordinary activity logs and standalone exit codes
+the number of issue rows. Both stages accept repeatable
+`--archive-audit-exclude s3://bucket/key` values for workflow-generated state.
+A trailing slash excludes a prefix. An exact key excludes only that object.
+The scheduled Backup excludes its mutable pointers and compatibility inventory
+outputs and still checks objects under immutable run prefixes. The summary
+lists those exclusions. Ordinary upload attempts and errors for excluded keys
+still follow the established upload policy. Activity logs and standalone exit codes
 retain their existing meaning. Workflows publishes the audit files before
 turning confirmed findings or incomplete checks into a terminal workflow
 failure.

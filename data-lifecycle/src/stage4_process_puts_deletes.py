@@ -47,7 +47,9 @@ from badkeys import (
     source_get_failed_records,
     write_badkeys_tsv,
 )
-from stage4_keys import build_source_lookup_candidates, load_put_keys, normalize_bucket_object_key
+from stage4_keys import (
+    archive_audit_exclusion_uri, build_source_lookup_candidates, load_put_keys, normalize_bucket_object_key,
+)
 from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
 
 GLACIER_BUCKET = os.getenv('GLACIER_BUCKET')
@@ -894,7 +896,11 @@ def process_files(
                     retry_base_seconds,
                     retry_max_seconds,
                     stats,
-                    **({'archive_audit': True} if archive_audit is not None else {}),
+                    **(
+                        {'archive_audit': True}
+                        if archive_audit is not None and not archive_audit.exclusions.matches(source_key)
+                        else {}
+                    ),
                 )
                 pending[future] = source_key
                 return True
@@ -908,6 +914,7 @@ def process_files(
                     completed_count += 1
                     source_key = pending.pop(future, 'unknown')
                     observation = audit_result('upload_failed') if archive_audit is not None else None
+                    ordinary_success = False
                     try:
                         result = future.result()
                         destination_key = result['destination_key']
@@ -960,6 +967,7 @@ def process_files(
                                 failure_count += 1
                                 failures.append((destination_key, error))
                                 print(f'Upload failed: s3://{destination_key} - {error}', file=sys.stderr, flush=True)
+                        ordinary_success = status in {'uploaded', 'skipped_existing'}
                     except Exception as error:
                         failure_count += 1
                         failures.append((source_key, error))
@@ -967,7 +975,10 @@ def process_files(
                         print(f'Exception occurred for s3://{source_key} - {error}', file=sys.stderr, flush=True)
 
                     if archive_audit is not None and not is_lifecycle_control_key(source_key):
-                        archive_audit.record(source_key, observation, 'put')
+                        if not archive_audit.exclusions.matches(source_key):
+                            archive_audit.record(source_key, observation, 'put')
+                        elif not ordinary_success:
+                            archive_audit.record(source_key, observation, 'excluded_put_failure')
                 while len(pending) < max_pending_tasks and submit_next_task():
                     pass
     finally:
@@ -1170,10 +1181,14 @@ def main():
     parser.add_argument('--archive-audit-candidates', help='Stage 3 archive audit candidates CSV')
     parser.add_argument('--archive-audit-issues', help='Write unresolved archive audit findings to this CSV')
     parser.add_argument('--archive-audit-summary', help='Write archive audit outcome to this JSON file')
+    parser.add_argument(
+        '--archive-audit-exclude', action='append', type=archive_audit_exclusion_uri, default=[],
+        help='Skip a canonical S3 URI in the archive audit only. A trailing slash denotes a prefix.',
+    )
     args = parser.parse_args()
     audit_paths = (args.archive_audit_candidates, args.archive_audit_issues, args.archive_audit_summary)
     audit_enabled = all(audit_paths)
-    if any(audit_paths) and not audit_enabled:
+    if (any(audit_paths) or args.archive_audit_exclude) and not audit_enabled:
         parser.error('all three --archive-audit paths must be provided together')
 
     if args.workers < 1:
@@ -1255,7 +1270,7 @@ def main():
     try:
         try:
             context = (
-                ArchiveAuditReport(args.archive_audit_issues, args.archive_audit_summary)
+                ArchiveAuditReport(args.archive_audit_issues, args.archive_audit_summary, args.archive_audit_exclude)
                 if audit_enabled else nullcontext()
             )
             with context as audit:

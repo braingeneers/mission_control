@@ -63,6 +63,32 @@ def normalize_object_key(object_key):
     return normalized
 
 
+def archive_audit_exclusion_uri(uri):
+    """Validate a canonical S3 URI. A trailing slash denotes a prefix."""
+    key = uri.removeprefix('s3://')
+    bucket, slash, object_key = key.partition('/')
+    if (
+        key == uri
+        or not slash
+        or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', bucket)
+        or UNSAFE_KEY.search(key)
+        or (object_key and normalize_bucket_object_key(key) != key)
+    ):
+        raise ValueError('expected a canonical s3://bucket/key or s3://bucket/prefix/ URI')
+    return uri
+
+
+class ArchiveAuditExclusions:
+    def __init__(self, uris=()):
+        self.uris = tuple(dict.fromkeys(archive_audit_exclusion_uri(uri) for uri in uris))
+        keys = [uri.removeprefix('s3://') for uri in self.uris]
+        self.exact = frozenset(key for key in keys if not key.endswith('/'))
+        self.prefixes = tuple(key for key in keys if key.endswith('/'))
+
+    def matches(self, key):
+        return key in self.exact or key.startswith(self.prefixes)
+
+
 def load_put_keys(puts_file):
     keys = []
     malformed = []

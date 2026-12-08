@@ -11,7 +11,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from lifecycle_controls import is_lifecycle_control_key
 from stage4_keys import (
-    ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, build_source_lookup_candidates, normalize_bucket_object_key,
+    ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, ArchiveAuditExclusions, build_source_lookup_candidates,
+    normalize_bucket_object_key,
 )
 ISSUE_FIELDS = [
     'bucket_key', 'reason', 'source_size', 'archive_size',
@@ -109,7 +110,7 @@ def verify_archive_candidate(bucket_key, source_head, archive_head, *, archive_o
     return result
 
 
-def read_candidates(path, put_keys):
+def read_candidates(path, put_keys, exclusions):
     with open(path, encoding='utf8', newline='') as handle:
         reader = csv.DictReader(handle, strict=True)
         if reader.fieldnames != ARCHIVE_AUDIT_CANDIDATE_FIELDS:
@@ -119,16 +120,17 @@ def read_candidates(path, put_keys):
             key = row.get('bucket_key')
             if None in row or not key or normalize_bucket_object_key(key) != key:
                 raise ValueError(f'invalid archive audit candidate on row {reader.line_num}')
-            if is_lifecycle_control_key(key) or key in seen or key in put_keys:
+            if is_lifecycle_control_key(key) or exclusions.matches(key) or key in seen or key in put_keys:
                 continue
             seen.add(key)
             yield key
 
 
 class ArchiveAuditReport:
-    def __init__(self, issues_path, summary_path):
+    def __init__(self, issues_path, summary_path, excluded_uris=()):
         self.issues_path = issues_path
         self.summary_path = summary_path
+        self.exclusions = ArchiveAuditExclusions(excluded_uris)
         self.checked = Counter()
         self.reasons = Counter()
         self.handle = None
@@ -151,6 +153,8 @@ class ArchiveAuditReport:
             'issue_count': issue_count,
             'candidate_objects_checked': self.checked['candidate'],
             'put_objects_checked': self.checked['put'],
+            'excluded_generated_state_uris': list(self.exclusions.uris),
+            'excluded_put_failure_count': self.checked['excluded_put_failure'],
             'checks_without_issues': sum(self.checked.values()) - issue_count,
             'issues_by_reason': dict(sorted(self.reasons.items())),
         }
@@ -168,7 +172,7 @@ class ArchiveAuditReport:
             self.writer.writerow({'bucket_key': bucket_key, **result})
 
     def verify_candidates(self, path, put_keys, source_head, archive_head, *, workers, pending_limit):
-        candidates = read_candidates(path, put_keys)
+        candidates = read_candidates(path, put_keys, self.exclusions)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             while batch := list(islice(candidates, pending_limit)):
                 futures = [
