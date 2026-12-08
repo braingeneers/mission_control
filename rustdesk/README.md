@@ -59,6 +59,28 @@ with `docker start` and the original container ID. After recreation, preserve
 the staged volume while diagnosing the new services. Do not initialize an empty
 installation or regenerate the key as a recovery step.
 
+## Change the client key policy
+
+The shared `rustdesk-key-policy` value in `docker-compose.yaml` controls both
+public services. Use `grace` while clients are updating, and `required` to enforce
+the key afterward. The ID server uses the same signing key and peer database in
+both modes.
+
+After publishing a policy change, pull the latest Git revision and recreate
+the ID and relay together during a short maintenance window.
+
+```bash
+git pull --ff-only
+docker compose pull rustdesk-hbbs rustdesk-hbbr
+docker compose up -d --no-deps --force-recreate rustdesk-hbbs rustdesk-hbbr
+docker compose logs --tail=20 rustdesk-hbbs rustdesk-hbbr
+```
+
+Check that both startup logs report the chosen policy. Verify a keyed and
+blank-key connection during the grace period. In required mode, verify a keyed
+connection and rejection of blank and incorrect keys. The same image supports
+both policies, and the existing state and backup service stays running.
+
 ## Fresh host or state recovery
 
 For a new installation with an unused volume, initialize the database and

@@ -111,6 +111,14 @@ def maintain_state(expected_sha256: str) -> None:
         time.sleep(3600)
 
 
+def client_key_argument(required_key: str) -> str:
+    policy = os.environ.get("RUSTDESK_KEY_POLICY", "required")
+    if policy not in ("required", "grace"):
+        raise ValueError("RUSTDESK_KEY_POLICY must be required or grace")
+    logging.info("RustDesk client key policy: %s", policy)
+    return required_key if policy == "required" else ""
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     role, *args = sys.argv[1:] or ["state"]
@@ -119,10 +127,10 @@ def main() -> int:
         if role == "hbbs":
             validate_id_state(fingerprint)
             os.chdir(STATE_DIR)
-            os.execvp("hbbs", ["hbbs", "-k", "_", *args])
+            os.execvp("hbbs", ["hbbs", "-k", client_key_argument("_"), *args])
         elif role == "hbbr":
             public = validated_public_key(RELAY_KEY_DIR, fingerprint)
-            os.execvp("hbbr", ["hbbr", "-k", public.decode("ascii")])
+            os.execvp("hbbr", ["hbbr", "-k", client_key_argument(public.decode("ascii"))])
         elif role == "seed-empty":
             seed_empty_installation(fingerprint)
         elif role == "state":
