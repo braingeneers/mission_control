@@ -88,6 +88,34 @@ An explicitly empty `GLACIER_PROFILE` selects the default AWS credential chain. 
 subsecond Ceph timestamps for exact membership checks, and Stage 3 still reads
 legacy whole-second inventory rows.
 
+## Archive integrity evidence
+
+The scheduled workflow opts into the worker audit. Stage 3 accepts
+`--archive-audit-candidates PATH` and uses raw per-object inventory sizes and
+timestamps to select existing archive keys that need a live check. The
+comparison excludes lifecycle control files and current `NOBACKUP` prefixes.
+Retention renewal and the latest timestamp of an atomic group still apply to
+cleanup dates. A source key excluded from normal processing for control
+characters is reported as unverifiable without requesting that key.
+
+Stage 4 accepts the candidate path together with `--archive-audit-issues PATH`
+and `--archive-audit-summary PATH`. It checks selected existing archive
+objects, objects encountered by the ordinary upload precheck, and completed
+uploads. A matching live length and an archive timestamp at least as recent
+as the source at whole-second precision pass the metadata check. Changes
+observed during reading, inaccessible metadata, and failed uploads produce
+issues. ETags and version IDs can detect source changes during a transfer.
+Archive integrity checks use metadata and do not restore data or compare
+stored bytes. They do not overwrite existing data objects.
+
+The issues CSV records canonical keys, machine-readable reasons, and the live
+source and archive measurements available for each finding. The summary
+records the metadata method, the numbers of checked candidates and PUTs, and
+the number of issue rows. Ordinary activity logs and standalone exit codes
+retain their existing meaning. Workflows publishes the audit files before
+turning confirmed findings or incomplete checks into a terminal workflow
+failure.
+
 ## Retention controls
 
 The pilot online S3 age is 2,531 days. The monthly report includes policy

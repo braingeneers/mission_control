@@ -12,6 +12,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -33,6 +34,10 @@ from botocore.exceptions import (
     ReadTimeoutError,
     SSLError,
 )
+from archive_audit import (
+    ArchiveAuditReport, audit_result, compare_observations, head_missing_error, parse_head, read_head,
+    read_source_head, verify_archive_candidate,
+)
 from badkeys import (
     SOURCE_GET_FAILED_AFTER_HEAD_SUCCESS,
     append_source_get_failed_slack_section,
@@ -43,7 +48,7 @@ from badkeys import (
     write_badkeys_tsv,
 )
 from stage4_keys import build_source_lookup_candidates, load_put_keys, normalize_bucket_object_key
-from lifecycle_controls import is_retention_marker
+from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
 
 GLACIER_BUCKET = os.getenv('GLACIER_BUCKET')
 LOCAL_SCRATCH_DIR = os.getenv('LOCAL_SCRATCH_DIR')
@@ -272,6 +277,13 @@ def source_head_object_exists(bucket_key, source_s3_client=None):
     bucket, object_key = normalized.split('/', 1)
     client = source_s3_client or get_source_s3_client()
     return client.head_object(Bucket=bucket, Key=object_key)
+
+
+def audit_head_source(bucket_key, source_s3_client=None):
+    # The caller already validated the canonical key and supplies exact fallback variants.
+    bucket, key = bucket_key.split('/', 1)
+    client = source_s3_client or get_source_s3_client()
+    return client.head_object(Bucket=bucket, Key=key)
 
 
 def find_head_visible_source_key(source_candidates, source_head_object_func=None, source_s3_client=None):
@@ -671,6 +683,7 @@ def copy_file(
     copy_chunk_bytes=None,
     sleep_func=time.sleep,
     uniform_func=random.uniform,
+    archive_audit=False,
 ):
     source_candidates = build_source_lookup_candidates(source_key)
     if not source_candidates:
@@ -688,27 +701,32 @@ def copy_file(
     multipart_part_size_bytes = multipart_part_size_bytes or MULTIPART_PART_SIZE_BYTES
     copy_chunk_bytes = copy_chunk_bytes or COPY_CHUNK_BYTES
 
+    check_archive = archive_audit and not is_lifecycle_control_key(source_key)
+    is_missing_archive = head_missing_error if check_archive else is_missing_source_error
+
+    def audit_head_candidate_source(key):
+        return audit_head_source(key, source_s3_client)
+
+    def audit_head_archive(key):
+        return head_object_func(glacier_bucket, key, s3_client=s3_client)
+
     for attempt in range(1, total_attempts + 1):
         if not is_retention_marker(source_key):
             try:
-                head_object_func(glacier_bucket, source_key, s3_client=s3_client)
-                return {
-                    'destination_key': source_key,
-                    'resolved_source_key': source_key,
-                    'status': 'skipped_existing',
-                    'error': None,
-                    'bytes_copied': 0,
-                }
+                archive_head = head_object_func(glacier_bucket, source_key, s3_client=s3_client)
             except Exception as error:
-                if not is_missing_source_error(error):
+                if not is_missing_archive(error):
                     if attempt >= total_attempts or not is_retryable_error(error):
-                        return {
+                        result = {
                             'destination_key': source_key,
                             'resolved_source_key': source_key,
                             'status': 'failed',
                             'error': error,
                             'bytes_copied': 0,
                         }
+                        if check_archive:
+                            result['archive_audit'] = audit_result('archive_unreadable')
+                        return result
 
                     backoff = min(retry_max_seconds, retry_base_seconds * (2 ** (attempt - 1)))
                     sleep_seconds = backoff * uniform_func(0.8, 1.2)
@@ -722,11 +740,27 @@ def copy_file(
                     )
                     sleep_func(sleep_seconds)
                     continue
+            else:
+                result = {
+                    'destination_key': source_key,
+                    'resolved_source_key': source_key,
+                    'status': 'skipped_existing',
+                    'error': None,
+                    'bytes_copied': 0,
+                }
+                if check_archive:
+                    result['archive_audit'] = verify_archive_candidate(
+                        source_key, audit_head_candidate_source, audit_head_archive,
+                        archive_observation=parse_head(archive_head),
+                    )
+                return result
 
         for candidate_idx, candidate_source_key in enumerate(source_candidates):
             source_url = f's3://{candidate_source_key}'
             destination_url = f's3://{glacier_bucket}/{source_key}'
             bytes_copied = 0
+            if check_archive:
+                source = (candidate_source_key, *read_head(audit_head_candidate_source, candidate_source_key))
             stats.record_transfer_start(candidate_source_key)
             try:
                 bytes_copied = stream_upload(
@@ -739,23 +773,6 @@ def copy_file(
                     copy_chunk_bytes=copy_chunk_bytes,
                     progress_callback=lambda size: stats.record_transfer_progress(candidate_source_key, size),
                 )
-
-                if candidate_source_key != source_key:
-                    print(
-                        (
-                            f"[stage4] source key fallback matched: original='s3://{source_key}' "
-                            f"resolved='s3://{candidate_source_key}'"
-                        ),
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                return {
-                    'destination_key': source_key,
-                    'resolved_source_key': candidate_source_key,
-                    'status': 'uploaded',
-                    'error': None,
-                    'bytes_copied': bytes_copied,
-                }
             except Exception as error:
                 has_fallback = candidate_idx < (len(source_candidates) - 1)
                 if is_missing_source_error(error) and has_fallback:
@@ -770,7 +787,7 @@ def copy_file(
                             source_head_object_func=source_head_object_func,
                             source_s3_client=source_s3_client,
                         )
-                    return {
+                    result = {
                         'destination_key': source_key,
                         'resolved_source_key': candidate_source_key,
                         'status': status,
@@ -778,6 +795,11 @@ def copy_file(
                         'bytes_copied': 0,
                         'head_visible_source_key': head_visible_source_key,
                     }
+                    if check_archive and status == 'missing_source':
+                        _, state, metadata = read_source_head(audit_head_candidate_source, source_key)
+                        reason = 'source_get_failed' if state == 'present' or head_visible_source_key else f'source_{state}'
+                        result['archive_audit'] = audit_result(reason, source=metadata)
+                    return result
 
                 backoff = min(retry_max_seconds, retry_base_seconds * (2 ** (attempt - 1)))
                 sleep_seconds = backoff * uniform_func(0.8, 1.2)
@@ -791,6 +813,30 @@ def copy_file(
                 )
                 sleep_func(sleep_seconds)
                 break
+            else:
+                if candidate_source_key != source_key:
+                    print(
+                        (
+                            f"[stage4] source key fallback matched: original='s3://{source_key}' "
+                            f"resolved='s3://{candidate_source_key}'"
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                result = {
+                    'destination_key': source_key,
+                    'resolved_source_key': candidate_source_key,
+                    'status': 'uploaded',
+                    'error': None,
+                    'bytes_copied': bytes_copied,
+                }
+                if check_archive:
+                    archive = read_head(audit_head_archive, source_key)
+                    result['archive_audit'] = compare_observations(
+                        source, archive, bytes_copied=bytes_copied,
+                        source_after=read_head(audit_head_candidate_source, candidate_source_key),
+                    )
+                return result
             finally:
                 stats.record_transfer_end(candidate_source_key)
 
@@ -806,6 +852,7 @@ def process_files(
     progress_interval_seconds,
     progress_stall_alert_seconds,
     activity_logger,
+    archive_audit=None,
 ):
     total_files = len(file_list)
     stats = ProgressStats(total_files=total_files)
@@ -847,6 +894,7 @@ def process_files(
                     retry_base_seconds,
                     retry_max_seconds,
                     stats,
+                    **({'archive_audit': True} if archive_audit is not None else {}),
                 )
                 pending[future] = source_key
                 return True
@@ -859,6 +907,7 @@ def process_files(
                 for future in done_futures:
                     completed_count += 1
                     source_key = pending.pop(future, 'unknown')
+                    observation = audit_result('upload_failed') if archive_audit is not None else None
                     try:
                         result = future.result()
                         destination_key = result['destination_key']
@@ -867,6 +916,8 @@ def process_files(
                         error = result['error']
                         bytes_copied = result['bytes_copied']
                         head_visible_source_key = result.get('head_visible_source_key')
+                        if archive_audit is not None:
+                            observation = result.get('archive_audit') or observation
                         stats.record_completion(success=(status in {'uploaded', 'skipped_existing'}), bytes_copied=bytes_copied)
                         if status == 'uploaded':
                             success_count += 1
@@ -915,6 +966,8 @@ def process_files(
                         stats.record_completion(success=False, bytes_copied=0)
                         print(f'Exception occurred for s3://{source_key} - {error}', file=sys.stderr, flush=True)
 
+                    if archive_audit is not None and not is_lifecycle_control_key(source_key):
+                        archive_audit.record(source_key, observation, 'put')
                 while len(pending) < max_pending_tasks and submit_next_task():
                     pass
     finally:
@@ -1114,7 +1167,14 @@ def main():
         default=None,
         help='Fail before uploading when pending distinct PUTs exceed this fraction of eligible local objects',
     )
+    parser.add_argument('--archive-audit-candidates', help='Stage 3 archive audit candidates CSV')
+    parser.add_argument('--archive-audit-issues', help='Write unresolved archive audit findings to this CSV')
+    parser.add_argument('--archive-audit-summary', help='Write archive audit outcome to this JSON file')
     args = parser.parse_args()
+    audit_paths = (args.archive_audit_candidates, args.archive_audit_issues, args.archive_audit_summary)
+    audit_enabled = all(audit_paths)
+    if any(audit_paths) and not audit_enabled:
+        parser.error('all three --archive-audit paths must be provided together')
 
     if args.workers < 1:
         parser.error('--workers must be >= 1')
@@ -1160,6 +1220,9 @@ def main():
                 flush=True,
             )
             sys.exit(EXIT_STAGE4_UPLOAD_FRACTION_GUARD)
+    if audit_enabled:
+        # Stage 3 normally emits distinct canonical keys. Preserve legacy unverified callers.
+        file_list = list(dict.fromkeys(file_list))
     random.shuffle(file_list)
 
     aws_max_attempts = env_int('STAGE4_AWS_MAX_ATTEMPTS', DEFAULT_AWS_MAX_ATTEMPTS)
@@ -1191,19 +1254,31 @@ def main():
 
     try:
         try:
-            process_result = process_files(
-                file_list=file_list,
-                glacier_bucket=GLACIER_BUCKET,
-                max_workers=args.workers,
-                max_pending_tasks=args.max_pending_tasks,
-                retries=args.retries,
-                retry_base_seconds=args.retry_base_seconds,
-                retry_max_seconds=args.retry_max_seconds,
-                progress_interval_seconds=args.progress_interval_seconds,
-                progress_stall_alert_seconds=args.progress_stall_alert_seconds,
-                activity_logger=activity_logger,
+            context = (
+                ArchiveAuditReport(args.archive_audit_issues, args.archive_audit_summary)
+                if audit_enabled else nullcontext()
             )
-            update_source_access_artifacts(process_result.get('source_access_bad_keys', []))
+            with context as audit:
+                process_result = process_files(
+                    file_list=file_list,
+                    glacier_bucket=GLACIER_BUCKET,
+                    max_workers=args.workers,
+                    max_pending_tasks=args.max_pending_tasks,
+                    retries=args.retries,
+                    retry_base_seconds=args.retry_base_seconds,
+                    retry_max_seconds=args.retry_max_seconds,
+                    progress_interval_seconds=args.progress_interval_seconds,
+                    progress_stall_alert_seconds=args.progress_stall_alert_seconds,
+                    activity_logger=activity_logger,
+                    archive_audit=audit,
+                )
+                update_source_access_artifacts(process_result.get('source_access_bad_keys', []))
+                if audit is not None:
+                    audit.verify_candidates(
+                        args.archive_audit_candidates, set(file_list), audit_head_source,
+                        lambda key: head_object_exists(GLACIER_BUCKET, key),
+                        workers=args.workers, pending_limit=args.max_pending_tasks,
+                    )
         finally:
             activity_logger.close()
     except Exception as error:

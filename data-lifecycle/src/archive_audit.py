@@ -1,0 +1,179 @@
+"""Metadata-only archive verification. These checks never restore or write objects."""
+
+import csv
+import json
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from itertools import islice
+
+from botocore.exceptions import BotoCoreError, ClientError
+
+from lifecycle_controls import is_lifecycle_control_key
+from stage4_keys import (
+    ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, build_source_lookup_candidates, normalize_bucket_object_key,
+)
+ISSUE_FIELDS = [
+    'bucket_key', 'reason', 'source_size', 'archive_size',
+    'source_last_modified', 'archive_last_modified',
+]
+
+
+def head_missing_error(error):
+    if not isinstance(error, ClientError):
+        return False
+    return error.response.get('Error', {}).get('Code') in {'404', 'NoSuchKey', 'NotFound'}
+
+
+def read_head(head, *args):
+    try:
+        response = head(*args)
+    except ClientError as error:
+        if head_missing_error(error):
+            return 'missing', None
+        return 'unreadable', None
+    except (BotoCoreError, OSError):
+        return 'unreadable', None
+    return parse_head(response)
+
+
+def parse_head(response):
+    if not isinstance(response, dict):
+        return 'unreadable', None
+    size = response.get('ContentLength')
+    modified = response.get('LastModified')
+    if (
+        type(size) is not int or size < 0
+        or not isinstance(modified, datetime) or modified.utcoffset() is None
+    ):
+        return 'unreadable', None
+    return 'present', {
+        'size': size,
+        'modified': modified.astimezone(timezone.utc),
+        'etag': response.get('ETag'),
+        'version_id': response.get('VersionId'),
+    }
+
+
+def read_source_head(source_head, bucket_key):
+    for candidate in build_source_lookup_candidates(bucket_key):
+        state, metadata = read_head(source_head, candidate)
+        if state != 'missing':
+            return candidate, state, metadata
+    return bucket_key, 'missing', None
+
+
+def audit_result(reason=None, source=None, archive=None):
+    return {
+        'reason': reason,
+        'source_size': source['size'] if source else None,
+        'archive_size': archive['size'] if archive else None,
+        'source_last_modified': source['modified'].isoformat() if source else None,
+        'archive_last_modified': archive['modified'].isoformat() if archive else None,
+    }
+
+
+def compare_observations(source_observation, archive_observation, *, bytes_copied=None, source_after=None):
+    _, source_state, source = source_observation
+    archive_state, archive = archive_observation
+    if source_state != 'present':
+        return audit_result(f'source_{source_state}', source, archive)
+    if source_after is not None:
+        state, observed = source_after
+        if state == 'unreadable':
+            return audit_result('source_unreadable', source, archive)
+        if state != 'present' or observed != source:
+            return audit_result('source_changed', observed or source, archive)
+    if archive_state != 'present':
+        return audit_result(f'archive_{archive_state}', source, archive)
+    if source['size'] != archive['size']:
+        return audit_result('size_mismatch', source, archive)
+    if bytes_copied is not None and bytes_copied != source['size']:
+        return audit_result('upload_failed', source, archive)
+    if archive['modified'].replace(microsecond=0) < source['modified'].replace(microsecond=0):
+        return audit_result('archive_older', source, archive)
+    return audit_result(source=source, archive=archive)
+
+
+def verify_archive_candidate(bucket_key, source_head, archive_head, *, archive_observation=None):
+    if UNSAFE_KEY.search(bucket_key):
+        return audit_result('source_key_unverifiable')
+    source = read_source_head(source_head, bucket_key)
+    if source[1] != 'present':
+        return compare_observations(source, ('unreadable', None))
+    archive = archive_observation or read_head(archive_head, bucket_key)
+    result = compare_observations(source, archive)
+    if result['reason'] is not None and archive[0] != 'unreadable':
+        # Confirm the source observation still holds before attributing this to the archive.
+        result = compare_observations(source, archive, source_after=read_head(source_head, source[0]))
+    return result
+
+
+def read_candidates(path, put_keys):
+    with open(path, encoding='utf8', newline='') as handle:
+        reader = csv.DictReader(handle, strict=True)
+        if reader.fieldnames != ARCHIVE_AUDIT_CANDIDATE_FIELDS:
+            raise ValueError('invalid archive audit candidate columns')
+        seen = set()
+        for row in reader:
+            key = row.get('bucket_key')
+            if None in row or not key or normalize_bucket_object_key(key) != key:
+                raise ValueError(f'invalid archive audit candidate on row {reader.line_num}')
+            if is_lifecycle_control_key(key) or key in seen or key in put_keys:
+                continue
+            seen.add(key)
+            yield key
+
+
+class ArchiveAuditReport:
+    def __init__(self, issues_path, summary_path):
+        self.issues_path = issues_path
+        self.summary_path = summary_path
+        self.checked = Counter()
+        self.reasons = Counter()
+        self.handle = None
+
+    def __enter__(self):
+        self.handle = open(self.issues_path, 'w', encoding='utf8', newline='')
+        self.writer = csv.DictWriter(self.handle, fieldnames=ISSUE_FIELDS, lineterminator='\n')
+        self.writer.writeheader()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.handle.close()
+        if exc_type is not None:
+            return
+        issue_count = sum(self.reasons.values())
+        summary = {
+            'schema_version': 1,
+            'status': 'failed' if issue_count else 'passed',
+            'method': 'inventory_comparison_and_targeted_head',
+            'issue_count': issue_count,
+            'candidate_objects_checked': self.checked['candidate'],
+            'put_objects_checked': self.checked['put'],
+            'checks_without_issues': sum(self.checked.values()) - issue_count,
+            'issues_by_reason': dict(sorted(self.reasons.items())),
+        }
+        with open(self.summary_path, 'w', encoding='utf8') as handle:
+            json.dump(summary, handle, indent=2)
+            handle.write('\n')
+        print(f"Archive metadata audit {summary['status']}: {issue_count} issue(s), "
+              f"{sum(self.checked.values())} targeted key(s) checked", flush=True)
+
+    def record(self, bucket_key, result, origin):
+        self.checked[origin] += 1
+        reason = result['reason']
+        if reason is not None:
+            self.reasons[reason] += 1
+            self.writer.writerow({'bucket_key': bucket_key, **result})
+
+    def verify_candidates(self, path, put_keys, source_head, archive_head, *, workers, pending_limit):
+        candidates = read_candidates(path, put_keys)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while batch := list(islice(candidates, pending_limit)):
+                futures = [
+                    executor.submit(verify_archive_candidate, key, source_head, archive_head)
+                    for key in batch
+                ]
+                for key, future in zip(batch, futures):
+                    self.record(key, future.result(), 'candidate')

@@ -1,15 +1,15 @@
 import argparse
+import csv
 import json
 import math
 import os
-import re
 import threading
 import time
 import pandas as pd
 import yaml
 from badkeys import make_badkey_record, write_badkeys_tsv
 from datetime import datetime, timedelta, timezone
-from stage4_keys import normalize_bucket_object_key
+from stage4_keys import ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, normalize_bucket_object_key
 from lifecycle_controls import (
     apply_effective_last_modified,
     is_retention_marker,
@@ -20,7 +20,7 @@ from lifecycle_controls import (
 )
 from urllib.parse import unquote
 
-CONTROL_CHAR_PATTERN = re.compile(r'[\x00-\x1F\x7F\u2400-\u2426]')
+CONTROL_CHAR_PATTERN = UNSAFE_KEY
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 60
 
 
@@ -119,6 +119,7 @@ def parse_arguments():
         default=None,
         help='Path to the machine-readable inventory comparison summary',
     )
+    parser.add_argument('--archive-audit-candidates', help='Path to the optional archive audit candidates CSV')
     parser.add_argument(
         '--progress-interval-seconds',
         type=float,
@@ -136,7 +137,9 @@ def load_config_file(config_path):
             print(exc)
 
 
-def load_inventories(prp_inventory_path, aws_inventory_path, stats=None, *, preserve_raw_keys=False):
+def load_inventories(
+    prp_inventory_path, aws_inventory_path, stats=None, *, preserve_raw_keys=False, audit_bad_source_keys=None,
+):
     stats = stats if stats is not None else {}
     try:
         prp_inventory_raw = pd.read_csv(
@@ -248,6 +251,8 @@ def load_inventories(prp_inventory_path, aws_inventory_path, stats=None, *, pres
 
     prp_inventory, prp_bad_keys = split_bad_keys(prp_inventory, 'NRP')
     aws_inventory, aws_bad_keys = split_bad_keys(aws_inventory, 'AWS')
+    if audit_bad_source_keys is not None:
+        audit_bad_source_keys.extend(prp_bad_keys['BucketKey'].tolist())
     bad_keys = pd.concat([prp_bad_keys, aws_bad_keys], ignore_index=True)
 
     return prp_inventory, aws_inventory, bad_keys
@@ -325,6 +330,55 @@ def find_no_backup_prefixes(prp_inventory: pd.DataFrame):
     prefixes = prp_inventory.loc[mask, 'BucketKey'].str.rsplit('/', n=1).str[0]
     prefixes = [f"{prefix}/" for prefix in prefixes.dropna().unique() if prefix]
     return prefixes
+
+
+def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad_source_keys):
+    # Keep the only full-width inventory data in the existing Stage 3 frames.
+    # Work in bounded slices and reuse one index over the archive keys.
+    archive_keys = pd.Index(archive['BucketKey'])
+    if not archive_keys.is_unique:
+        archive = archive.drop_duplicates('BucketKey')
+        duplicates = archive_keys[archive_keys.duplicated()].unique()
+        archive_keys = pd.Index(archive['BucketKey'])
+    else:
+        duplicates = pd.Index([])
+    written = set()
+    with open(path, 'w', encoding='utf8', newline='') as handle:
+        writer = csv.writer(handle, lineterminator='\n')
+        writer.writerow(ARCHIVE_AUDIT_CANDIDATE_FIELDS)
+
+        def write_keys(keys):
+            for key in keys:
+                if key not in written:
+                    writer.writerow([key])
+                    written.add(key)
+
+        for position in range(0, len(local), 100_000):
+            chunk = local.iloc[position:position + 100_000]
+            mask = ~lifecycle_control_mask(chunk['BucketKey'])
+            if no_backup_prefixes:
+                mask &= ~chunk['BucketKey'].str.startswith(tuple(no_backup_prefixes), na=False)
+            chunk = chunk.loc[mask]
+            locations = archive_keys.get_indexer(chunk['BucketKey'])
+            shared = locations >= 0
+            source = chunk.loc[shared].reset_index(drop=True)
+            destination = archive.iloc[locations[shared]].reset_index(drop=True)
+            archive_size = pd.to_numeric(destination['Size'], errors='coerce')
+            source_time = source['LastModified'].dt.floor('s')
+            archive_time = destination['LastModified'].dt.floor('s')
+            suspect = (
+                source['Size'].isna() | archive_size.isna() | (source['Size'] < 0) | (archive_size < 0)
+                | (source['Size'] != archive_size) | source_time.isna() | archive_time.isna()
+                | (source_time > archive_time) | source['BucketKey'].isin(duplicates)
+            )
+            write_keys(source.loc[suspect, 'BucketKey'])
+
+        keys = pd.Series(bad_source_keys, dtype='string')
+        eligible = ~lifecycle_control_mask(keys)
+        if no_backup_prefixes:
+            eligible &= ~keys.str.startswith(tuple(no_backup_prefixes), na=False)
+        write_keys(keys.loc[eligible])
+    print(f'Saved {len(written)} archive audit candidate(s) to {path}', flush=True)
 
 
 def calculate_expire_date(expire_days):
@@ -752,7 +806,8 @@ def main(config: str,
          cleanup_summary_output: str,
          cleanup_slack_message_output: str,
          comparison_summary_output: str = None,
-         progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS):
+         progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
+         archive_audit_candidates: str = None):
     progress = Stage3ProgressReporter(progress_interval_seconds)
     progress.start()
     inventory_stats = {}
@@ -764,11 +819,20 @@ def main(config: str,
             local_bytes=os.path.getsize(prp_inventory),
             glacier_bytes=os.path.getsize(aws_inventory),
         )
+        audit_bad_source_keys = [] if archive_audit_candidates is not None else None
         df_prp_inventory, df_aws_inventory, bad_keys = load_inventories(
             prp_inventory,
             aws_inventory,
             stats=inventory_stats,
+            audit_bad_source_keys=audit_bad_source_keys,
         )
+        no_backup_prefixes = find_no_backup_prefixes(df_prp_inventory)
+        if archive_audit_candidates is not None:
+            progress.set_phase('select_archive_audit_candidates')
+            write_archive_audit_candidates(
+                archive_audit_candidates, df_prp_inventory, df_aws_inventory,
+                no_backup_prefixes, audit_bad_source_keys,
+            )
         progress.set_phase(
             'apply_atomic_timestamps',
             local_rows=len(df_prp_inventory),
@@ -799,7 +863,6 @@ def main(config: str,
             get_required_config_value(config, 'deletion', 'notification_days'),
             'deletion.notification_days',
         )
-        no_backup_prefixes = find_no_backup_prefixes(df_prp_inventory)
         if no_backup_prefixes:
             print(f"Skipping PUTs under {len(no_backup_prefixes)} NOBACKUP prefix(es).", flush=True)
         progress.set_phase('compare_inventories')
@@ -880,4 +943,5 @@ if __name__ == "__main__":
         args.cleanup_slack_message_output,
         args.comparison_summary_output,
         args.progress_interval_seconds,
+        args.archive_audit_candidates,
     )

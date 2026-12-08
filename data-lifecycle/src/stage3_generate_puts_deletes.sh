@@ -35,7 +35,8 @@ python -u "${SCRIPT_DIR}/generate_puts_deletes.py" \
   --cleanup-window-output ${LOCAL_SCRATCH_DIR}/cleanup_within_notification_window.csv \
   --cleanup-summary-output ${LOCAL_SCRATCH_DIR}/cleanup_within_notification_window_summary.csv \
   --cleanup-slack-message-output ${LOCAL_SCRATCH_DIR}/cleanup_within_notification_window_slack.txt \
-  --comparison-summary-output ${LOCAL_SCRATCH_DIR}/comparison-summary.json
+  --comparison-summary-output ${LOCAL_SCRATCH_DIR}/comparison-summary.json \
+  "$@"
 
 echo ""
 echo "#"

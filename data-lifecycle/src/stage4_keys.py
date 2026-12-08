@@ -1,6 +1,9 @@
 import csv
 import re
 
+ARCHIVE_AUDIT_CANDIDATE_FIELDS = ['bucket_key']
+UNSAFE_KEY = re.compile(r'[\x00-\x1f\x7f\u2400-\u2426]')
+
 RCLONE_DOT_SEGMENT = '．'
 RCLONE_DOT_DOT_SEGMENT = '．．'
 EMBEDDED_S3_SCHEME_RE = re.compile(r's3:/(?!/)')
