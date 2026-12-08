@@ -55,6 +55,10 @@ gate on another task's success marker), `state` (`pending`, `running` to adopt a
 re-running the stage skips items whose outputs already exist; then a deadline timeout is resubmitted once with 2x the deadline without
 any agent. Never set it for a stage that restarts from scratch).
 
+A stage registered in `running` state adopts an already submitted Job. `mode: watch` skips automatic repair
+and resubmission. The monitor still owns successful-stage cleanup and can enforce utilization limits. For
+observation only, keep a yielding Kubernetes wait in the active session.
+
 ## Manifest rules checked at registration
 
 `activeDeadlineSeconds` set, `backoffLimit: 0`, `ttlSecondsAfterFinished` of at least 3600, no long sleep, name matches.

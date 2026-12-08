@@ -1,8 +1,9 @@
 # Install (ask the user first)
 
-Installing creates a background job (launchd on macOS) that runs every 5 minutes, copies programs into `~/.local/bin`,
-and writes under `~/.local/state/nrp-monitor`. The router skill's rule applies: installing instructions authorizes none
-of this. Explain it and get the user's OK.
+The bundled installer configures a macOS launchd job that runs every 5 minutes. It copies the CLI into
+`~/.local/bin` and writes under `~/.local/state/nrp-monitor`. The Python CLI can run from a checkout on Linux.
+Linux deployments require a separately configured timer. Explain the intended scheduler setup and get the user's approval
+before installing it.
 
 ## Requirements
 

@@ -38,9 +38,12 @@ warning and "NO runner left" everywhere. Everything is also in `nrp-monitor dige
 
 ## Procedure
 
-1. **Check the monitor exists and is alive.** Run `nrp-monitor status`. Exit 3 or "has never run" means the
-   scheduler is not running; tell the user, do not register work that nothing will advance. If it is not installed,
-   read [install](references/install.md) and ask before installing: it creates a background job.
+1. **Check the monitor exists and is alive.** Run `nrp-monitor status` without `--quiet`. Verify a fresh
+   heartbeat on the intended scheduler host and confirm the coordinator wake route before registering work.
+   With no registered tasks, status can exit 0 and print `ok: heartbeat none` or show a stale heartbeat.
+   If the heartbeat is missing or stale, keep a single yielding read-only Kubernetes wait attached to the Job
+   in the current session. The bundled scheduler installer uses macOS launchd. Read [install](references/install.md)
+   and ask before installing a persistent scheduler.
 2. **Follow `nrp-cluster` first** (manifest rules, sizing, GPU approval, deadlines). The monitor refuses a manifest
    that breaks the Job rules but does not replace judging the resources. Code reaches the Job through the image or an S3
    tarball made by `nrp-task ship` (see [tasks](references/tasks.md), "Shipping code"), never through a ConfigMap: ConfigMaps live in NRP's shared
