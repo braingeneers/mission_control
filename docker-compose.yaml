@@ -660,7 +660,7 @@ services:
         condition: service_healthy
 
   rustdesk-state:
-    image: &rustdesk-release-image braingeneers/rustdesk-server:20261207-ae84e93ccc29@sha256:0f56a437b130e42a5b2c62107d80f893b4bbecd75a79fb3d7f37be2b3a7a9088
+    image: braingeneers/rustdesk-server:20261207-ae84e93ccc29@sha256:0f56a437b130e42a5b2c62107d80f893b4bbecd75a79fb3d7f37be2b3a7a9088
     environment:
       AWS_SHARED_CREDENTIALS_FILE: /secrets/prp-s3-credentials/credentials
       RUSTDESK_PUBLIC_KEY_SHA256: &rustdesk-key-fingerprint "69cb6b08ba8d503ae5d50bc65359a0e3394ca40125bdb1b85ba9bb78af635fcb"
@@ -689,9 +689,10 @@ services:
       - 21116:21116
       - 21116:21116/udp
       - 21118:21118
-    image: *rustdesk-release-image
+    image: &rustdesk-serving-image braingeneers/rustdesk-server:20261208-0f2c1cb6bf16@sha256:c9ef27bdf16be477db810c6483ff129aff54b155076ae318867b44e63cca7463
     environment:
       RUSTDESK_PUBLIC_KEY_SHA256: *rustdesk-key-fingerprint
+      RUSTDESK_KEY_POLICY: &rustdesk-key-policy grace
     command: ["hbbs", "-r", "braingeneers.gi.ucsc.edu:21117"]
     volumes:
       - rustdesk-data:/data
@@ -709,9 +710,10 @@ services:
     ports:
       - 21117:21117
       - 21119:21119
-    image: *rustdesk-release-image
+    image: *rustdesk-serving-image
     environment:
       RUSTDESK_PUBLIC_KEY_SHA256: *rustdesk-key-fingerprint
+      RUSTDESK_KEY_POLICY: *rustdesk-key-policy
     command: ["hbbr"]
     volumes:
       - rustdesk-relay-key:/relay-key:ro
