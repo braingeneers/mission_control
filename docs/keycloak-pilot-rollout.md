@@ -75,24 +75,135 @@ restore.
 
 ## Broker upgrade window
 
-Wait for the separate broker pin and operator go-ahead. Pull and verify the
-target image before stopping the broker. Stop only `oauth2-broker`, leaving
-its PostgreSQL service up, and take the final pre-upgrade dump. If the dump or
-its archive check fails, restart the still-existing old container and reschedule.
+Use a scheduled operator window after the production archive rehearsal
+passes and an administrator confirms direct login on 26.4.6. Pull the
+published broker pin before running these commands. Keep the broker settings
+and realm assignments frozen during the window.
 
-Recreate only `oauth2-broker` with `--no-deps` after the backup passes. Keycloak
-migrates the database schema during startup. Check the running image,
-readiness, existing realm discovery/JWKS, and admin access. Check that
-ordinary Auth0 browser redirects and authenticated API reads still work.
-When the operator returns MCP to service, recheck its device-flow sign-in
-and a read-only request.
+Run in a Bash shell from the GI checkout. The first block prepares the
+previous-image override and a private location for the final backup while
+the existing broker still runs. Save the printed directory for rollback.
 
-For rollback, stop the new broker before handling the database. Preserve the
-failed migrated database for diagnosis and restore the final pre-upgrade
-archive into a clean database with the original owner and connection contract.
-Use the rehearsed restore procedure. Restore the old broker image and
-configuration together with the old database before restarting it. Never
-start the previous broker against a migrated database.
+```bash
+broker_upgrade_dir=$(umask 077 && mktemp -d "$HOME/.keycloak-upgrade.XXXXXXXX")
+broker_backup="$broker_upgrade_dir/keycloak-pre-upgrade.dump"
+broker_rollback_override="$broker_upgrade_dir/previous-image.yaml"
+
+(
+  set -euo pipefail
+  broker_previous_image='quay.io/keycloak/keycloak:26.4.6@sha256:d0d4037f17521a7f06137afd5a0eecb1f977f4ade773ae7755f1ee82cad8a576'
+  broker_container=$(docker compose ps --quiet oauth2-broker)
+  broker_previous_id=$(docker image inspect "$broker_previous_image" --format '{{.Id}}')
+  test "$(docker inspect "$broker_container" --format '{{.Image}}')" = "$broker_previous_id"
+  printf 'services:\n  oauth2-broker:\n    image: %s\n' "$broker_previous_image" > "$broker_rollback_override"
+  broker_target_image=$(docker compose config --format json oauth2-broker |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["oauth2-broker"]["image"])')
+  test "$broker_target_image" = 'quay.io/keycloak/keycloak:26.8.2-3@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3'
+  docker compose pull oauth2-broker
+  printf 'Upgrade record: %s\n' "$broker_upgrade_dir"
+)
+```
+
+Proceed only after the first block succeeds. The next block stops only
+`oauth2-broker`, validates a final pre-upgrade archive, and recreates
+the broker on the published image. A failed backup check starts the old
+container again and stops the operation.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  test -s "$broker_rollback_override"
+  test ! -e "$broker_backup"
+  docker compose stop oauth2-broker
+  if ! (
+    set -o noclobber
+    docker compose exec -T oauth2-broker-db sh -ec '
+      . /secrets/oauth2-broker/oauth2-broker-db.env
+      exec pg_dump -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" --lock-wait-timeout=5s -Fc
+    ' > "$broker_backup" &&
+    test -s "$broker_backup" &&
+    docker compose exec -T oauth2-broker-db pg_restore --list < "$broker_backup" >/dev/null &&
+    sha256sum "$broker_backup" > "$broker_backup.sha256"
+  ); then
+    docker compose start oauth2-broker
+    exit 1
+  fi
+  docker compose up -d --no-deps --pull never --force-recreate oauth2-broker
+)
+```
+
+Keycloak migrates the database on startup. Allow time for startup. Check
+the running image ID and readiness, the existing realm's discovery and
+JWKS, and direct admin login. Verify the ordinary Auth0 browser redirect
+and an authenticated API read. The existing MCP app is offline at operator
+direction. Keep its runtime checks deferred.
+
+### Roll back if acceptance fails
+
+Keep the current shell variables or restore `broker_upgrade_dir`,
+`broker_backup`, and `broker_rollback_override` from the printed path.
+Use the final checksum-verified archive. The procedure restores it to a
+clean sibling database and preserves the migrated database under a dated name.
+GI preflight verified matching active and template database locale,
+encoding and tablespace, with a single owner and default database settings.
+
+```bash
+(
+  set -euo pipefail
+  sha256sum --check "$broker_backup.sha256"
+  docker compose stop oauth2-broker
+  broker_container=$(docker compose ps --all --quiet oauth2-broker)
+  test "$(docker inspect "$broker_container" --format '{{.State.Status}}')" = exited
+
+  broker_restored_db="keycloak_restored_$(date -u +%Y%m%d%H%M%S)"
+  broker_retained_db="${broker_restored_db/restored/migrated}"
+
+  broker_psql() {
+    docker compose exec -T oauth2-broker-db sh -ec '
+      . /secrets/oauth2-broker/oauth2-broker-db.env
+      exec psql -X -w -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -v active="$POSTGRES_DB" "$@"
+    ' sh "$@"
+  }
+
+  docker compose exec -T oauth2-broker-db sh -ec '
+    . /secrets/oauth2-broker/oauth2-broker-db.env
+    exec createdb -w -U "$POSTGRES_USER" -T template0 -O "$POSTGRES_USER" "$1"
+  ' sh "$broker_restored_db"
+  docker compose exec -T oauth2-broker-db sh -ec '
+    . /secrets/oauth2-broker/oauth2-broker-db.env
+    exec pg_restore -w --exit-on-error --single-transaction -U "$POSTGRES_USER" -d "$1"
+  ' sh "$broker_restored_db" < "$broker_backup"
+  broker_realm_count=$(broker_psql -At -d "$broker_restored_db" \
+    -c "SELECT count(*) FROM public.realm WHERE name = 'braingeneers';")
+  test "$broker_realm_count" = 1
+  broker_psql -d postgres -v restored="$broker_restored_db" -v retained="$broker_retained_db" <<'SQL'
+SELECT oid, datname FROM pg_database WHERE datname IN (:'active', :'restored');
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+ALTER DATABASE :"active" RENAME TO :"retained";
+ALTER DATABASE :"restored" RENAME TO :"active";
+COMMIT;
+SELECT oid, datname FROM pg_database WHERE datname IN (:'active', :'retained');
+SQL
+)
+```
+
+Before starting the old image, check that the active database has the
+restored OID and the retained database has the migrated OID. If the block
+disconnects or errors, inspect the names and OIDs before retrying or
+starting either broker image. The rename transaction aborts if PostgreSQL
+cannot safely rename either database.
+
+```bash
+docker compose -f docker-compose.yaml -f "$broker_rollback_override" \
+  up -d --no-deps --pull never --force-recreate oauth2-broker
+```
+
+Verify the old running image, readiness, discovery, and admin access.
+Keep using the protected override for broker operations until the main
+pin is reconciled. Preserve the final dump and retained database for
+recovery and diagnosis.
 
 ## Pilot activation
 
