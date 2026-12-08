@@ -56,7 +56,7 @@ test -n "${broker_backup:-}" &&
 
 Before rehearsing, pull the target broker image. The helper also uses the
 existing broker and PostgreSQL images already on the host, plus local
-`jq` and `openssl`. Run this only against an archive from the lab's
+`python3` and `openssl`. Run this only against an archive from the lab's
 trusted broker. The helper creates an internal Docker network and
 disposable scratch containers and storage.
 

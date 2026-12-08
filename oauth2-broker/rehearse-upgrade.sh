@@ -47,7 +47,7 @@ for image in "$previous_image" "$target_image" "$postgres_image"; do
     image_id=$(docker image inspect --format='{{.Id}}' "$image")
     printf '%s %s\n' "$image" "$image_id"
 done
-command -v jq >/dev/null
+command -v python3 >/dev/null
 password=$(openssl rand -hex 24)
 network=$(docker network create --internal "keycloak-rehearsal-$(openssl rand -hex 8)")
 database=$(docker run -d --rm --pull never --network "$network" --network-alias db \
@@ -76,7 +76,7 @@ check_broker() {
     probe_until_ready "$description" "$broker" \
         docker exec "$database" wget -T 3 -q -O - http://broker:9000/health/ready
     observed_issuer=$(docker exec "$database" wget -T 3 -q -O - "$issuer/.well-known/openid-configuration" |
-        jq -er '.issuer')
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["issuer"])')
     if [[ "$observed_issuer" != "$issuer" ]]; then
         echo "Unexpected realm issuer on $description." >&2
         return 1
@@ -86,7 +86,16 @@ check_broker() {
 
 key_set() {
     docker exec "$database" wget -T 3 -q -O - "$issuer/protocol/openid-connect/certs" |
-        jq -cSe '.keys | select(length > 0) | sort_by(.kid)'
+        python3 -c '
+import json
+import sys
+from operator import itemgetter
+
+keys = json.load(sys.stdin)["keys"]
+if not keys:
+    raise SystemExit("No signing keys returned for the rehearsal realm.")
+print(json.dumps(sorted(keys, key=itemgetter("kid")), sort_keys=True))
+'
 }
 
 check_broker "$previous_image" "Previous broker"
