@@ -19,3 +19,4 @@
 2026-12-04 | v43 | use a two-calendar-month window for monthly notices, set the pilot S3 age to 2531 days, and link the complete list when the PDF is abbreviated
 2026-12-04 | v44 | bind notice candidates to exact object membership and add the read-only cleanup preview worker
 2026-12-04 | v45 | keep preview modes in Workflows parameters and validate completed monthly report artifacts directly from S3
+2026-12-08 | v46 | compare raw inventory coverage, recheck discrepancies and upload outcomes, and emit durable archive verification evidence
