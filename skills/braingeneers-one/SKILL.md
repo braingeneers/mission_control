@@ -119,7 +119,7 @@ contracts, after deciding whether documentation alone answers the question.
 | Load, analyze, visualize, or export neuronal spike trains with SpikeLab | `spikelab-analysis-implementer` |
 | Author or compose lab Nextflow workflows and Recipes, or monitor and debug a hosted Workflows run | `workflow-authoring` |
 | Manage direct NRP Nautilus batch jobs, including jobs that use hosted LLMs or Brave Search | `nrp-cluster` for general job work. Use `nrp-monitor` for approved unattended work or an already registered Monitor task. |
-| Find, search, verify, or download datasets; author Uploader metadata; prepare DANDI/GEO publication or shared collections | `data-explorer-cli-access` |
+| Find, search, verify, or download datasets; manage DANDI drafts or find their links and DOI status; author Uploader metadata; prepare DANDI or GEO publication | `data-explorer-cli-access` |
 | Search Mission Control console logs; find/read Slack conversations or send requested replies/email; diagnose, develop, or package lab services and protected APIs | `mission-control-services-management` |
 | Map or refresh a code repository's `.code-summaries/` navigation index before reading its source | `summarize-codebase` |
 | Trace a manuscript figure, caption, number, or paragraph to its builder, data, and render; keep paper figures in sync with code | `paper-map` |
