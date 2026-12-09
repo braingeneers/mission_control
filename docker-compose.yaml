@@ -989,7 +989,7 @@ services:
 
   # Data Explorer dataset browser
   data-explorer:
-    image: braingeneers/data-explorer:20261208-dc5e18ef54bc
+    image: braingeneers/data-explorer:20261209-395258fa6489
     container_name: data-explorer
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
