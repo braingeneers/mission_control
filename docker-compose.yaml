@@ -342,9 +342,10 @@ services:
       secret-fetcher:
         condition: service_healthy
 
-  # Broker-backed MockOrganoid service used for safe MCP demos and UUID-scoped
-  # policy validation. This is a normal MQTT device process, not a special MCP path.
+  # Deprecated and currently unused. Kept opt-in for broker-backed MCP demos
+  # and UUID-scoped policy validation.
   mock-organoid:
+    profiles: [mock-organoid]
     image: braingeneers/integrated_systems_mock_organoid:latest
     container_name: mock-organoid
     restart: unless-stopped
@@ -555,9 +556,9 @@ services:
       VUE_APP_API_AUTH_ENDPOINT: "https://braingeneers.gi.ucsc.edu/shadows"
       VUE_APP_S3_ENDPOINT: "https://s3-west.nrp-nautilus.io"
 
-  # picroscope experiment control console
-  # plotly dash
+  # Deprecated Picroscope experiment console. Opt-in during retirement.
   picroscope-console:
+    profiles: [picroscope-console]
     build: plotly-dash-picroscope-control-console/
     container_name: plotly-picroscope-console
     networks:
@@ -1075,6 +1076,8 @@ services:
 
   # Shared stateless Slack conversations and email API. Internal callers use Docker service
   # discovery; external callers use the standard JWT-capable authenticated proxy.
+  # The deprecated notification-gateway is being retired and has no Compose
+  # service definition. notification-service replaced it.
   notification-service:
     image: braingeneers/notification-service:1.3.0
     container_name: notification-service
