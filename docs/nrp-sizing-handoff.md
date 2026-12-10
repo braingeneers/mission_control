@@ -8,7 +8,16 @@ installed (backup in the old session's scratchpad, skills-backup-124922). Tests:
 rules (D1, D4 second-window, D5) are shadow-only. Old live stop: immediate at 3 offenders. Submits are blocked at 2. Grandfathering ends 2026-12-17.
 House-rule commits: braindance_proj `nrp-sizing-redesign` 23f2d604c; bd-condense `nrp-sizing-redesign-bd-condense` cdfa56bc6.
 Nothing is pushed.
-**In flight:** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), doing follow-ups 1–6, report 2 pending:
+**Update 13:20:** follow-ups 1–8 are done and installed (862525e, db438d8; 962 tests pass, 1 pre-existing pty failure). The tester was told
+"follow-ups installed" and needs to run `sizing-declare` on the hschweig-s21-canary stages. Follow-up 9 is queued with the implementer: a `preflight_path`
+config pointing at ~/Desktop/braingeneers/sdsc-marketplace/.../nrp_preflight.py, `task add` refusing when preflight is missing (it silently
+skipped before, probably since the thin-layer code), and `task handoff --replace`.
+**Update 13:40:** follow-up 9 is done and installed (2670d57; 978 tests pass, 1 pre-existing pty failure). Preflight had never run since
+2026-11-25 (433 task adds skipped). Now `preflight_path` points to the sdsc-marketplace clone (branch nrp-nautilus-0.3.0 @98bc617, not
+main, which lacks the script), and `task add` refuses without it. `task handoff --replace` exists. The implementer's work is complete.
+Open for Hunter: preflight depends on a local clone on a non-main branch. Recommend installing NRP's plugin properly, or pinning the
+clone to a tag.
+**In flight (history):** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), follow-ups:
 1 `--stage-json` preview plus clearer canary messages; 2 automatic sizing record on canary completion (wake only on refusal);
 3 `small_gpu_stage` (≤30 GPU-min: one pod, no canary); 4 combined task flow, cross-task `sizing.canary` TASK/STAGE, shared
 record across N one-pod Jobs; 6 optional phase keys plus `short_run` canaries (same batch size as production);
