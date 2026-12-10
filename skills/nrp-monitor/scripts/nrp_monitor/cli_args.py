@@ -41,14 +41,23 @@ def monitor_parser():
     x.add_argument("name")
     x.set_defaults(f=_m_task_commands.cmd_task_show)
     from . import sizing
-    x = tk.add_parser("sizing-gate", help="evaluate a stage's submission sizing without changing any state")
+    for command, text, fn in (
+            ("sizing-gate", "evaluate a stage's submission sizing without changing any state", sizing.cmd_sizing_gate),
+            ("sizing-identity", "print the identity (stage, code, pinned images, tier, process count) a sizing record must carry",
+             sizing.cmd_sizing_identity)):
+        x = tk.add_parser(command, help=text)
+        x.add_argument("name")
+        x.add_argument("stage", nargs="?", help="a registered stage id (optional with --stage-json)")
+        x.add_argument("--stage-json", metavar="FILE", help="preview a draft production stage (one JSON stage object) before "
+                       "registering it; nothing is registered or written")
+        x.add_argument("--manifest", metavar="FILE", help="the draft stage's manifest, when the JSON does not name one")
+        x.set_defaults(f=fn)
+    x = tk.add_parser("sizing-declare", help="declare the input tier and process count a registered measuring Job measured")
     x.add_argument("name")
     x.add_argument("stage")
-    x.set_defaults(f=sizing.cmd_sizing_gate)
-    x = tk.add_parser("sizing-identity", help="print the identity (stage, code, pinned images, tier, process count) a sizing record must carry")
-    x.add_argument("name")
-    x.add_argument("stage")
-    x.set_defaults(f=sizing.cmd_sizing_identity)
+    x.add_argument("--input-tier", required=True)
+    x.add_argument("--process-count", required=True, type=int)
+    x.set_defaults(f=sizing.cmd_sizing_declare)
     x = tk.add_parser("sizing-record", help="build a stage's sizing record from its finished measuring Job's markers and write it to S3")
     x.add_argument("name")
     x.add_argument("stage")

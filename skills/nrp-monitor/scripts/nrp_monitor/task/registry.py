@@ -589,9 +589,38 @@ def validate_task(raw, warn, plan_gpu=None):
             if (not isinstance(sz, dict) or not _m_s3.s3_split(sz.get("record"))
                     or not all(isinstance(sz.get(k), str) and sz[k].strip() for k in ("canary", "input_tier"))
                     or type(sz.get("process_count")) is not int or sz["process_count"] < 1):
-                bad.append(f"{w}: sizing needs canary stage, exact record URI, input tier and positive process count")
+                bad.append(f"{w}: sizing needs canary stage (this task's stage id, or TASK/STAGE), exact record URI, input tier and positive process count")
+            elif "items_per_pod" in sz and (type(sz["items_per_pod"]) not in (int, float) or isinstance(sz["items_per_pod"], bool)
+                                           or not sz["items_per_pod"] > 0):
+                bad.append(f"{w}: sizing.items_per_pod must be a positive number (the items each production pod processes)")
             else:
-                stage["sizing"] = {k: sz[k] for k in ("canary", "record", "input_tier", "process_count")}
+                stage["sizing"] = {k: sz[k] for k in ("canary", "record", "input_tier", "process_count", "items_per_pod") if k in sz}
+        if "sizing_identity" in s:
+            si = s["sizing_identity"]
+            if (not isinstance(si, dict) or not isinstance(si.get("input_tier"), str) or not si["input_tier"].strip()
+                    or type(si.get("process_count")) is not int or si["process_count"] < 1):
+                bad.append(f"{w}: sizing_identity = {{input_tier, process_count}} the measuring Job measured")
+            else:
+                stage["sizing_identity"] = {k: si[k] for k in ("input_tier", "process_count")}
+        if "small_gpu_stage" in s or "gpu_minutes" in s:
+            gm = s.get("gpu_minutes")
+            if s.get("small_gpu_stage") is not True:
+                bad.append(f"{w}: gpu_minutes only goes with small_gpu_stage: true")
+            elif type(gm) not in (int, float) or isinstance(gm, bool) or not 0 < gm <= 30:
+                bad.append(f"{w}: small_gpu_stage needs gpu_minutes, the estimated GPU work of the whole stage, above 0 and at most 30; "
+                           "over 30 GPU-minutes use the canary path")
+            else:
+                stage.update(small_gpu_stage=True, gpu_minutes=gm)
+                if isinstance(m, str) and os.path.isfile(os.path.expanduser(m)):
+                    try:
+                        spec_ = manifest_doc(os.path.expanduser(m))["spec"]
+                        if (s.get("fanout") is True or max(spec_.get("parallelism", 1), spec_.get("completions", 1)) > 1):
+                            bad.append(f"{w}: merge into one pod: a small GPU stage is one GPU pod (parallelism and completions 1), "
+                                       "model loaded once, inputs prestaged, items back to back")
+                        elif not manifest_gpu(os.path.expanduser(m)):
+                            bad.append(f"{w}: small_gpu_stage but the manifest requests no GPU")
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
         if "resource_group" in s:
             if isinstance(s["resource_group"], str) and s["resource_group"].strip():
                 stage["resource_group"] = s["resource_group"]
@@ -638,11 +667,29 @@ def validate_task(raw, warn, plan_gpu=None):
     for s in stages:
         sz = s.get("sizing")
         if sz:
+            if "/" in sz["canary"]:
+                from .. import sizing as _m_sizing
+                owner, canary = _m_sizing.resolve_canary({"namespace": ns, "stages": []}, sz)
+                if not canary or not canary.get("sizing_canary"):
+                    bad.append(f"stage {s['id']}: sizing.canary {sz['canary']} must name a measuring Job (sizing_canary) of another "
+                               f"registered task in namespace {ns}")
+                elif sz["record"] in canary.get("done_s3", []):
+                    bad.append(f"stage {s['id']}: the record URI must not be one of that Job's own success markers")
+                continue
             canary = next((c for c in stages if c["id"] == sz["canary"]), None)
             if (not canary or canary is s or not canary.get("sizing_canary") or not canary.get("manifest")
                     or sz["record"] in canary["done_s3"] or canary["id"] not in s["after"]):
                 bad.append(f"stage {s['id']}: sizing must depend on (after) a measuring Job; its record URI is written by "
-                           "`nrp-monitor task sizing-record` and must not be one of that Job's own success markers")
+                           "the monitor when that Job finishes (or `nrp-monitor task sizing-record`) and must not be one of that Job's own success markers")
+    sharing = {}
+    for s in stages:
+        if s.get("sizing"):
+            sharing.setdefault(s["sizing"]["record"], []).append(s)
+    for uri, members in sharing.items():
+        if len(members) > 1 and any(any(m["sizing"].get(k) != members[0]["sizing"].get(k) for k in ("canary", "input_tier", "process_count"))
+                                    for m in members):
+            bad.append("stages sharing the sizing record %s (%s) must declare the same canary, input tier and process count"
+                       % (uri, ", ".join(m["id"] for m in members)))
     for b in sorted(buckets):
         ok = s3_bucket_ok(b)
         if ok is False:

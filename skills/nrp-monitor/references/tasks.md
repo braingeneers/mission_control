@@ -138,10 +138,19 @@ every argument; it is their only shell tool for task work.
 ## Smoke/profile sizing
 
 The script never chooses or launches a full fan-out on its own after profiling. Register a measuring Job (`sizing_canary: true`, or
-`purpose: "smoke"`/`"profile"`; at most `smoke_max_jobs` pods) with the two heaviest inputs plus one typical input, wrapped with
-nrp-cluster's `memory_peak.py --sizing`. Then `nrp-monitor task sizing-record NAME STAGE` writes the record and the production stage
-(`sizing: {canary, record, input_tier, process_count}`, canary in `after`) is gated on it: sizes come from the record, never by hand.
-See [utilization](utilization.md) and the nrp-cluster "Sizing" section.
+`purpose: "smoke"`/`"profile"`; at most `smoke_max_jobs` pods) with the two heaviest inputs plus one typical input, each pod a
+production-sized batch, wrapped with nrp-cluster's `memory_peak.py --sizing`. The production stage
+(`sizing: {canary, record, input_tier, process_count[, items_per_pod]}`, same-task canary in `after`) is gated on the record: sizes come
+from it, never by hand. When the canary finishes, the monitor writes and judges the record by itself on the next pass: a pass is a
+digest row, a refusal or a record that cannot be built wakes the owner; `nrp-monitor task sizing-record NAME STAGE` re-runs it by hand.
+Before registering the production stage, preview it: `nrp-monitor task sizing-identity NAME --stage-json DRAFT.json` and `sizing-gate NAME
+--stage-json DRAFT.json` (nothing is registered or written; on the canary itself `sizing-identity` reports the missing sizing block and
+`sizing-gate` reports the canary as exempt). Patterns: a combined task is preferred; for a canary registered alone use
+`sizing.canary: "TASK/STAGE"` (done, same namespace, after `nrp-monitor task sizing-declare TASK STAGE --input-tier T --process-count N`,
+or `sizing_identity` at registration); several one-pod stages may declare the same `sizing.record` and are gated, waved and counted
+against the 400-Job and ramp caps as one fan-out; a GPU stage of 30 GPU-minutes or less is one pod with `small_gpu_stage: true` and
+`gpu_minutes` (no record; a fan-out of it is refused with "merge into one pod"). See [utilization](utilization.md) and the nrp-cluster
+"Sizing" section.
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs
 before registration; the script cannot infer the largest input. Do not register speculative full fan-outs behind profile stages.

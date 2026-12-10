@@ -120,11 +120,25 @@ def test_gpu_download_and_upload_must_stay_within_five_minutes_or_ten_percent(sz
         sz.phase_verdict(sample(runtime_seconds=3000, phases_seconds={'download': 0, 'compute': 2000, 'upload': 400}), gpu=True)
 
 
-def test_gpu_below_the_floor_or_missing_phases_hold(sz):
+def test_gpu_below_the_floor_or_missing_gpu_phases_hold(sz):
     with pytest.raises(sz.SizingHold, match='40%'):
         sz.phase_verdict(sample(gpu_percent=10), gpu=True)
-    with pytest.raises(sz.SizingHold, match='required'):
-        sz.phase_verdict(sample(phases_seconds={'compute': 5}), gpu=False)
+    with pytest.raises(sz.SizingHold, match='download and upload'):
+        sz.phase_verdict(sample(phases_seconds={'compute': 5}), gpu=True)
+    with pytest.raises(sz.SizingHold, match='download and upload'):
+        sz.phase_verdict(sample(phases_seconds=None), gpu=True)
+    with pytest.raises(sz.SizingHold, match='small_gpu_stage'):
+        sz.phase_verdict(sample(phases_seconds={'download': 0, 'compute': 5}), gpu=True)
+
+
+def test_phase_keys_are_optional_and_an_untimed_run_counts_as_all_compute(sz):
+    sz.phase_verdict(sample(phases_seconds={'compute': 5}), gpu=False)          # missing keys are zero
+    sz.phase_verdict(sample(phases_seconds=None), gpu=False)                    # untimed: all compute
+    sz.phase_verdict(sample(phases_seconds={}), gpu=False)
+    with pytest.raises(sz.SizingHold, match='low_memory'):
+        sz.phase_verdict(sample(runtime_seconds=1000, phases_seconds={'low_memory': 900}), gpu=False)
+    with pytest.raises(sz.SizingHold, match='invalid'):
+        sz.phase_verdict(sample(phases_seconds={'compute': -1}), gpu=False)
 
 
 def test_a_long_low_memory_phase_on_cpu_holds(sz):
@@ -601,23 +615,37 @@ def test_sampler_reports_anon_plus_shmem_peak_cache_events_and_the_lowest_post_r
     assert row['memory_limit_bytes'] == 8 * GIB and 1.4 < row['mean_cpu_cores'] < 1.6
 
 
-def test_sampler_has_no_ten_minute_mean_for_a_run_shorter_than_ramp_plus_ten_minutes(tmp_path):
+def short_row(tmp_path, polls, ramp=300, items=None):
     mp = load_memory_peak()
     clock = [0.0]
     def monotonic():
         clock[0] += 1.0
         return clock[0]
-    args = SimpleNamespace(ramp_seconds=300, gpu=False, progress_json=None, container='w', input='a', input_role='typical')
+    progress = None
+    if items is not None:
+        progress = tmp_path / 'progress.json'
+        progress.write_text(json.dumps({'items': items}))
+    args = SimpleNamespace(ramp_seconds=ramp, gpu=False, progress_json=progress, container='w', input='a', input_role='typical')
     stats = lambda p: ({'anon': GIB, 'shmem': 0, 'file': 0, 'workingset_refault_file': 0} if p.name == 'memory.stat'
                        else {'max': 0, 'oom': 0, 'oom_kill': 0} if p.name == 'memory.events' else {'usage_usec': 0})
     (tmp_path / 'memory.max').write_text('max\n')
     with patch.object(mp, 'cgroup_v2', return_value=tmp_path), patch.object(mp.time, 'monotonic', monotonic), \
-            patch.object(mp, 'stat_dict', stats), patch.object(mp.subprocess, 'Popen', lambda c: FakeChild(300)), \
+            patch.object(mp, 'stat_dict', stats), patch.object(mp.subprocess, 'Popen', lambda c: FakeChild(polls)), \
             patch.object(mp, 'measure', return_value={'bytes': 1}):
-        _, row = mp.sample_workload(['x'], args)
-    assert row['lowest_10m_anon_shmem_bytes'] is None and row['memory_limit_bytes'] is None
-    # such a record cannot size a fan-out: the gate demands a positive lowest mean
-    assert not isinstance(row['lowest_10m_anon_shmem_bytes'], (int, float))
+        return mp.sample_workload(['x'], args)[1]
+
+
+def test_a_batch_shorter_than_warmup_plus_ten_minutes_reports_the_whole_run_mean_after_warmup_as_short_run(tmp_path):
+    row = short_row(tmp_path, 300, items=40)
+    assert row['short_run'] is True and row['items'] == 40
+    assert row['lowest_10m_anon_shmem_bytes'] == GIB            # the mean of everything after warm-up, not a looped 20-minute window
+
+
+def test_a_full_window_is_not_marked_short_run_and_a_run_with_no_time_after_warmup_has_no_mean(tmp_path):
+    full = short_row(tmp_path, 2000)
+    assert full['short_run'] is False and full['lowest_10m_anon_shmem_bytes'] == GIB
+    none = short_row(tmp_path, 170)                              # under 60 s after warm-up: nothing honest to report
+    assert none['short_run'] is False and none['lowest_10m_anon_shmem_bytes'] is None and none['items'] is None
 
 
 def test_main_emits_one_machine_readable_line_and_appends_the_row_to_the_done_marker(tmp_path, capsys):

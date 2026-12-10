@@ -138,15 +138,19 @@ submitter.
 
 ## Sizing, measuring Jobs and the fan-out gate
 
-The monitor never sizes from the working set. A fan-out needs a passing sizing record: register a measuring Job stage (`sizing_canary: true`,
-at most `smoke_max_jobs` pods: two heaviest inputs and one typical, wrapped with
-[nrp-cluster memory_peak.py](../nrp-cluster/references/memory_peak.py) `--sizing`), then the production stage with
-`sizing: {canary, record, input_tier, process_count}` and the canary in `after`. When the measuring Job is done run
-`nrp-monitor task sizing-record NAME STAGE`; preview with `nrp-monitor task sizing-gate NAME STAGE`. The submit path applies the
-record's sizes, opens a first wave of at most 10 pods and raises parallelism in staggered sub-waves, and holds (`SIZING HOLD`) when the
-record is missing, stale or infeasible, or when the account ledger says no. Mark profile/smoke stages `purpose: "smoke"` or `"profile"` as
-before (`smoke_max_jobs` still caps them). Details and the shadow-mode rules: [Utilization](references/utilization.md) and the nrp-cluster
-"Sizing" section.
+The monitor never sizes from the working set. A fan-out needs a passing sizing record. Preferred: one **combined task**, a measuring Job stage
+(`sizing_canary: true`, at most `smoke_max_jobs` pods: two heaviest inputs and one typical, each pod a production-sized batch, wrapped with
+[nrp-cluster memory_peak.py](../nrp-cluster/references/memory_peak.py) `--sizing`) and the production stage with
+`sizing: {canary, record, input_tier, process_count}` and the canary in `after`. When the measuring Job is done the monitor writes and
+judges the record itself (digest row on a pass; the owner is woken only on a refusal or when the record cannot be built), then the
+gate and waves take over: the first wave is at most 10 pods, with at most 3 non-exempt ramping, and the monitor holds (`SIZING HOLD`)
+when the record is missing, stale or infeasible, or when the account ledger says no. `nrp-monitor task sizing-record NAME STAGE` is the
+manual re-run; preview a draft production stage before registering it with `nrp-monitor task sizing-identity NAME --stage-json FILE` and
+`sizing-gate NAME --stage-json FILE`. A canary registered alone is used as `sizing.canary: "TASK/STAGE"` after `nrp-monitor task
+sizing-declare TASK STAGE --input-tier T --process-count N`; several one-pod stages may share one `sizing.record` and count as one
+fan-out; a GPU stage of 30 GPU-minutes or less is `small_gpu_stage: true` + `gpu_minutes` (one pod, no record). Mark profile/smoke stages
+`purpose: "smoke"` or `"profile"` as before (`smoke_max_jobs` still caps them). All of it is in the nrp-cluster "Sizing" section; shadow-mode
+rules: [Utilization](references/utilization.md). 
 
 When the user has already specified per-tier backends/models, the agent applies them directly with
 `nrp-monitor setup --non-interactive --triage ... --fixer ...`; do not ask the user to run setup.

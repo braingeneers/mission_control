@@ -2,6 +2,7 @@
 import json
 import math
 import re
+from pathlib import Path
 
 from . import cluster as _m_cluster, state as _m_state
 
@@ -267,9 +268,33 @@ def parse_sizing_lines(text):
     return rows
 
 
-def is_fanout(stage, doc):
+def pod_count(doc):
     spec = doc["spec"]
-    return stage.get("fanout") is True or max(spec.get("parallelism", 1), spec.get("completions", 1)) > 1
+    return max(spec.get("parallelism", 1), spec.get("completions", 1), 1)
+
+
+def stage_doc(stage):
+    from .task import registry
+    try:
+        return registry.manifest_doc(stage["manifest"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def group_stages(task, stage):
+    """Stages that declare the same sizing.record share one record and form one fan-out (this stage included)."""
+    uri = (stage.get("sizing") or {}).get("record")
+    if not uri:
+        return [stage]
+    others = [x for x in task.get("stages", []) if x["id"] != stage["id"] and (x.get("sizing") or {}).get("record") == uri]
+    return others + [stage]
+
+
+def is_fanout(stage, doc, task=None):
+    """More than one pod, an explicit fanout flag, or a shared sizing record (many one-pod Jobs are one fan-out)."""
+    spec = doc["spec"]
+    return (stage.get("fanout") is True or max(spec.get("parallelism", 1), spec.get("completions", 1)) > 1
+            or (task is not None and len(group_stages(task, stage)) > 1))
 
 
 def stage_images(doc):
@@ -295,12 +320,40 @@ def sizing_identity(task, stage, doc):
     has_bundle = any(e.get("name") in ("NRP_CODE_URI", "NRP_CODE_SHA256")
                      for c in manifest_pod["containers"] + manifest_pod.get("initContainers", []) for e in c.get("env", []))
     tier, count = settings.get("input_tier"), settings.get("process_count")
+    if not settings:
+        raise SizingHold(NO_SIZING_BLOCK)
     if (not images or any(not re.fullmatch(r"sha256:[0-9a-f]{64}", x) for x in images.values())
             or not isinstance(tier, str) or not tier.strip() or type(count) is not int or count < 1
             or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}(?:\+[0-9a-f]{64})*", commit)
             or (has_bundle and any(len(x) != 64 for x in commit.split("+")))):
         raise SizingHold("sizing identity requires pinned images, fixed code, input tier and process count")
-    return {"stage": stage["id"], "commit": commit, "images": images, "input_tier": tier, "process_count": count}
+    shared = len(group_stages(task, stage)) > 1
+    return {"stage": "record:" + settings["record"] if shared and settings.get("record") else stage["id"],
+            "commit": commit, "images": images, "input_tier": tier, "process_count": count}
+
+
+NO_SIZING_BLOCK = "no sizing block on this stage: run on the production stage, or use --stage-json"
+CANARY_EXEMPT = "canary: exempt (measuring Job), no record needed"
+SMALL_GPU_MINUTES = 30
+
+
+def small_gpu_check(task, stage, doc):
+    """A small GPU stage (<= 30 GPU-minutes in total, data prestaged on CPU) is one pod with the model loaded once and no
+    canary or record. Anything that would fan it out, or that is not small, is refused."""
+    from . import cluster
+    if stage.get("sizing_canary"):
+        raise SizingHold("a measuring Job cannot be a small_gpu_stage")
+    if not cluster.pod_gpu_request({"spec": doc["spec"]["template"]["spec"]}):
+        raise SizingHold("small_gpu_stage is declared but the manifest requests no GPU")
+    minutes = stage.get("gpu_minutes")
+    if not positive_number(minutes):
+        raise SizingHold("small_gpu_stage needs gpu_minutes: the estimated total GPU work of the whole stage, after prestaging")
+    if is_fanout(stage, doc, task):
+        raise SizingHold("merge into one pod: a small GPU stage runs as one GPU pod (model loaded once, inputs prestaged, items "
+                         "processed back to back), not a fan-out")
+    if minutes > SMALL_GPU_MINUTES:
+        raise SizingHold(f"gpu_minutes {minutes:g} is over {SMALL_GPU_MINUTES}: use the canary path with shards that run at "
+                         "least warm-up plus 10 minutes of real GPU work")
 
 
 def oom_floor(task, stage, container, identity, samples, single=False):
@@ -325,12 +378,19 @@ def oom_floor(task, stage, container, identity, samples, single=False):
 
 
 def phase_verdict(sample, gpu):
-    durations = sample.get("phases_seconds") or {}
+    """Phase keys are optional: a missing key is zero, and a run with no timings at all counts as all compute.
+    A GPU stage still needs both download and upload timings (zero when absent); without them it must be a small_gpu_stage."""
     runtime = sample.get("runtime_seconds")
-    if not positive_number(runtime) or not isinstance(durations, dict):
-        raise SizingHold("phase durations and runtime are required")
-    if not {"download", "compute", "upload"} <= durations.keys():
-        raise SizingHold("download, compute and upload durations are required (zero when absent)")
+    if not positive_number(runtime):
+        raise SizingHold("runtime is required")
+    durations = sample.get("phases_seconds")
+    if durations is None:
+        durations = {}
+    if not isinstance(durations, dict):
+        raise SizingHold("invalid phase durations")
+    if gpu and not {"download", "upload"} <= durations.keys():
+        raise SizingHold("a GPU stage needs download and upload durations (zero when absent), or declare small_gpu_stage "
+                         "(30 GPU-minutes or less: one pod, no canary)")
     if any(type(x) not in (int, float) or not 0 <= x <= runtime for x in durations.values()):
         raise SizingHold("invalid phase duration")
     for phase in ("download", "upload") if gpu else ("low_memory",):
@@ -340,23 +400,57 @@ def phase_verdict(sample, gpu):
         raise SizingHold("measured GPU utilization must meet the 40% floor")
 
 
-def read_sizing_record(task, stage, doc):
-    from . import config, s3
+def resolve_canary(task, sizing):
+    """(task, stage) of the measuring Job: a stage id in this task, or TASK/STAGE for a canary registered alone."""
+    from . import state
+    ref = (sizing or {}).get("canary")
+    if not isinstance(ref, str):
+        return None, None
+    owner = task
+    if "/" in ref:
+        name, ref = ref.split("/", 1)
+        owner = state.task_load(name)
+        if not owner or owner.get("namespace") != task.get("namespace"):
+            return None, None
+    return owner, next((x for x in owner.get("stages", []) if x["id"] == ref), None)
+
+
+def check_canary(task, stage, doc, identity=None):
+    """Everything about the measuring Job that does not need the S3 record: done, small enough, same code and images, and
+    (when it declares them) the same input tier and process count. Returns (canary task, canary stage, identity)."""
+    from . import config
     from .task import registry
-    import subprocess
     sizing = stage.get("sizing") or {}
-    uri = sizing.get("record")
-    canary = next((s for s in task["stages"] if s["id"] == sizing.get("canary")), None)
-    if (not s3.s3_split(uri) or not canary or canary["id"] == stage["id"] or not canary.get("sizing_canary")
-            or canary["state"] != "done"):
+    owner, canary = resolve_canary(task, sizing)
+    same_task = owner is task or (owner or {}).get("name") == task.get("name")
+    if (not canary or (same_task and canary["id"] == stage["id"]) or not canary.get("sizing_canary")
+            or canary.get("state") != "done"):
         raise SizingHold("a completed measuring Job with a sizing record is required before fan-out")
     canary_doc = registry.manifest_doc(canary["manifest"])
     cap = min(3, config.util_policy().get("smoke_max_jobs", 3))
     if not 1 <= max(canary_doc["spec"].get(k, 1) for k in ("completions", "parallelism")) <= cap:
         raise SizingHold("measuring Job exceeds smoke_max_jobs")
-    identity = sizing_identity(task, stage, doc)
-    if stage_images(canary_doc) != identity["images"] or stage_commit(task, canary_doc) != identity["commit"]:
+    identity = identity or sizing_identity(task, stage, doc)
+    if stage_images(canary_doc) != identity["images"] or stage_commit(owner, canary_doc) != identity["commit"]:
         raise SizingHold("measuring Job code/image differs from production")
+    declared = canary.get("sizing_identity")
+    if declared:
+        for key, label in (("input_tier", "input tier"), ("process_count", "process count")):
+            if declared.get(key) != identity[key]:
+                raise SizingHold(f"measuring Job {label} {declared.get(key)!r} differs from production {identity[key]!r}")
+    elif not same_task:
+        raise SizingHold("a canary in another task must declare the input tier and process count it measured: "
+                         f"nrp-monitor task sizing-declare {owner['name']} {canary['id']} --input-tier T --process-count N")
+    return owner, canary, identity
+
+
+def read_sizing_record(task, stage, doc):
+    sizing = stage.get("sizing") or {}
+    uri = sizing.get("record")
+    from . import s3
+    if not s3.s3_split(uri):
+        raise SizingHold("a completed measuring Job with a sizing record is required before fan-out")
+    _, _, identity = check_canary(task, stage, doc)
     record = read_s3_json(uri)
     if record is None:
         raise SizingHold("sizing record is missing or unreadable")
@@ -387,57 +481,224 @@ def build_sizing_record(task, stage, doc, markers):
     return {"version": 1, "identity": sizing_identity(task, stage, doc), "samples": rows}
 
 
-def cmd_sizing_record(args):
-    """Write the sizing record for a production stage from its canary's markers (the only supported writer)."""
+def write_sizing_record(uri, record):
     import subprocess
-    from . import state
     from .task import registry
+    try:
+        r = subprocess.run([*registry.aws_cmd(), "s3", "cp", "-", uri], input=json.dumps(record), capture_output=True,
+                           text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)[:200]
+    return r.returncode == 0, r.stderr[:200]
+
+
+def evaluate_record(task, stage, record, group=None):
+    """The verdict of one record for every stage that shares it, without touching any state. Raises SizingHold on a refusal."""
+    import copy
+    group = group or group_stages(task, stage)
+    docs = {x["id"]: stage_doc(x) for x in group}
+    total = sum(pod_count(d) for d in docs.values() if d)
+    for member in group:
+        doc = docs[member["id"]]
+        if doc is None:
+            raise SizingHold(f"stage {member['id']}: its manifest cannot be read")
+        if sizing_identity(task, member, doc) != record["identity"]:
+            raise SizingHold(f"stage {member['id']}: it does not share the record's identity (commit, images, input tier, process count)")
+        try:
+            apply_sizing_record(task, member, copy.deepcopy(doc), record, 1, extra_pods=total - pod_count(doc))
+        except SizingHold as exc:
+            raise SizingHold(f"stage {member['id']}: {exc}") from None
+
+
+AUTO_RETRIES = 3
+
+
+def auto_records(n):
+    """Write the sizing record as soon as a measuring Job is done, for every production stage waiting on it, and judge it.
+    A pass is a digest row only. The owner is woken only when the verdict is a refusal (redesign, NRP- or lab-infeasible,
+    warm-up over 15 minutes, batch shorter than production, ...) or the record cannot be built. Runs once per finished canary
+    (keyed on its done timestamp); `task sizing-record` stays as the manual re-run."""
+    from . import ladder, notify, state
+    task = state.task_load(n)
+    if not task or ladder.terminal_task(n) or task.get("status") in state.TASK_HELD:
+        return
+    seen = set()
+    for stage in task["stages"]:
+        sizing = stage.get("sizing")
+        if not sizing or stage.get("state") != "pending" or sizing.get("record") in seen:
+            continue
+        owner, canary = resolve_canary(task, sizing)
+        if not canary or canary.get("state") != "done" or not canary.get("sizing_canary"):
+            continue
+        seen.add(sizing["record"])
+        group = [x for x in group_stages(task, stage) if x.get("state") == "pending"]
+        mark = (stage.get("sizing_auto") or {})
+        if mark.get("canary_done") == canary.get("done_ts") and mark.get("final"):
+            continue
+        tries = mark.get("tries", 0) if mark.get("canary_done") == canary.get("done_ts") else 0
+        outcome, message = "pass", ""
+        try:
+            doc = stage_doc(stage)
+            if doc is None:
+                raise SizingHold("the production manifest cannot be read")
+            check_canary(task, stage, doc)
+            markers = [read_s3_json(u) for u in canary.get("done_s3", [])]
+            if not markers or any(m is None for m in markers):
+                outcome, message = "retry", "the measuring Job's success markers could not be read"
+            else:
+                record = build_sizing_record(task, stage, doc, markers)
+                ok, why = write_sizing_record(sizing["record"], record)
+                if not ok:
+                    outcome, message = "retry", "the record could not be written: " + why
+                else:
+                    try:
+                        evaluate_record(task, stage, record)
+                    except SizingHold as exc:
+                        outcome, message = "refused", str(exc)
+        except SizingHold as exc:
+            outcome, message = "unbuilt", str(exc)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            outcome, message = "unbuilt", f"{type(exc).__name__}: {str(exc)[:160]}"
+        if outcome == "retry":
+            tries += 1
+            if tries < AUTO_RETRIES:
+                state.task_txn(n, lambda cur, g=group, t=tries: [state.tstage(cur, x["id"]).update(
+                    sizing_auto={"canary_done": canary.get("done_ts"), "tries": t, "final": False}) for x in g])
+                continue
+            outcome, message = "unbuilt", message + f" (after {tries} passes)"
+        label = f"{owner['name']}/{canary['id']}" if owner is not task and owner.get("name") != task.get("name") else canary["id"]
+        stamp = {"canary_done": canary.get("done_ts"), "tries": tries, "final": True, "verdict": outcome, "ts": state.now()}
+        def mark_all(cur, g=group, stamp=stamp, message=message, label=label):
+            for x in g:
+                state.tstage(cur, x["id"]).update(sizing_auto=dict(stamp))
+            state.tev(cur, f"sizing record for {', '.join(x['id'] for x in g)} from {label}: {stamp['verdict']}"
+                      + (f" ({message})" if message else ""))
+        state.task_txn(n, mark_all)
+        names = ", ".join(x["id"] for x in group)
+        if outcome == "pass":
+            notify.digest("sizing-record", f"record written for {names} from {label}: verdict pass", n)
+        else:
+            text = (f"sizing record for {names}: " + ("REFUSED: " if outcome == "refused" else "could not be built: ") + message
+                    + ". Redesign or re-measure; `nrp-monitor task sizing-record` re-runs it by hand.")
+            notify.digest("sizing-record", text, n)
+            ladder.to_coordinator(n, text, deputy=False)
+
+
+def cmd_sizing_declare(args):
+    """Declare the input tier and process count an already-registered measuring Job measured (needed for a cross-task canary)."""
+    from . import state
+    task = state.task_load(args.name)
+    stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
+    if not stage or not stage.get("sizing_canary"):
+        print(f"{args.name}/{args.stage} is not a measuring Job (sizing_canary)")
+        return 1
+    if not args.input_tier.strip() or args.process_count < 1:
+        print("an input tier and a positive process count are required")
+        return 1
+    def put(cur):
+        state.tstage(cur, args.stage)["sizing_identity"] = {"input_tier": args.input_tier, "process_count": args.process_count}
+        state.tev(cur, f"stage {args.stage}: measured input tier {args.input_tier!r}, process count {args.process_count} declared")
+    state.task_txn(args.name, put)
+    print(f"declared {args.input_tier!r} x {args.process_count} on {args.name}/{args.stage}")
+    return 0
+
+
+def draft_stage(args, task):
+    """The stage a preview runs on: the registered one, or a draft read from --stage-json (nothing is registered)."""
+    if getattr(args, "stage_json", None):
+        try:
+            draft = json.loads(Path(args.stage_json).read_text())
+        except (OSError, ValueError) as exc:
+            return None, f"cannot read {args.stage_json}: {exc}"
+        if not isinstance(draft, dict):
+            return None, "--stage-json must hold one stage object"
+        draft = dict(draft)
+        draft.setdefault("id", args.stage or "draft")
+        if getattr(args, "manifest", None):
+            draft["manifest"] = args.manifest
+        if not draft.get("manifest"):
+            return None, "the draft stage needs a manifest path (in the JSON or --manifest)"
+        draft["manifest"] = str(Path(draft["manifest"]).expanduser())
+        return draft, None
+    if not args.stage:
+        return None, "give a stage id or --stage-json FILE"
+    stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
+    if not stage or not stage.get("manifest"):
+        return None, f"No manifest for stage {args.stage}"
+    return stage, None
+
+
+def with_draft(task, draft):
+    """A copy of the task in which the draft stands in for any registered stage of the same id (a draft joins its record group)."""
+    import copy
+    view = copy.copy(task)
+    view["stages"] = [x for x in task["stages"] if x["id"] != draft["id"]] + [draft]
+    return view
+
+
+def cmd_sizing_record(args):
+    """Write the sizing record for a production stage from its canary's markers (automatic when the canary finishes;
+    this re-runs it by hand)."""
+    from . import state
     task = state.task_load(args.name)
     stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
     if not stage or not stage.get("sizing"):
         print(f"Stage {args.stage} has no sizing block")
         return 1
-    canary = next((x for x in task["stages"] if x["id"] == stage["sizing"]["canary"]), None)
+    _, canary = resolve_canary(task, stage["sizing"])
     if not canary or canary["state"] != "done":
         print("HELD: the measuring Job has not finished")
         return 1
     markers = [read_s3_json(uri) for uri in canary.get("done_s3", [])]
     try:
-        record = build_sizing_record(task, stage, registry.manifest_doc(stage["manifest"]), markers)
+        record = build_sizing_record(task, stage, stage_doc(stage) or registry_doc(stage), markers)
     except SizingHold as exc:
         print(f"HELD: {exc}")
         return 1
     if args.dry_run:
         print(json.dumps(record, indent=1))
         return 0
-    r = subprocess.run([*registry.aws_cmd(), "s3", "cp", "-", stage["sizing"]["record"]], input=json.dumps(record),
-                       capture_output=True, text=True, timeout=60)
-    print("wrote " + stage["sizing"]["record"] if r.returncode == 0 else "FAILED: " + r.stderr[:200])
-    return r.returncode
+    ok, why = write_sizing_record(stage["sizing"]["record"], record)
+    print("wrote " + stage["sizing"]["record"] if ok else "FAILED: " + why)
+    return 0 if ok else 1
+
+
+def registry_doc(stage):
+    from .task import registry
+    return registry.manifest_doc(stage["manifest"])
 
 
 def cmd_sizing_identity(args):
     from . import state
-    from .task.registry import manifest_doc
     task = state.task_load(args.name)
-    stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
-    if not stage or not stage.get("manifest"):
-        print(f"No manifest for stage {args.stage}")
+    if not task:
+        print(f"Unknown task {args.name}")
+        return 1
+    stage, err = draft_stage(args, task)
+    if err:
+        print(err)
+        return 1
+    if stage.get("sizing_canary") and not stage.get("sizing"):
+        print(NO_SIZING_BLOCK)
         return 1
     try:
-        print(json.dumps(sizing_identity(task, stage, manifest_doc(stage["manifest"])), indent=1))
-    except (OSError, SizingHold) as exc:
-        print(f"HELD: {exc}")
+        view = with_draft(task, stage) if getattr(args, "stage_json", None) else task
+        print(json.dumps(sizing_identity(view, stage, registry_doc(stage)), indent=1))
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, SizingHold):
+            print(str(exc) if str(exc) == NO_SIZING_BLOCK else f"HELD: {exc}")
+        else:
+            print(f"HELD: {exc}")
         return 1
     return 0
 
 
-def apply_sizing_record(task, stage, doc, record, fleet_size):
+def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
     """Size each measured workload container, keeping explicitly provisioned init scratch."""
     import hashlib
     from . import cluster, config
     pod = doc["spec"]["template"]["spec"]
-    count = max(doc["spec"].get("completions", 1), doc["spec"].get("parallelism", 1))
+    count = max(doc["spec"].get("completions", 1), doc["spec"].get("parallelism", 1)) + extra_pods     # the whole shared-record group
     digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
     if stage.get("sizing_stale") == digest and stage.get("sizing_oom_pending") != digest:
         raise SizingHold("the record is stale (fleet measurements or an OOM); run a fresh measuring Job")
@@ -471,6 +732,18 @@ def apply_sizing_record(task, stage, doc, record, fleet_size):
                     or sample["lowest_10m_anon_shmem_bytes"] > sample["peak_anon_shmem_bytes"]):
                 raise SizingHold("successful cgroup v2 measurements and a full post-ramp ten-minute window are required")
             phase_verdict(sample, gpu)
+        short = [x for x in samples if x.get("short_run")]
+        if short:
+            batch = (stage.get("sizing") or {}).get("items_per_pod")
+            measured = [x.get("items") for x in short]
+            if not positive_number(batch):
+                raise SizingHold(f"{container['name']}: the canary batch finished before warm-up plus a ten-minute window "
+                                 "(short_run); declare sizing.items_per_pod, the items per production pod")
+            if not all(positive_number(x) for x in measured):
+                raise SizingHold(f"{container['name']}: a short run must report its item count (progress json items)")
+            if batch > min(measured):
+                raise SizingHold(f"{container['name']}: canary batch shorter than production ({min(measured):g} items per pod "
+                                 f"measured, {batch:g} per production pod); run a canary batch the size of a production pod")
         reached = [s["time_to_band_seconds"] for s in samples if positive_number(s.get("time_to_band_seconds"))]
         if reached and max(reached) > RAMP_MAX_S:
             raise SizingHold(f"{container['name']}: it takes {max(reached):.0f} s to reach NRP's band, over the "
@@ -649,31 +922,77 @@ def next_wave(wave, ledger, exempt, now):
     return min(cap, current + slots)
 
 
-def prepare_submission(task, stage, doc, ledger):
+def group_hold(task, stage, doc, ledger, exempt, window, now):
+    """Stages that share a sizing record are one fan-out: their Jobs open in waves together. At most three non-exempt pods
+    (ten exempt) may still be inside their ramp window across the group, and once the first ten pods are out the rest wait for a
+    clean, measured account. Returns the reason to wait, or ""."""
+    group = group_stages(task, stage)
+    siblings = [x for x in group if x["id"] != stage["id"]]
+    if not siblings:
+        return ""
+    def pods(x):
+        d = stage_doc(x)
+        return pod_count(d) if d else 1
+    sent = [x for x in siblings if x.get("submitted")]
+    opening = sum(pods(x) for x in sent if x.get("state") == "running" and now - x["submitted"] < window)
+    if opening >= (FIRST_WAVE if exempt else RAMP_SLOTS):
+        return (f"{opening} pods of the shared record are still inside their ramp window "
+                f"(at most {FIRST_WAVE if exempt else RAMP_SLOTS} at a time)")
+    if sum(pods(x) for x in sent) >= FIRST_WAVE and ledger is not None and (
+            ledger["starting"] or ledger["nrp"] or len(ledger["lab"]) > max(.1 * ledger["running"], 5)):
+        return "the first wave of the shared record has not been measured clean on the account yet"
+    return ""
+
+
+def prepare_submission(task, stage, doc, ledger, now=None):
     """Check the record, then compute the pod and account restrictions before apply.
     Returns {"sizing": applied record decision or None, "wave": wave state or None}.
     Tasks registered before `sizing_gate_since` keep their fan-outs as registered (no record, no waves); the account
-    caps (offenders, Jobs, lab cap, missing data) still apply to them."""
-    from . import config
+    caps (offenders, Jobs, lab cap, missing data) still apply to them. A small_gpu_stage needs no record (one GPU pod)."""
+    from . import config, state
+    now = now or state.now()
     gated = gate_applies(task)
     canary = bool(stage.get("sizing_canary"))
-    fanout = is_fanout(stage, doc) and not canary
+    if stage.get("small_gpu_stage"):
+        small_gpu_check(task, stage, doc)
+        why = ledger_hold(ledger, False, False, config.max_jobs(), ramped=False)
+        if why:
+            raise SizingHold(why)
+        return {"sizing": None, "wave": None}
+    group = group_stages(task, stage)
+    fanout = is_fanout(stage, doc, task) and not canary
+    pending = [x for x in group if x["id"] != stage["id"] and x.get("state") == "pending"]
     decision = None
     if fanout and gated:
+        for member in group:
+            mine, theirs = stage.get("sizing") or {}, member.get("sizing") or {}
+            if any(mine.get(k) != theirs.get(k) for k in ("canary", "input_tier", "process_count")):
+                raise SizingHold(f"stage {member['id']} shares this record but declares a different canary, input tier or process count")
         record = read_sizing_record(task, stage, doc)
         if ledger is None:
             raise SizingHold("account sizing data is unavailable")
-        decision = apply_sizing_record(task, stage, doc, record, max(ledger["jobs"], ledger["pods"]) + 1)
+        extra = sum(pod_count(d) for d in (stage_doc(x) for x in pending) if d)
+        decision = apply_sizing_record(task, stage, doc, record, max(ledger["jobs"], ledger["pods"]) + 1, extra_pods=extra)
     exempt = pod_exempt(doc["spec"]["template"]["spec"])
     why = ledger_hold(ledger, fanout, exempt, config.max_jobs(), ramped=gated and (fanout or canary))
     if why:
         raise SizingHold(why)
+    if fanout and ledger is not None and pending and ledger["jobs"] + 1 + len(pending) > config.max_jobs():
+        raise SizingHold(f"the account has no room under {config.max_jobs()} Jobs for all {len(pending) + 1} Jobs of this shared record")
+    opening = 0
+    if fanout and gated and len(group) > 1:
+        window = (decision or {}).get("ramp_seconds", RAMP_MAX_S)
+        why = group_hold(task, stage, doc, ledger, exempt, window, now)
+        if why:
+            raise SizingHold(why)
+        opening = sum(pod_count(d) for d in (stage_doc(x) for x in group if x["id"] != stage["id"] and x.get("state") == "running"
+                      and x.get("submitted") and now - x["submitted"] < window) if d)
     wave = None
     if ledger is not None and gated and (fanout or canary):
         # Opens in a first wave; the monitor raises parallelism later (advance_waves).
         spec = doc["spec"]
         requested = spec.get("parallelism", 1)
-        spec["parallelism"] = first_wave(requested, exempt, ledger["starting"])
+        spec["parallelism"] = first_wave(requested, exempt, max(ledger["starting"], opening))
         if spec["parallelism"] < requested:
             wave = {"requested": requested, "current": spec["parallelism"], "stepped": 0, "exempt": exempt,
                     "ramp": (decision or {}).get("ramp_seconds", RAMP_MAX_S)}
@@ -720,18 +1039,21 @@ def advance_waves(args, _):
 
 def cmd_sizing_gate(args):
     from . import state
-    from .task.registry import manifest_doc
     task = state.task_load(args.name)
     if not task:
         print(f"Unknown task {args.name}")
         return 1
-    stage = next((s for s in task["stages"] if s["id"] == args.stage), None)
-    if not stage or not stage.get("manifest"):
-        print(f"No manifest for stage {args.stage}")
+    stage, err = draft_stage(args, task)
+    if err:
+        print(err)
         return 1
+    if stage.get("sizing_canary"):
+        print(CANARY_EXEMPT)
+        return 0
     try:
-        result = prepare_submission(task, stage, manifest_doc(stage["manifest"]), account_ledger(task["namespace"]))
-    except (OSError, SizingHold) as exc:
+        view = with_draft(task, stage) if getattr(args, "stage_json", None) else task
+        result = prepare_submission(view, stage, registry_doc(stage), account_ledger(task["namespace"]))
+    except (OSError, ValueError) as exc:
         print(f"HELD: {exc}")
         return 1
     if result["sizing"] or result["wave"]:

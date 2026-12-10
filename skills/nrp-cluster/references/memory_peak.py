@@ -15,6 +15,8 @@ import sys
 import time
 from collections import deque
 
+MIN_SHORT_RUN_SECONDS = 60
+
 
 def measure():
     # Resolve non-root cgroups too (containers without a private cgroup namespace).
@@ -88,6 +90,7 @@ def sample_workload(command, args):
     windows = deque()
     series = []
     covered = byte_seconds = 0.0
+    post_seconds = post_bytes = 0.0                 # every covered second after warm-up, for a run too short for a full window
     gpu_total = gpu_count = 0
     try:
         root = cgroup_v2()
@@ -119,6 +122,8 @@ def sample_workload(command, args):
                         windows.append((duration, previous[1]))
                         covered += duration
                         byte_seconds += duration * previous[1]
+                        post_seconds += duration
+                        post_bytes += duration * previous[1]
                         while windows and covered > 600:
                             dt, value = windows.popleft()
                             trim = min(dt, covered - 600)
@@ -158,6 +163,12 @@ def sample_workload(command, args):
     if not isinstance(progress, dict):
         progress = {}
     items = progress.get("items")
+    short_run = False
+    if lowest is None and post_seconds >= MIN_SHORT_RUN_SECONDS:
+        # The batch ended before warm-up plus a full ten-minute window: the whole-run mean after warm-up stands in for the
+        # lowest ten-minute mean. The gate only accepts this when production pods run the same batch size.
+        lowest = post_bytes / post_seconds
+        short_run = True
     mean_cpu = (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None
     band_at = time_to_band(series, peak, mean_cpu)
     row = {
@@ -168,6 +179,7 @@ def sample_workload(command, args):
         "memory_events": {k: memory_events.get(k) for k in ("max", "oom", "oom_kill")},
         "mean_cpu_cores": (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None,
         "gpu_percent": gpu_total / gpu_count if gpu_count else None,
+        "short_run": short_run, "items": items if type(items) in (int, float) and items > 0 else None,
         "runtime_seconds": runtime, "ramp_seconds": ramp, "time_to_band_seconds": band_at,
         "items_per_min": 60 * items / runtime if type(items) in (int, float) else None,
         "phases_seconds": progress.get("phases_seconds"),

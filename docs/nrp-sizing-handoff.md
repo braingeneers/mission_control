@@ -1,0 +1,32 @@
+# Handoff: NRP sizing redesign coordination  (2026-12-10 ~13:10, coordinator session T3 31069311)
+**Plan and active steps:** plan = `docs/nrp-sizing-rollout.md` (spec A–E). Hunter approved doing all the changes and testing them
+through project threads (2026-12-10). Decisions are in that spec plus memory `nrp-sizing-decisions` (RSS sizing; redesign
+if <40%; no "lab exception"; 400 Job cap; GPU download-first; Claude agents, not Codex, for now). The next stop for Hunter is the merge/push decision.
+**Where we are (verified):** branch `nrp-sizing-redesign` (mission_control) = spec + safety-review fixes + merge 6e2fa6b of the
+unmerged `hschweig/nrp-skills-thin-layer` (the live install was from that branch). Installed 12:49; heartbeat OK; skill docs
+installed (backup in the old session's scratchpad, skills-backup-124922). Tests: 909 pass, 1 pre-existing pty failure. The new delete/restart
+rules (D1, D4 second-window, D5) are shadow-only. Old live stop: immediate at 3 offenders. Submits are blocked at 2. Grandfathering ends 2026-12-17.
+House-rule commits: braindance_proj `nrp-sizing-redesign` 23f2d604c; bd-condense `nrp-sizing-redesign-bd-condense` cdfa56bc6.
+Nothing is pushed.
+**In flight:** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), doing follow-ups 1–6, report 2 pending:
+1 `--stage-json` preview plus clearer canary messages; 2 automatic sizing record on canary completion (wake only on refusal);
+3 `small_gpu_stage` (≤30 GPU-min: one pod, no canary); 4 combined task flow, cross-task `sizing.canary` TASK/STAGE, shared
+record across N one-pod Jobs; 6 optional phase keys plus `short_run` canaries (same batch size as production);
+7 `task add`/`task code` refuse files in code.dirs; 8 test that empty NRP_CODE pins never submit ("waiting for reship"),
+plus a handoff-warning hint.
+Testers: pulse-code-reviews (T3 6396469a) has reported Problems 1–6 and is holding production until "follow-ups installed"
+(step 21 = hschweig-s21-canary + 27 one-pod Jobs; the 101-recording GPU embed becomes one pod). PULSE-long-forecast (T3 01428ec1)
+has nothing to test until Hunter approves its GPU retrain.
+**Next:**
+1. When report 2 arrives: check that tests pass and the reinstall before/after is clean, then send pulse-code-reviews "follow-ups installed" with the
+   usage for combined/cross-task canaries, shared records, small_gpu_stage, `--stage-json` and short_run.
+2. Triage further tester problems the same way: queue them to the implementer, ack the tester.
+3. After the first clean gated fan-out: bring Hunter the merge/push decision (thin-layer merges to main along with it), and making D3 "stop the
+   newest offender at 2" live after a clean shadow week.
+4. Small fix: the digest's "grandfathered" count includes non-fan-out tasks.
+**Gotchas:** the installer doesn't install skill docs (copy them separately). Never switch shared checkouts (braindance_proj,
+bd-condense) to a branch; use a worktree. Installed skills track whatever branch was last installed, not main.
+**Open for Hunter (with recommendations):** merge/push (after clean tests; recommend yes); NRP Support question
+(metric, 2GB vs 2GiB, S3 code bundles; recommend sending; coordinator drafts it); moving code delivery off S3 (separate plan);
+30 GPU-min small-stage cutoff (coordinator's choice).
+**Read first:** this file; `docs/nrp-sizing-rollout.md`; `skills/nrp-cluster/SKILL.md` Sizing section.

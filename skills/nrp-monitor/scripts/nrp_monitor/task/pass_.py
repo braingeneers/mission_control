@@ -177,6 +177,12 @@ def advance_task(n, jobs, a):
         if not _m_tier0.tier0_fix(n, a):                                           # fixed rules first (no model); the agents only when none applies
             _m_ladder.handle_failure(n, a)
         return
+    try:
+        from .. import sizing as _m_sizing
+        _m_sizing.auto_records(n)                                               # a finished measuring Job writes and judges its record
+    except Exception as exc:                                                    # never let the record step stop the pass
+        _m_state.log("task %s: automatic sizing record failed: %s: %s" % (n, type(exc).__name__, str(exc)[:160]))
+    t = _m_state.task_load(n)
     for s in t["stages"]:
         if s["state"] == "pending" and all(_m_state.tstage(t, x)["state"] == "done" for x in s["after"]):
             if a.dry_run:

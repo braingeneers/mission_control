@@ -161,17 +161,57 @@ One script measures, one record carries the result, and the monitor applies it. 
   working set, cgroup `memory.peak`, or whole-life peaks: they include cache.
 - **Measuring Job.** For every new stage, and after a change of commit, image digest, input tier or process count, run a measuring
   Job (a Job, not a bare pod; stage key `sizing_canary: true`, at most 3 pods = `smoke_max_jobs`): the two heaviest inputs plus one
-  typical input, run past startup and cache warm-up (at least `--ramp-seconds`, default 600, plus one full 10-minute window).
-  Wrap the workload: `python memory_peak.py --sizing --container C --input I --input-role heavy|typical --done-json MARKER
-  --progress-json P -- CMD`. The workload writes `P` as `{"items": N, "phases_seconds": {"download": s, "compute": s, "upload": s}}`
-  (zero when a phase is absent). The helper samples every 2.5 s and prints one `NRP_SIZING {...}` line (anon+shmem peak, lowest
-  post-ramp 10-minute mean, `memory.peak`, file cache, `workingset_refault_file`, `memory.events`, mean CPU cores, GPU %,
-  items/min, phase durations) and adds the row to the success marker. Pin images by digest and set `NRP_CODE_SHA256`.
-- **Record.** After the measuring Job finishes, `nrp-monitor task sizing-record NAME STAGE` builds the record from the Job's own markers
-  (identity: stage, code, image digests, input tier, process count; see `nrp-monitor task sizing-identity`) and writes it to the stage's
-  `sizing.record` S3 URI. Never write one by hand. Production stages declare `sizing: {canary, record, input_tier, process_count}`,
-  list the canary in `after`, and set `fanout: true` (implied by `parallelism`/`completions` above 1). Preview the gate without
-  changing anything: `nrp-monitor task sizing-gate NAME STAGE`.
+  typical input, each pod running a production-sized batch (the same items per pod as production), past startup and cache warm-up
+  (at least `--ramp-seconds`, default 600, plus one full 10-minute window). Never loop the same command to fill a window: that
+  measures a repeat, not the job. Wrap the workload: `python memory_peak.py --sizing --container C --input I --input-role
+  heavy|typical --done-json MARKER --progress-json P -- CMD`. The workload writes `P` as `{"items": N, "phases_seconds":
+  {"download": s, "compute": s, "upload": s}}`. Phase keys are optional: a missing key is zero, and a run with no timings counts as
+  all compute. A GPU stage still needs both `download` and `upload` (zero when absent), or must be a small GPU stage (below).
+  The helper samples every 2.5 s and prints one `NRP_SIZING {...}` line (anon+shmem peak, lowest post-ramp 10-minute mean,
+  `memory.peak`, file cache, `workingset_refault_file`, `memory.events`, mean CPU cores, GPU %, items, items/min, phase durations)
+  and adds the row to the success marker. Pin images by digest and set `NRP_CODE_SHA256`.
+- **Short batches.** When a production pod's batch ends before warm-up plus 10 minutes, the canary does the same: if its batch ends
+  first, the row carries the whole-run mean after warm-up (`--ramp-seconds` is the warm-up; at least 60 s must remain after it)
+  instead of the lowest 10-minute mean, marked `short_run: true` with its `items`. Declare `sizing.items_per_pod` on the production
+  stage. The gate accepts a short-run record when production pods run at most the canary's batch (they also end before a full
+  window) and refuses with "canary batch shorter than production" when they run longer, or when `items_per_pod` is missing.
+- **Record (automatic).** When a measuring Job is done, the monitor builds the record from the Job's own markers (identity: stage or
+  shared-record key, code, image digests, input tier, process count), writes it to the production stage's `sizing.record` URI and
+  judges it, on the next pass, with no agent step. A pass is one digest row (`sizing-record`). The owner is woken only when the
+  verdict is a refusal (redesign, NRP- or lab-infeasible, warm-up over 15 minutes, canary batch shorter than production, ...) or the
+  record cannot be built (no `NRP_SIZING` rows, mismatched identity, unreadable markers after three passes). The record is written even
+  when refused, so `sizing-gate` shows the same refusal. `nrp-monitor task sizing-record NAME STAGE` stays as the manual re-run
+  (`--dry-run` prints it). Never write a record by hand. Production stages declare `sizing: {canary, record, input_tier,
+  process_count[, items_per_pod]}` and list a same-task canary in `after`; `fanout: true` is implied by `parallelism`/`completions`
+  above 1 or by sharing a record (below).
+- **Preview before registering.** `nrp-monitor task sizing-identity NAME --stage-json DRAFT.json` and `sizing-gate NAME --stage-json
+  DRAFT.json` take the draft production stage (one JSON stage object: `id`, `manifest`, `sizing`, ...; or `--manifest FILE`) plus the
+  task name, print the identity or the verdict and register and write nothing. Steps: (1) register the measuring Job, (2) preview
+  the production stage with `--stage-json`: `sizing-identity` prints the identity the record will carry (it needs a `sizing` block, so
+  it cannot run on the canary itself: the canary is exempt), `sizing-gate` prints what the gate would say once the canary is done
+  and its record exists (before that it holds with "a completed measuring Job ..." or "sizing record is missing", as the real gate
+  would), (3) register the production stage. On a registered canary, `sizing-identity` says "no sizing block on this stage: run on the
+  production stage, or use --stage-json" and `sizing-gate` says "canary: exempt (measuring Job), no record needed".
+- **Which pattern.** Prefer a **combined task**: the canary and production stage in one task, production `after: [canary]`. It flows on
+  its own: canary done, record written, gate, production submitted; the owner hears only about a refusal. Use a **cross-task canary**
+  only when the canary is already registered alone (it finished, or it has to be re-used): set `sizing.canary` to `TASK/STAGE` (same
+  namespace; the canary must be done when the production stage is submitted). The canary stage must have declared what it
+  measured (`sizing_identity: {input_tier, process_count}` in its registration, or afterwards `nrp-monitor task sizing-declare TASK
+  STAGE --input-tier T --process-count N`); commit, image digests, input tier and process count must match production or the gate holds.
+- **Many one-pod Jobs, one record.** Several stages may declare the same `sizing.record` (same canary, input tier and process count;
+  registration refuses otherwise): they form one fan-out and no `fanout: true` is needed. One record covers all N one-pod Jobs because
+  they share the identity (code, images, tier, process count); the gate then treats them as one: the equal-resources threshold counts
+  every Job of the group, the account's 400-Job cap needs room for the whole group, at most three non-exempt pods (ten exempt) of the
+  group are inside their ramp window at once, and after the first ten pods the rest wait for a clean, measured account. Other waves,
+  and the NRP and lab caps, are unchanged.
+- **Small GPU stage.** When the predicted total GPU work of the whole stage is 30 GPU-minutes or less (after the data is prestaged on
+  CPU), run it as one GPU pod: model loaded once, inputs prestaged, items processed back to back. Declare `small_gpu_stage: true` and
+  `gpu_minutes: N` (the estimate, at most 30). No canary and no record are needed; size memory and CPU from a CPU-prep measurement or
+  a 1-pod parity run. Plan it so whole-run GPU use is at least 40% (items back to back, no idle model load per
+  item); the monitor's GPU floor stop (10-minute reading after the 10-minute ramp-up) and every other utilization rule still apply
+  while it runs. The gate refuses a fan-out of a small GPU stage ("merge into one pod") and a `gpu_minutes` over 30.
+- **Large GPU stage.** More than 30 GPU-minutes: the normal canary path, with shards sized so each pod runs at least warm-up plus 10
+  minutes of real GPU work (otherwise the canary cannot meet the 40% floor without padding).
 - **Formula (applied by the monitor).** `limit = max(1.15 x P, P + 300 MiB)`, P = the largest anon+shmem peak in the record;
   `request = limit / 1.2`, rounded so limit/request <= 1.2; from 100 pods/Jobs request = limit. CPU request = measured mean cores
   (minimum 0.1), limit <= 1.2 x request. Every container, init containers included, sets ephemeral-storage request and limit.
