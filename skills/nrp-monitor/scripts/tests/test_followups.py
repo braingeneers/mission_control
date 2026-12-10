@@ -130,7 +130,8 @@ def test_agy_argv_and_result(w,tmp_path):
     def run(argv,**kw):
         assert argv[0]=='agy'
         assert argv[argv.index('--mode')+1]=='plan'
-        assert argv[argv.index('--effort')+1]=='low'
+        assert '--effort' not in argv
+        assert argv[argv.index('--model')+1]=='gemini-3.8-flash-low'
         assert '--dangerously-skip-permissions' not in argv
         assert '--disable-slash-commands' not in argv
         assert (Path(kw['cwd'])/'.agents/hooks.json').exists()

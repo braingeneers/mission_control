@@ -350,7 +350,7 @@ def codex_parse(spec, r, text):
 
 def agy_command(spec, prompt, cwd, home, env):
     agy_workspace(home, spec["allowed"])
-    return (["agy", "--print", prompt, "--mode", "plan", "--effort", "low", "--output-format", "json",
+    return (["agy", "--print", prompt, "--mode", "plan", "--output-format", "json",
              "--model", (spec.get("backend") or {}).get("model") or "gemini-3.8-flash-low"], None, home, env)
 
 

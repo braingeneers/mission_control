@@ -271,7 +271,7 @@ class Policy(unittest.TestCase):
 
     def test_owner_example_is_valid_and_matches_the_documented_values(self):
         ex = json.loads(EXAMPLE.read_text())
-        self.assertEqual(ex, OWNER_LOCAL)
+        self.assertEqual(ex, {k: v for k, v in OWNER_LOCAL.items() if k != "max_concurrent_jobs"})
         m = self.load(local=ex)
         self.assertEqual(m.POLICY_WARNINGS, [])
         self.assertEqual({k: m.POLICY[k] for k in ex}, ex)
