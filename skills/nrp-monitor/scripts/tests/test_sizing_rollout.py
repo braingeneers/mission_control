@@ -771,3 +771,14 @@ def test_kube_quantities_cover_milli_memory_exponents_and_binary_suffixes():
     for bad in ('', 'abc', '1 Gi', None):
         with pytest.raises(ValueError):
             uc.kube_quantity(bad)
+
+
+def test_policy_fetch_identifies_as_a_generic_monitor_because_nrp_ai_refuses_the_default_client(monitor):
+    sh = mod(monitor, 'sizing_health')
+    seen = []
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    with patch.object(sh.urllib.request, 'urlopen', lambda req, timeout: seen.append(req) or Response()):
+        sh.fetch('https://example.invalid/x')
+    assert seen[0].get_header('User-agent') == 'nrp-monitor-policy-check/1.0'

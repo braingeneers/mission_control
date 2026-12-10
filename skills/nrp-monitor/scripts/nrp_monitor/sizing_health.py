@@ -78,15 +78,21 @@ class PolicyText(HTMLParser):
             self.parts.append(" ".join(data.split()))
 
 
+def fetch(url):
+    """nrp.ai refuses the default Python client (HTTP 403); identify as a generic monitor."""
+    request = urllib.request.Request(url, headers={"User-Agent": "nrp-monitor-policy-check/1.0"})
+    return urllib.request.urlopen(request, timeout=10)
+
+
 def policy_fingerprints():
     page = "https://nrp.ai/documentation/userdocs/start/policies/"
-    with urllib.request.urlopen(page, timeout=10) as response:
+    with fetch(page) as response:
         parser = PolicyText()
         parser.feed(response.read().decode())
     if not parser.parts:
         raise ValueError("NRP policy page has no main text")
     url = "https://thanos.nrp-nautilus.io/api/v1/rules?type=record"
-    with urllib.request.urlopen(url, timeout=10) as response:
+    with fetch(url) as response:
         groups = json.load(response)["data"]["groups"]
     expressions = sorted({(r["name"], " ".join(r["query"].split())) for g in groups if g["name"] == "req.rules"
                           for r in g["rules"] if "memory" in r["name"]})
