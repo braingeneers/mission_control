@@ -84,3 +84,5 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
 (metric, 2GB vs 2GiB, S3 code bundles; recommend sending; coordinator drafts it); moving code delivery off S3 (separate plan);
 30 GPU-min small-stage cutoff (coordinator's choice).
 **Read first:** this file; `docs/nrp-sizing-rollout.md`; `skills/nrp-cluster/SKILL.md` Sizing section.
+
+- 2026-12-10 ~15:30: ~/.claude/skills/nrp-monitor had stale scripts (the docs' `<SKILL>/scripts/install.sh` would have reinstalled an old monitor). Resynced the whole skill directory from `git archive HEAD skills/nrp-monitor`; a backup is in the coordinator scratchpad. After each install, resync the same way, not just the docs.
