@@ -10,9 +10,12 @@ from . import notify, sizing, state
 
 def event(kind, **fields):
     path = state.STATE / "sizing-events.jsonl"
-    state.STATE.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        stream.write(json.dumps(dict(fields, t=state.now(), kind=kind)) + "\n")
+    try:
+        state.STATE.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            stream.write(json.dumps(dict(fields, t=state.now(), kind=kind)) + "\n")
+    except (OSError, TypeError, ValueError) as exc:        # accounting must not break a submit, a stop or an observation
+        state.log(f"sizing event {kind} not recorded: {exc}")
 
 
 def recent(hours):

@@ -189,8 +189,10 @@ def test_lab_only_cap_is_ten_percent_of_running_with_a_floor_of_five_and_blocks_
 def test_ledger_caps_on_jobs_ramp_up_and_missing_data(sz):
     assert '400 unfinished' in sz.ledger_hold(ledger(jobs=400), False, True, 400)
     assert sz.ledger_hold(ledger(jobs=399), False, True, 400) == ''
-    assert 'three non-exempt' in sz.ledger_hold(ledger(starting=3), False, False, 400)
-    assert sz.ledger_hold(ledger(starting=3), False, True, 400) == ''                           # exempt pods skip the ramp cap
+    assert 'three non-exempt' in sz.ledger_hold(ledger(starting=3), True, False, 400)
+    assert sz.ledger_hold(ledger(starting=3), True, True, 400) == ''                            # exempt pods skip the ramp cap
+    assert sz.ledger_hold(ledger(starting=3), False, False, 400) == ''                          # an ordinary single pod is not waved
+    assert 'three non-exempt' in sz.ledger_hold(ledger(starting=3), False, False, 400, ramped=True)    # canaries are
     assert 'unavailable' in sz.ledger_hold(None, True, True, 400)
     assert sz.ledger_hold(None, False, True, 400) == ''
     assert 'missing' in sz.ledger_hold(ledger(missing=2), True, True, 400)                      # D7: block fan-outs
@@ -322,7 +324,10 @@ def test_the_gate_spares_tasks_registered_before_the_rollout(sz, monitor):
     t = task(monitor)                                                          # created=1
     with patch.object(sz, 'config_gate_since', return_value=100):
         out = sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50, env=False), ledger())
-    assert out['sizing'] is None and out['wave']['requested'] == 50 and out['wave']['current'] == 3
+    assert out == {'sizing': None, 'wave': None}                              # registered before the rollout: as registered
+    with pytest.raises(sz.SizingHold, match='two NRP'):                       # but the account caps still apply
+        with patch.object(sz, 'config_gate_since', return_value=100):
+            sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50, env=False), ledger(nrp=[{'pod': 'a'}, {'pod': 'b'}]))
     with patch.object(sz, 'config_gate_since', return_value=0.5), pytest.raises(sz.SizingHold):
         sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50), ledger())
 
@@ -698,7 +703,7 @@ def test_the_submit_path_refuses_a_fanout_without_a_record_and_never_applies_it(
     assert b.t['stages'][0]['state'] == 'pending'
 
 
-def test_the_submit_path_applies_a_grandfathered_fanout_in_a_first_wave_and_records_it(monitor):
+def test_the_submit_path_lets_a_grandfathered_fanout_through_unchanged(monitor):
     from test_blocked_submit import Blocked
     sizing = mod(monitor, 'sizing')
     with Blocked(monitor) as b:
@@ -708,4 +713,61 @@ def test_the_submit_path_applies_a_grandfathered_fanout_in_a_first_wave_and_reco
             ok, msg = b.submit()
     assert ok and b.applies == 1
     stage = b.t['stages'][0]
-    assert stage['state'] == 'running' and stage['wave']['requested'] == 20 and stage['wave']['current'] == 3
+    assert stage['state'] == 'running' and 'wave' not in stage and 'sizing_applied' not in stage
+
+
+# ---- account ledger (nrp-util-check --sizing-ledger) ------------------------------------------------------------
+
+def load_util_check():
+    from importlib import machinery
+    path = Path(__file__).resolve().parents[1] / 'nrp-util-check'
+    loader = machinery.SourceFileLoader('nrp_util_check_ledger_test', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+def k8s_pod(name, user=None, job=None, phase='Running', cpu='2', mem='4Gi', started='2026-12-10T00:00:00Z', deleting=False):
+    meta = {'name': name, 'uid': 'u-' + name, 'creationTimestamp': started, 'annotations': {'nrp.ai/username': user} if user else {}}
+    if job:
+        meta['ownerReferences'] = [{'kind': 'Job', 'name': job, 'uid': 'ju-' + job}]
+    if deleting:
+        meta['deletionTimestamp'] = started
+    return {'kind': 'Pod', 'metadata': meta, 'status': {'phase': phase, 'startTime': started},
+            'spec': {'containers': [{'resources': {'requests': {'cpu': cpu, 'memory': mem}}}]}}
+
+
+def k8s_job(name, user=None, done=False):
+    return {'kind': 'Job', 'metadata': {'name': name, 'uid': 'ju-' + name, 'annotations': {'nrp.ai/username': user} if user else {}},
+            'status': {'conditions': [{'type': 'Complete', 'status': 'True'}] if done else []}}
+
+
+def test_account_snapshot_counts_offenders_by_username_including_job_inherited_identity_and_workflow_pods():
+    uc = load_util_check()
+    uc.USER = 'me'
+    items = [k8s_job('j1', 'me'), k8s_job('j2', 'me', done=True), k8s_job('other', 'someone'),
+             k8s_pod('mine-low', 'me', 'j1'), k8s_pod('mine-ok', 'me', 'j1'), k8s_pod('inherited', None, 'j1'),
+             k8s_pod('theirs', 'someone', 'other'), k8s_pod('workflows-driver'), k8s_pod('nf-task-1', None),
+             k8s_pod('gone', 'me', 'j1', deleting=True), k8s_pod('done-pod', 'me', 'j2', phase='Succeeded'),
+             k8s_pod('new-big', 'me', 'j1', started='2999-01-01T00:00:00Z', mem='8Gi'),
+             k8s_pod('new-small', 'me', 'j1', started='2999-01-01T00:00:00Z', cpu='1', mem='2000000000')]
+    meas = lambda cpu, rss: {'req': {'cpu': 2, 'memory': 4 * GIB}, 'cpu': cpu, 'rss': rss, 'mem': rss, 'gpus': []}
+    fake = {'mine-low': meas(.1, .1 * GIB), 'mine-ok': meas(1.5, 3 * GIB), 'inherited': meas(1.5, 1 * GIB)}
+    with patch.object(uc, 'q', lambda argv: json.dumps({'items': items})), patch.object(uc, 'metrics', lambda ns, names, w: {n: fake[n] for n in names if n in fake}):
+        snap = uc.account_snapshot('braingeneers')
+    assert [o['pod'] for o in snap['nrp']] == ['mine-low']
+    assert snap['lab'] == ['inherited']                              # inside NRP's bands but under the 40% lab floor
+    assert snap['jobs'] == 1 and snap['running'] == 5
+    assert snap['missing'] == 2                                       # unannotated workflows-/nf- pods: ownership unknown
+    assert snap['measured'] == 3 and snap['starting'] == 1            # only the new non-exempt pod is ramping
+
+
+def test_kube_quantities_cover_milli_memory_exponents_and_binary_suffixes():
+    uc = load_util_check()
+    assert uc.kube_quantity('250m') == .25 and uc.kube_quantity('2') == 2
+    assert uc.kube_quantity('7086696038400m') == pytest.approx(7086696038.4)         # Kubernetes' canonical form of a fractional byte count
+    assert uc.kube_quantity('4Gi') == 4 * GIB and uc.kube_quantity('2G') == 2e9 and uc.kube_quantity('1e3') == 1000
+    for bad in ('', 'abc', '1 Gi', None):
+        with pytest.raises(ValueError):
+            uc.kube_quantity(bad)

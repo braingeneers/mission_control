@@ -30,7 +30,7 @@ exit 3: --watch hit max wait with all OK (RUNNING) exit 5: no pods match (NONE);
 exit 2: kubectl or thanos error
 --watch: re-check every -i seconds; exit as soon as a pod is flagged, or no pods are left after some were seen.
 """
-import argparse, json, os, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -394,6 +394,16 @@ def policy_text():
     return "\n".join(lines)
 
 
+def kube_quantity(text):
+    """A Kubernetes quantity as a float (cpu cores, memory bytes): decimal and binary suffixes, exponent, milli."""
+    match = re.fullmatch(r"([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|Ei|k|K|M|G|T|P|E|m)?", str(text))
+    if not match:
+        raise ValueError(f"unreadable quantity {text!r}")
+    scale = {"Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50, "Ei": 2**60, "k": 1e3, "K": 1e3, "M": 1e6,
+             "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18, "m": 1e-3, None: 1}[match.group(2)]
+    return float(match.group(1)) * scale
+
+
 def account_snapshot(namespace):
     """Classify pods using exact account identity, including identity inherited from the Job."""
     import math
@@ -435,12 +445,12 @@ def account_snapshot(namespace):
         if any(not r.get("cpu") or not r.get("memory") for r in requests):
             snapshot["missing"] += 1
             continue
-        cpu = sum(float(r["cpu"][:-1]) / 1000 if r["cpu"].endswith("m") else float(r["cpu"]) for r in requests)
-        def bytes_(q):
-            match = re.fullmatch(r"([0-9.]+)([KMGTPE]i?|k)?", q)
-            magnitude, suffix = match.groups()
-            return float(magnitude) * ((1024 if suffix.endswith("i") else 1000) ** ("KMGTPE".index(suffix[0].upper()) + 1) if suffix else 1)
-        memory = sum(bytes_(r["memory"]) for r in requests)
+        try:
+            cpu = sum(kube_quantity(r["cpu"]) for r in requests)
+            memory = sum(kube_quantity(r["memory"]) for r in requests)
+        except ValueError:
+            snapshot["missing"] += 1                    # an unreadable quantity blocks fan-outs instead of failing the ledger
+            continue
         began = pod["status"].get("startTime")
         age = (now - datetime.fromisoformat(began.replace("Z", "+00:00"))).total_seconds() if began else 0
         if name not in running or age < 900:

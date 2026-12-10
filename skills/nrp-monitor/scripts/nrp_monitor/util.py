@@ -412,6 +412,15 @@ def shadow_window(progress, observed, now, duration):
 
 
 def shadow_utilization(task, stage, pod, line, live):
+    """Shadow logging never touches the live path: any failure here is logged and swallowed."""
+    try:
+        _shadow_utilization(task, stage, pod, line, live)
+    except Exception as exc:
+        from . import state
+        state.log(f"shadow decision failed for {stage.get('id')}/{pod}: {exc}")
+
+
+def _shadow_utilization(task, stage, pod, line, live):
     from . import notify, state, timeouts
     rule = flag_rule(line)
     age_match = state.AGE_RE.search(line)

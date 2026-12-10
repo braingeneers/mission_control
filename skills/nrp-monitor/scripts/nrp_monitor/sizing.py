@@ -511,14 +511,17 @@ def account_ledger(namespace, fresh=False):
     return retrieve() if fresh else cluster._cached(("sizing-ledger", namespace), retrieve)
 
 
-def ledger_hold(ledger, fanout, exempt, max_jobs):
+def ledger_hold(ledger, fanout, exempt, max_jobs, ramped=None):
+    """Why a submit must wait for the account, or "". `ramped` (default: fanout) applies the three-pods-ramping cap."""
+    if ramped is None:
+        ramped = fanout
     if ledger is None:
         return "account sizing data is unavailable" if fanout else ""
     if ledger["jobs"] >= max_jobs:
         return f"account already has {max_jobs} unfinished Jobs"
     if len(ledger["nrp"]) >= 2:
         return "account has at least two NRP band offenders"
-    if ledger["starting"] >= 3 and not exempt:
+    if ramped and ledger["starting"] >= RAMP_SLOTS and not exempt:
         return "account already has three non-exempt pods starting"
     if fanout and ledger["missing"]:
         return "account sizing or ownership data is missing"
@@ -575,30 +578,31 @@ def next_wave(wave, ledger, exempt, now):
 
 def prepare_submission(task, stage, doc, ledger):
     """Check the record, then compute the pod and account restrictions before apply.
-    Returns {"sizing": applied record decision or None, "wave": wave state or None}."""
+    Returns {"sizing": applied record decision or None, "wave": wave state or None}.
+    Tasks registered before `sizing_gate_since` keep their fan-outs as registered (no record, no waves); the account
+    caps (offenders, Jobs, lab cap, missing data) still apply to them."""
     from . import config
-    fanout = is_fanout(stage, doc) and not stage.get("sizing_canary")
+    gated = gate_applies(task)
+    canary = bool(stage.get("sizing_canary"))
+    fanout = is_fanout(stage, doc) and not canary
     decision = None
-    if fanout and gate_applies(task):
+    if fanout and gated:
         record = read_sizing_record(task, stage, doc)
         if ledger is None:
             raise SizingHold("account sizing data is unavailable")
         decision = apply_sizing_record(task, stage, doc, record, max(ledger["jobs"], ledger["pods"]) + 1)
     exempt = pod_exempt(doc["spec"]["template"]["spec"])
-    why = ledger_hold(ledger, fanout, exempt, config.max_jobs())
+    why = ledger_hold(ledger, fanout, exempt, config.max_jobs(), ramped=gated and (fanout or canary))
     if why:
         raise SizingHold(why)
     wave = None
-    if ledger is not None:
+    if ledger is not None and gated and (fanout or canary):
+        # Opens in a first wave; the monitor raises parallelism later (advance_waves).
         spec = doc["spec"]
         requested = spec.get("parallelism", 1)
-        # Canary and fan-out Jobs open in a first wave; the monitor raises parallelism later (advance_waves).
-        if fanout or stage.get("sizing_canary"):
-            spec["parallelism"] = first_wave(requested, exempt, ledger["starting"])
-            if spec["parallelism"] < requested:
-                wave = {"requested": requested, "current": spec["parallelism"], "stepped": 0, "exempt": exempt}
-        elif not exempt and requested > RAMP_SLOTS - ledger["starting"]:
-            raise SizingHold("waiting for non-exempt ramp-up capacity")
+        spec["parallelism"] = first_wave(requested, exempt, ledger["starting"])
+        if spec["parallelism"] < requested:
+            wave = {"requested": requested, "current": spec["parallelism"], "stepped": 0, "exempt": exempt}
     return {"sizing": decision, "wave": wave}
 
 
