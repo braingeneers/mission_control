@@ -197,6 +197,7 @@ def render_digest(hours):
     lines.extend(_m_cluster.bad_node_lines())
     from . import sizing_health
     lines.extend(sizing_health.weekly_summary())
+    lines.extend(sizing_health.grandfather_lines())
     from . import agents as _m_agents  # Local import breaks orchestration cycle; patches stay on the defining module.
     blocked = _m_agents.blocked_text()
     if blocked:                                # session-start status shows this only in the main chat; the digest keeps it for all

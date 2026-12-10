@@ -59,12 +59,16 @@ def check_pods(a, st):
         st["errors"] = 0
         _m_notify.push_clear("util-error")
         if code in (0, 5):
+            if not a.dry_run:
+                _m_util.reset_recovered(mine, set())
             st["strikes"].clear()
             acct_alarm(st, lines, [], a.dry_run, mine)
             return
     flagged = [(m.group(1), m.group(2), l) for l in lines for m in [_m_state.FLAG.match(l)] if m and m.group(2) in mine]
     if a.dry_run:
         print("[dry-run] nrp-util-check flagged %d of your pods" % len(flagged))
+    if not a.dry_run:
+        _m_util.reset_recovered(mine, {f[1] for f in flagged if _m_util.flag_rule(f[2]) != "lab"})
     bad = [f for f in flagged if f[0] in ("LOW", "STUCK")]
     for pod in [p for p in st["strikes"] if p not in {f[1] for f in bad}]:
         del st["strikes"][pod]                                               # not flagged this pass: reset

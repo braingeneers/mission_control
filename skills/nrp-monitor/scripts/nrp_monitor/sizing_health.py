@@ -49,14 +49,66 @@ def breaker_reason(rows, deletion_cap):
     return ""
 
 
+BREAKER_FILE = "sizing-breaker.json"
+BREAKER_CLEAR_AFTER_S = 24 * 3600
+
+
+def trigger_now():
+    """The breaker's trigger condition over the last hour, ignoring events from before it was last cleared."""
+    cleared = notify.read_json(state.STATE / BREAKER_FILE, {}).get("cleared", 0)
+    rows = [r for r in recent(1) if r["t"] > cleared]
+    return breaker_reason(rows, int(state.OWNER.get("sizing_deletions_per_hour", 10)))
+
+
+def clear_breaker(why):
+    path = state.STATE / BREAKER_FILE
+    old = notify.read_json(path, {})
+    notify.write_json(path, {"active": False, "cleared": state.now(), "why": why, "was": old.get("reason", "")})
+    notify.digest("sizing-breaker", f"resize/restart circuit breaker cleared ({why}); it was: {old.get('reason', 'unknown')}")
+
+
 def check_breaker():
-    path = state.STATE / "sizing-breaker.json"
-    if breaker_active():
+    """Trip on a trigger condition; clear itself after 24 h without one (or by `nrp-monitor sizing-breaker clear`)."""
+    path = state.STATE / BREAKER_FILE
+    current = notify.read_json(path, {})
+    why = trigger_now()
+    if current.get("active"):
+        if not why and state.now() - current.get("since", 0) >= BREAKER_CLEAR_AFTER_S:
+            clear_breaker("24 h with no trigger condition")
         return
-    why = breaker_reason(recent(1), int(state.OWNER.get("sizing_deletions_per_hour", 10)))
     if why:
-        notify.write_json(path, {"active": True, "reason": why, "since": state.now()})
+        notify.write_json(path, dict(current, active=True, reason=why, since=state.now()))
+        notify.digest("sizing-breaker", "resize/restart actions are observe-only (circuit breaker): " + why)
         notify.push("NRP sizing circuit breaker set to observe-only. " + why, "sizing-circuit-breaker")
+
+
+def cmd_sizing_breaker(args):
+    current = notify.read_json(state.STATE / BREAKER_FILE, {})
+    if args.action == "clear":
+        if not current.get("active"):
+            print("circuit breaker is not active")
+            return 0
+        clear_breaker("cleared by the owner")
+        print("circuit breaker cleared; resize/restart actions are live again")
+        return 0
+    if current.get("active"):
+        print(f"ACTIVE since {state.iso(current['since'])}: {current.get('reason')} (clears itself after 24 h without a trigger)")
+    else:
+        print("not active" + (f" (last cleared {state.iso(current['cleared'])}: {current.get('why')})" if current.get("cleared") else ""))
+    return 0
+
+
+def grandfather_lines():
+    """The digest says how many live tasks still submit fan-outs without a record only because of the exemption."""
+    if sizing.config_gate_since() is None:
+        return []
+    names = sizing.grandfathered_tasks()
+    until = state.OWNER.get("sizing_grandfather_until") or sizing.GRANDFATHER_UNTIL
+    if not names:
+        return ["", f"## Sizing gate", f"- No live task is grandfathered (exemption ends {until})."]
+    return ["", "## Sizing gate",
+            f"- {len(names)} live task(s) are grandfathered: their fan-out submits need no sizing record until {until}, then they do "
+            f"(running Jobs are never touched): " + ", ".join(sorted(names)[:12]) + (" ..." if len(names) > 12 else "")]
 
 
 class PolicyText(HTMLParser):

@@ -294,6 +294,8 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
         return
     runtime = s.get("measured_runtime_seconds")
     ramp_up = min(float(runtime) * .25, 900) if runtime else 600
+    if s.get("sizing_applied"):                                     # measured time-to-band from the sizing record (5-15 min)
+        ramp_up = _m_sizing.stage_ramp(s)
     m_age = _m_state.AGE_RE.search(line)          # nrp-util-check's own age first; the pod list only when the line has none
     if m_age:
         age = int(m_age.group(1)) * 60
@@ -334,6 +336,8 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
             reason += " DELETE FAILED: " + r.stderr[:150]
         else:
             _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).update(state="pending", util_deleted=True))
+            from . import sizing_health
+            sizing_health.event("stop", age_s=age, job=s.get("job"))
         if not s.get("nrp_stopped"):
             _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).update(nrp_stopped=True))
             _m_ladder.to_coordinator(n, reason, deputy=False)
@@ -421,13 +425,20 @@ def shadow_utilization(task, stage, pod, line, live):
 
 
 def _shadow_utilization(task, stage, pod, line, live):
-    from . import notify, state, timeouts
+    from . import notify, sizing, state, timeouts
     rule = flag_rule(line)
     age_match = state.AGE_RE.search(line)
     runtime = stage.get("measured_runtime_seconds")
     ramp = min(.25 * runtime, 900) if runtime else 600
+    if stage.get("sizing_applied"):
+        ramp = sizing.stage_ramp(stage)
     if not age_match or int(age_match.group(1)) * 60 < ramp + 600 or "10m mean:" not in line:
         return
+    replacement = stage.get("sizing_replacement")
+    if replacement and stage.get("sizing_reflagged") != replacement:
+        from . import sizing_health
+        sizing_health.event("reflag", replacement=replacement)       # D8 input: a restarted stage is flagged again
+        state.task_txn(task["name"], lambda cur: state.tstage(cur, stage["id"]).update(sizing_reflagged=replacement))
     stats = stage.get("sizing_applied") or {}
     previous = (stage.get("sizing_windows") or {}).get(pod, {})
     current = shadow_window(previous if previous.get("rule") == rule else {}, True, state.now(), 600 if rule == "nrp" else 1800)
@@ -459,9 +470,27 @@ def _shadow_utilization(task, stage, pod, line, live):
         notify.digest("sizing-shadow", f"{stage['id']} {pod}: would {proposed}; live: {live}", task["name"])
 
 
+STOP_OUTAGE_GRACE_S = 1800
+
+
+def pod_running(namespace, pod):
+    """True/False from a successful kubectl read, None when the read failed."""
+    import json as _json
+    from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
+    r = _m_cluster.kubectl("-n", namespace, "get", "pod", pod, "-o", "json")
+    if r.returncode:
+        return False if "NotFound" in (r.stderr or "") else None
+    try:
+        doc = _json.loads(r.stdout)
+    except ValueError:
+        return None
+    return doc.get("status", {}).get("phase") == "Running" and not doc.get("metadata", {}).get("deletionTimestamp")
+
+
 def due_nrp_stops():
-    """A scheduled NRP safety stop keeps its deadline through a metrics outage (D7), but a pod that is back in band when
-    its data is readable is released: the observation is dropped, never acted on."""
+    """Scheduled NRP safety stops (D7). At the deadline a successful read decides: still out of band stops, in band or gone
+    releases. While metrics are down the deadline is kept and re-checked every pass; the stop then happens only once a read
+    works, or 30 minutes past the deadline if a pod read still shows it Running. Missing data alone never deletes."""
     from . import state
     from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     for name in state.task_names():
@@ -472,12 +501,44 @@ def due_nrp_stops():
             observation = stage.get("nrp_stop_observation") or {}
             if stage.get("state") != "running" or observation.get("deadline", float("inf")) > state.now():
                 continue
+            pod, line = observation["pod"], observation["line"]
+            def release(cur, sid=stage["id"]):
+                live = state.tstage(cur, sid)
+                live.pop("nrp_stop_observation", None)
+                live.pop("nrp_flag_since", None)
             try:
                 flagged = {o["pod"]: o["line"] for o in _m_cluster.namespace_offenders(task["namespace"])}
             except Exception:
-                flagged = None                      # no data: the scheduled stop still happens
-            pod, line = observation["pod"], observation["line"]
-            if flagged is not None and pod not in flagged:
-                state.task_txn(name, lambda cur, sid=stage["id"]: state.tstage(cur, sid).pop("nrp_stop_observation", None))
+                flagged = None
+            if flagged is not None:
+                if pod in flagged:
+                    utilization_band_action(name, stage["id"], pod, flagged[pod], scheduled=True)
+                else:
+                    state.task_txn(name, release)               # back in band, finished or gone
                 continue
-            utilization_band_action(name, stage["id"], pod, (flagged or {}).get(pod, line), scheduled=True)
+            if state.now() - observation["deadline"] < STOP_OUTAGE_GRACE_S:
+                continue                                        # metrics are down: keep the deadline, look again next pass
+            running = pod_running(task["namespace"], pod)
+            if running:
+                utilization_band_action(name, stage["id"], pod, line, scheduled=True)
+            elif running is False:
+                state.task_txn(name, release)
+
+
+def reset_recovered(mine, band_flagged):
+    """A successful read in which a task's pods are not outside NRP's bands ends their flag clock and any scheduled stop,
+    so a later re-flag starts a fresh grace period instead of stopping at once. mine: {pod: owner Job}."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    stages = {}
+    for pod, owner in mine.items():
+        located = _m_state.task_of_job(owner) if owner else None
+        if located:
+            stages.setdefault(located, []).append(pod)
+    for (name, sid), pods in stages.items():
+        if any(p in band_flagged for p in pods):
+            continue
+        task = _m_state.task_load(name)
+        stage = next((x for x in (task or {}).get("stages", []) if x["id"] == sid), None)
+        if stage and stage.get("state") == "running" and (stage.get("nrp_flag_since") or stage.get("nrp_stop_observation")):
+            _m_state.task_txn(name, lambda cur, sid=sid: [_m_state.tstage(cur, sid).pop(k, None)
+                                                            for k in ("nrp_flag_since", "nrp_stop_observation", "nrp_ramp_up_logged")])

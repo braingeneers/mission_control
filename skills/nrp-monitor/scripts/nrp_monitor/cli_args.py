@@ -121,6 +121,10 @@ def monitor_parser():
     x = sub.add_parser("tool", help="(fix agents, via the nrp-task wrapper; NRP_TASK names the task)")
     x.add_argument("rest", nargs=argparse.REMAINDER)
     x.set_defaults(f=_m_nrp_task.cmd_tool)
+    from . import sizing_health
+    x = sub.add_parser("sizing-breaker", help="status of the resize/restart circuit breaker, or clear it")
+    x.add_argument("action", nargs="?", choices=["status", "clear"], default="status")
+    x.set_defaults(f=sizing_health.cmd_sizing_breaker)
     x = sub.add_parser("digest", help="what happened (silent events), what needs the owner")
     x.add_argument("--hours", type=int, default=24)
     x.set_defaults(f=_m_notify.cmd_digest)
