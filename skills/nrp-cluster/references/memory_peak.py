@@ -12,6 +12,8 @@ from pathlib import Path
 import resource
 import subprocess
 import sys
+import time
+from collections import deque
 
 
 def measure():
@@ -38,31 +40,162 @@ def measure():
     return {'bytes': int(rss * (1 if sys.platform == 'darwin' else 1024)), 'source': 'ru_maxrss'}
 
 
+def cgroup_v2():
+    relative = next(line.split(":", 2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                    if line.startswith("0::"))
+    base = Path("/sys/fs/cgroup")
+    root = base / relative.lstrip("/")
+    return root if (root / "memory.stat").is_file() else base
+
+
+def stat_dict(path):
+    return {key: int(value) for key, value in (line.split() for line in path.read_text().splitlines())}
+
+
+def gpu_sample():
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True, timeout=1.5, check=True)
+        return min(float(line) for line in result.stdout.splitlines())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def sample_workload(command, args):
+    """Sample cumulative CPU and memory in the workload's cgroup every 2.5 s."""
+    start = time.monotonic()
+    ramp = args.ramp_seconds
+    peak = file_peak = lowest = previous = first_cpu = last_cpu = None
+    memory_limit = refault = None
+    memory_events = {}
+    windows = deque()
+    covered = byte_seconds = 0.0
+    gpu_total = gpu_count = 0
+    try:
+        root = cgroup_v2()
+        limit = (root / "memory.max").read_text().strip()
+        memory_limit = int(limit) if limit != "max" else None
+    except (OSError, ValueError, StopIteration):
+        root = None
+    child = subprocess.Popen(command)
+    next_sample = start
+    while True:
+        now = time.monotonic()
+        if root is not None:
+            try:
+                stat = stat_dict(root / "memory.stat")
+                # tmpfs emptyDir is accounted in shmem. Adding it again would double count.
+                memory = stat["anon"] + stat["shmem"]
+                peak = max(peak or 0, memory)
+                file_peak = max(file_peak or 0, stat["file"] - stat["shmem"])
+                refault = stat["workingset_refault_file"]
+                memory_events = stat_dict(root / "memory.events")
+                last_cpu = stat_dict(root / "cpu.stat")["usage_usec"]
+                if first_cpu is None:
+                    first_cpu = last_cpu
+                if previous is not None and now - previous[0] <= 5:
+                    left = max(start + ramp, previous[0])
+                    if now > left:
+                        duration = now - left
+                        windows.append((duration, previous[1]))
+                        covered += duration
+                        byte_seconds += duration * previous[1]
+                        while windows and covered > 600:
+                            dt, value = windows.popleft()
+                            trim = min(dt, covered - 600)
+                            covered -= trim
+                            byte_seconds -= trim * value
+                            if dt > trim:
+                                windows.appendleft((dt - trim, value))
+                        if covered >= 599.999:
+                            mean = byte_seconds / covered
+                            lowest = mean if lowest is None else min(lowest, mean)
+                else:
+                    windows.clear()
+                    covered = byte_seconds = 0
+                previous = (now, memory)
+            except (OSError, ValueError, KeyError):
+                windows.clear()
+                covered = byte_seconds = 0
+                previous = None
+        if args.gpu:
+            gpu = gpu_sample()
+            if gpu is not None:
+                gpu_total += gpu
+                gpu_count += 1
+        result = child.poll()
+        if result is not None:
+            break
+        next_sample += 2.5
+        try:
+            child.wait(timeout=max(0, next_sample - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+    runtime = max(time.monotonic() - start, 1e-9)
+    try:
+        progress = json.loads(args.progress_json.read_text()) if args.progress_json else {}
+    except (OSError, ValueError):
+        progress = {}
+    if not isinstance(progress, dict):
+        progress = {}
+    items = progress.get("items")
+    row = {
+        "version": 1, "container": args.container, "input": args.input, "input_role": args.input_role,
+        "exit_code": result, "peak_anon_shmem_bytes": peak, "lowest_10m_anon_shmem_bytes": lowest,
+        "file_cache_peak_bytes": file_peak, "memory_limit_bytes": memory_limit,
+        "memory_peak_bytes": measure()["bytes"], "workingset_refault_file": refault,
+        "memory_events": {k: memory_events.get(k) for k in ("max", "oom", "oom_kill")},
+        "mean_cpu_cores": (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None,
+        "gpu_percent": gpu_total / gpu_count if gpu_count else None,
+        "runtime_seconds": runtime, "ramp_seconds": ramp,
+        "items_per_min": 60 * items / runtime if type(items) in (int, float) else None,
+        "phases_seconds": progress.get("phases_seconds"),
+    }
+    return result, row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--container')
     parser.add_argument('--done-json', type=Path)
+    parser.add_argument('--sizing', action='store_true')
+    parser.add_argument('--input')
+    parser.add_argument('--input-role', choices=('heavy', 'typical', 'production'))
+    parser.add_argument('--ramp-seconds', type=int, default=600)
+    parser.add_argument('--progress-json', type=Path)
+    parser.add_argument('--gpu', action='store_true')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         parser.error('a command is required')
-    result = subprocess.run(command)
+    sizing = None
+    if args.sizing:
+        if not args.container or not args.input or not args.input_role or not 0 <= args.ramp_seconds <= 900:
+            parser.error('--sizing requires --container, --input, --input-role and ramp seconds in 0..900')
+        result, sizing = sample_workload(command, args)
+        print('NRP_SIZING ' + json.dumps(sizing, sort_keys=True, allow_nan=False), flush=True)
+    else:
+        result = subprocess.run(command).returncode
     row = measure()
     if args.container:
         row['container'] = args.container
     print('NRP_MEMORY_PEAK ' + json.dumps(row, sort_keys=True), flush=True)
-    if result.returncode == 0 and args.done_json:
+    if result == 0 and args.done_json:
         try:
             marker = json.loads(args.done_json.read_text())
             marker['memory_peak'] = row
+            if sizing is not None:
+                # One row per container: a multi-container pod appends to the same marker.
+                rows = marker.get('nrp_sizing')
+                marker['nrp_sizing'] = (rows if isinstance(rows, list) else [rows] if isinstance(rows, dict) else []) + [sizing]
             temporary = args.done_json.with_name(args.done_json.name + '.tmp')
             temporary.write_text(json.dumps(marker) + '\n')
             os.replace(temporary, args.done_json)
         except (OSError, ValueError, TypeError) as exc:
             print('memory peak marker update failed: ' + str(exc), file=sys.stderr)
             return 1
-    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    return result if result >= 0 else 128 - result
 
 
 if __name__ == '__main__':
