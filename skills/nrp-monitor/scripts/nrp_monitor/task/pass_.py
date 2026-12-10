@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 
 # ---- task pass ---------------------------------------------------------------------------------------------------
@@ -40,6 +41,48 @@ def pod_started(ns, job):
     return min(ts) if ts else None
 
 
+_CHAIN_RE = re.compile(r"The above exception was the direct cause|During handling of the above exception")
+
+
+def transient_cause(lines):
+    """The transient exception line (S3/SSL read error, connection reset, read timeout) in the LAST traceback chain, or "".
+    The last line of a chain is often a wrapper (CalledProcessError of a child process); the cause is higher up. Only the final
+    chain counts, so a transient that an earlier, handled traceback printed does not hide a real code error."""
+    from .. import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    tail = lines[-200:]
+    start = 0
+    for i, line in enumerate(tail):
+        if line.startswith("Traceback (most recent call last)"):
+            prev = next((x for x in reversed(tail[:i]) if x.strip()), "")
+            if not _CHAIN_RE.search(prev):
+                start = i
+    chain = [x.strip() for x in tail[start:] if _m_state.EXC_RE.match(x)]
+    return next((x for x in chain if _m_state.TRANSIENT_RE.search(x)), "")
+
+
+def lost_cause(pods, vanished):
+    """Why a pod ended with no exit code and no traceback, from the live pods and the recorded evidence of the vanished ones:
+    'node lost' (the pod vanished, or its node is NotReady) or 'unknown'. Reads at most three nodes."""
+    from .. import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    nodes = []
+    for p in pods:
+        node = (p.get("spec") or {}).get("nodeName")
+        if node and node not in nodes:
+            nodes.append(node)
+    not_ready = [n for n in nodes[:3] if _m_pod_evidence.node_ready(n) is False]
+    names = ", ".join(sorted(p["metadata"]["name"] for p in vanished))[:120]
+    if not_ready:
+        cause = "node lost: node %s is NotReady" % ", ".join(not_ready)
+    elif vanished:
+        cause = "node lost: pod %s vanished (recorded on node %s) with no exit code or traceback" % (
+            names, ", ".join(sorted({p["spec"]["nodeName"] or "?" for p in vanished}))[:80])
+    else:
+        cause = "unknown: no exit code, traceback, OOM or eviction recorded, and the pod is still listed"
+    extra = [e for p in vanished for e in p.get("events") or []][:3]
+    return "pod ended without an exit code or traceback from our container (%s)%s" % (
+        cause, "; Warning events: " + " | ".join(extra) if extra else "")
+
+
 def classify(t, s, logtxt):
     """(class, signature, detail) from Job conditions, pod status, exit code and the log tail. No model."""
     from .. import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -48,6 +91,11 @@ def classify(t, s, logtxt):
     ns, job, mem = t["namespace"], s["job"], _m_task_registry.manifest_mem(t, s)
     j = json.loads(_m_cluster.kubectl("-n", ns, "get", "job", job, "-o", "json").stdout or "{}")
     pods = json.loads(_m_cluster.kubectl("-n", ns, "get", "pods", "-l", "job-name=" + job, "-o", "json").stdout or "{}").get("items", [])
+    # Pods that are gone (node loss, eviction and garbage collection take them) are read from the evidence the monitor recorded
+    # while they existed: same status shape, so the checks below treat them like live pods.
+    from .. import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    vanished = _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {p["metadata"]["name"] for p in pods if p.get("metadata")})
+    pods = pods + vanished
     conds = {c.get("type"): c for c in j.get("status", {}).get("conditions", []) or []}
     freason = (conds.get("Failed") or {}).get("reason", "")
     code = None
@@ -78,12 +126,13 @@ def classify(t, s, logtxt):
     if code is None and not err and "Traceback" not in (logtxt or ""):
         # General rule, no list of Kubernetes reasons: our container never reported an exit and printed no traceback, so our code
         # did not fail. Node loss, NotReady/taint evictions, preemption, drains and deleted pods all land here. Retry the stage.
-        return "infra", _m_state.LOST_SIG, "pod ended without an exit code or traceback from our container (node loss, eviction, " \
-            "preemption or deletion)%s" % ("; Job condition %s" % freason if freason else "")
+        # The recorded evidence says which: node lost (the pod vanished, or its node is NotReady) or unknown.
+        return "infra", _m_state.LOST_SIG, "%s%s" % (lost_cause(pods, vanished), "; Job condition %s" % freason if freason else "")
     if code == 137:
         return "resources", "137@" + mem, "exit 137 (OOM or eviction) at memory %s" % mem
-    if (err or last) and _m_state.TRANSIENT_RE.search(err or last):
-        return "infra", "transient:" + _m_state.norm_sig(err or last), "transient error: %s" % (err or last)[:200]
+    transient = (err or last) if (err or last) and _m_state.TRANSIENT_RE.search(err or last) else transient_cause(lines)
+    if transient:
+        return "infra", "transient:" + _m_state.norm_sig(transient), "transient error: %s" % transient[:200]
     if err or "Traceback" in (logtxt or ""):
         return "code", "code:" + _m_state.norm_sig(err or last), "%s (exit %s)" % ((err or last)[:250], code)
     return "unknown", "exit%s:%s" % (code, _m_state.norm_sig(last)), "exit %s, last log line: %s%s" % (

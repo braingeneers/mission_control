@@ -146,7 +146,12 @@ judges the record itself (digest row on a pass; the owner is woken only on a ref
 gate and waves take over: the first wave is at most 10 pods, with at most 3 non-exempt ramping, and the monitor holds (`SIZING HOLD`)
 when the record is missing, stale or infeasible, or when the account ledger says no. `nrp-monitor task sizing-record NAME STAGE` is the
 manual re-run; preview a draft production stage before registering it with `nrp-monitor task sizing-identity NAME --stage-json FILE` and
-`sizing-gate NAME --stage-json FILE`. A canary registered alone is used as `sizing.canary: "TASK/STAGE"` after `nrp-monitor task
+`sizing-gate NAME --stage-json FILE`. A multi-pod Indexed canary is submitted with `backoffLimitPerIndex: 0`, `maxFailedIndexes` = its pods
+and no Job-wide `backoffLimit` (your file keeps `backoffLimit: 0`; only the submitted copy changes), so one failed index no longer deletes the
+pods still measuring. The Job still ends (every index runs once; `activeDeadlineSeconds` is unchanged). A canary that ends with a failed index
+is a failed stage: the survivors' measurements are kept in the stage (`partial_canary`, `task show`), fan-out stays blocked (a partial record
+never gates: a missing heaviest input leaves the peak unknown, a missing typical input leaves the 40% floor unchecked), and the ladder re-runs
+the whole canary. A canary registered alone is used as `sizing.canary: "TASK/STAGE"` after `nrp-monitor task
 sizing-declare TASK STAGE --input-tier T --process-count N`; several one-pod stages may share one `sizing.record` and count as one
 fan-out; a GPU stage of 30 GPU-minutes or less is `small_gpu_stage: true` + `gpu_minutes` (one pod, no record). Mark profile/smoke stages
 `purpose: "smoke"` or `"profile"` as before (`smoke_max_jobs` still caps them). All of it is in the nrp-cluster "Sizing" section; shadow-mode

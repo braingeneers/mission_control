@@ -49,6 +49,17 @@ manifest untouched and hands the failure to the ladder below. Tier 0 resubmits a
   preemption, drains and deleted pods all land here. The stage is resubmitted unchanged (the shared bad-node list still applies) up to
   its per-stage infra budget (2); a repeat on the same stage is allowed within that budget. Added 2026-11-13 after HIPPIE shards 20 and 30
   lost their nodes, could not be placed on one node, were filed `unknown` and used up a task-wide budget.
+  **Pod evidence (2026-12-10):** pods vanish with their exit codes, so every pass records, per pod of a watched stage, from the Job pod
+  listing the pass already reads (no per-pod call): node, pod-level `reason`/`message` (where `Evicted` shows up), each container's
+  `terminated` / `lastState.terminated` (reason, exit code, finishedAt) and, when a pod looks unhealthy, its Warning events (one
+  namespace read per pass). It lives in the stage's `pod_evidence` (at most 60 pods; earlier attempts are compacted to node + outcome) and
+  is appended to the saved failure log as "recorded pod evidence". When the pod is gone, `classify` reads the record: recorded
+  `OOMKilled` or `Evicted` are `resources`; no exit code and the pod vanished, or its node NotReady, is `lost-pod` with the detail
+  "node lost: ..."; nothing recorded and the pod still listed is `lost-pod` with "unknown: ...". Same retry budget either way.
+- **Transient read errors** (class `infra`, signature `transient:...`): the last traceback chain is searched, not only its last line,
+  because a child-process wrapper (`CalledProcessError`) hides the cause. S3/TLS read errors (`DECRYPTION_FAILED_OR_BAD_RECORD_MAC`,
+  `UNEXPECTED_EOF_WHILE_READING`), connection resets, `IncompleteRead` and read timeouts are infra; certificate errors stay `code`, and
+  an earlier handled transient does not hide a real error in the final chain.
 - **Long Pending** (no container started 30 minutes after submit): the scheduler's PodScheduled message is recorded once in the
   task events and the digest (`pending`), again when it changes or after 6 hours, with the node restrictions of our own manifest
   (for example a GPU allow-list) when the message blames affinity/selector. Read-only: nothing is resubmitted or extended.

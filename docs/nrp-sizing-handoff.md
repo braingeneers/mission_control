@@ -20,6 +20,14 @@ Decision 1 is settled (Hunter, 2026-12-10, "Bundle a pinned copy"): the bundled 
 sha256 and the removal plan) until PR #1 merges. Lookup order: `NRP_PREFLIGHT_PATH`, config `preflight_path`, an official NRP skill install,
 the bundled copy. The weekly drift check compares the copy with NRP's `main` and the PR head and says "PR merged: add NRP's skill as a catalog
 member and remove the bundled copy" or "update the bundled copy".
+**Update, problem 10 (hschweig-s21-canary: lost canary evidence, one failed index killed the canary):** done in one commit, installed. (a) `pod_evidence.py`
+records per pod of watched stages, from the pass's existing per-Job pod listing, node, pod `reason`/`message`, container `terminated`/`lastState.terminated`
+and (only for unhealthy pods, one read per namespace per pass) Warning events, in the stage's `pod_evidence` (bounded; old attempts compacted); `classify` and
+the saved failure log use it when the pod is gone (OOMKilled and Evicted are `resources`; vanished pod or NotReady node is `lost-pod` "node lost"; else "unknown").
+(b) Canary Jobs (`sizing_canary`, Indexed, 2+ completions) are submitted with `backoffLimitPerIndex: 0`, `maxFailedIndexes` = completions and no Job-wide
+`backoffLimit`; server dry run accepted on the cluster (v1.34.11). A canary that ends with a failed index keeps the survivors' measurements in `partial_canary`,
+blocks fan-out (a partial record never gates) and is re-run whole by the ladder. (c) S3/SSL read errors (DECRYPTION_FAILED_OR_BAD_RECORD_MAC, connection reset, read
+timeout) found anywhere in the last traceback chain are `infra` transient, not `code`.
 **In flight (history):** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), follow-ups:
 1 `--stage-json` preview plus clearer canary messages; 2 automatic sizing record on canary completion (wake only on refusal);
 3 `small_gpu_stage` (≤30 GPU-min: one pod, no canary); 4 combined task flow, cross-task `sizing.canary` TASK/STAGE, shared

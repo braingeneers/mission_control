@@ -33,6 +33,10 @@ def save_task_logs(t, s, reason):
         if title.startswith("logs"):
             logtxt = body
         parts.append("\n## %s\n%s" % (title, body[-40000:]))
+    from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    recorded = _m_pod_evidence.report(_m_pod_evidence.stage_records(t, s))
+    if recorded:                                                   # the pods may be gone: this is what the monitor saw while they existed
+        parts.append("\n## recorded pod evidence (captured by the monitor while the pods existed)\n%s" % recorded[-20000:])
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("".join(parts)[-120000:])
     if reason == "Job succeeded":
@@ -81,6 +85,7 @@ def _do_submit(n, sid, reason, by):
     from . import code_shipping
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import ladder as _m_ladder  # Local import breaks orchestration cycle; patches stay on the defining module.
+    from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import red_alert as _m_red_alert  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import sizing as _m_sizing  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -158,6 +163,8 @@ def _do_submit(n, sid, reason, by):
         labels = metadata.get("labels") or {}
         metadata["labels"] = labels
         labels.setdefault(_m_state.OWNER_LABEL_KEY, _m_state.OWNER_LABEL)
+    if s.get("sizing_canary"):                    # canary only: one failed index must not delete the pods still measuring
+        _m_sizing.render_canary_indexes(doc)
     if st_ in ("ok", "FAILED"):
         d = delete_stage_job(t, s, "before resubmit")
         if d.returncode and "NotFound" not in d.stderr:
@@ -193,6 +200,8 @@ def _do_submit(n, sid, reason, by):
                                   "resources_changed": f2.get("resource_values") is not None and f2["resource_values"] != resource_values(doc),
                                   "resource_template": resource_template(doc) if f2["cls"] == "resources" else None})
             s2["attempt"] = s2.get("attempt", 1) + 1
+            if s2.get("pod_evidence"):                                # earlier attempts keep node + outcome only (details are in the saved logs)
+                _m_pod_evidence.compact(s2["pod_evidence"], s2["attempt"])
             t["failure"] = None
         s2.update(state="running", submitted=_m_state.now(), submitted_job_fingerprint=fingerprint)
         for key in ("gpu_stopped_fingerprint", "gpu_stop_notified", "gpu_ramp_up_logged"):

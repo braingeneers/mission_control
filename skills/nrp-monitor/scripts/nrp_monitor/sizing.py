@@ -273,6 +273,23 @@ def pod_count(doc):
     return max(spec.get("parallelism", 1), spec.get("completions", 1), 1)
 
 
+def render_canary_indexes(doc):
+    """Canary Jobs only: let one failed index fail alone. A multi-index Indexed Job gets `backoffLimitPerIndex: 0` and
+    `maxFailedIndexes` equal to its completions, and loses the Job-wide `backoffLimit` (it defaults to the maximum when a per-index
+    limit is set; the registered file keeps backoffLimit 0 for validation). With the Job-wide limit of 0 the first failed pod fails
+    the whole Job and the controller deletes the siblings still measuring (hschweig-s21-canary, 2026-12-10). The Job still always
+    ends: every index either completes or fails once, and activeDeadlineSeconds is unchanged. Returns True when it changed the doc;
+    a Job that is not an Indexed multi-index Job is left alone."""
+    spec = doc.get("spec") or {}
+    n = spec.get("completions")
+    if spec.get("completionMode") != "Indexed" or type(n) is not int or n < 2:
+        return False
+    spec["backoffLimitPerIndex"] = 0
+    spec["maxFailedIndexes"] = n
+    spec.pop("backoffLimit", None)
+    return True
+
+
 def stage_doc(stage):
     from .task import registry
     try:
@@ -478,7 +495,59 @@ def build_sizing_record(task, stage, doc, markers):
         rows.extend(found if isinstance(found, list) else [found] if isinstance(found, dict) else [])
     if not rows:
         raise SizingHold("the measuring Job's markers carry no NRP_SIZING rows")
-    return {"version": 1, "identity": sizing_identity(task, stage, doc), "samples": rows}
+    record = {"version": 1, "identity": sizing_identity(task, stage, doc), "samples": rows}
+    missing = sum(not isinstance(m, dict) or not m.get("nrp_sizing") for m in markers)
+    if missing:                                    # partial canary: some pods failed, the survivors' measurements are kept
+        record["partial"] = {"markers": len(markers), "missing": missing}
+    return record
+
+
+def partial_reason(record):
+    """Why a partial record can never gate a fan-out, or "". Every role must be measured (two heavy inputs and one typical):
+    a missing heaviest input leaves the peak unknown, a missing typical input leaves the 40% lab floor unchecked. The canary is
+    re-measured instead (the Job is re-run whole: Kubernetes cannot re-run one index)."""
+    part = record.get("partial") if isinstance(record, dict) else None
+    if not part:
+        return ""
+    roles = [x.get("input_role") for x in record.get("samples") or [] if isinstance(x, dict)]
+    gone = []
+    if roles.count("heavy") < 2:
+        gone.append("heaviest-input")
+    if roles.count("typical") < 1:
+        gone.append("typical-input")
+    return (f"sizing record is partial: {part.get('missing')} of {part.get('markers')} canary pods produced no measurement"
+            + (f" ({' and '.join(gone)} measurement missing)" if gone else "")
+            + "; a partial canary never gates a fan-out, re-measure the canary")
+
+
+def note_partial_canary(task, stage, job):
+    """A canary Job that ended with some indexes failed: keep the survivors' measurements and the index split in the stage state,
+    once per attempt (the survivors' markers stay in S3; the failed pod's evidence is in the stage's pod_evidence and saved log).
+    Returns the stored summary or None."""
+    from . import state
+    status = (job or {}).get("status") or {}
+    failed, done = status.get("failedIndexes") or "", status.get("completedIndexes") or ""
+    if not stage.get("sizing_canary") or not failed:
+        return None
+    attempt = stage.get("attempt", 1)
+    if (stage.get("partial_canary") or {}).get("attempt") == attempt:
+        return stage["partial_canary"]
+    markers = []
+    for uri in stage.get("done_s3", []):
+        marker = read_s3_json(uri)
+        markers.append(marker if isinstance(marker, dict) else None)
+    rows = [x for m in markers if m for x in ((m.get("nrp_sizing") if isinstance(m.get("nrp_sizing"), list) else [m.get("nrp_sizing")]) or [])
+            if isinstance(x, dict)]
+    keep = ("input", "input_role", "container", "peak_anon_shmem_bytes", "lowest_10m_anon_shmem_bytes", "mean_cpu_cores", "exit_code")
+    note = {"attempt": attempt, "failed_indexes": failed, "completed_indexes": done, "markers_present": sum(m is not None for m in markers),
+            "markers_expected": len(markers), "survivors": [{k: x[k] for k in keep if k in x} for x in rows][:6], "ts": state.now()}
+
+    def save(cur):
+        state.tstage(cur, stage["id"])["partial_canary"] = note
+        state.tev(cur, "canary %s ended with failed indexes [%s]; completed [%s]; %d of %d pods left a measurement. Fan-out stays blocked, "
+                  "the canary is re-measured" % (stage["id"], failed, done or "none", note["markers_present"], note["markers_expected"]))
+    state.task_txn(task["name"], save)
+    return note
 
 
 def write_sizing_record(uri, record):
@@ -646,7 +715,8 @@ def cmd_sizing_record(args):
         print(f"Stage {args.stage} has no sizing block")
         return 1
     _, canary = resolve_canary(task, stage["sizing"])
-    if not canary or canary["state"] != "done":
+    partial = bool(canary and canary.get("state") != "done" and canary.get("partial_canary"))   # failed indexes, survivors measured
+    if not canary or (canary["state"] != "done" and not partial):
         print("HELD: the measuring Job has not finished")
         return 1
     markers = [read_s3_json(uri) for uri in canary.get("done_s3", [])]
@@ -658,6 +728,9 @@ def cmd_sizing_record(args):
     if args.dry_run:
         print(json.dumps(record, indent=1))
         return 0
+    if record.get("partial") or partial:
+        print(f"HELD: {partial_reason(record) or 'the canary ended with failed indexes'}; nothing written (use --dry-run to see the survivors)")
+        return 1
     ok, why = write_sizing_record(stage["sizing"]["record"], record)
     print("wrote " + stage["sizing"]["record"] if ok else "FAILED: " + why)
     return 0 if ok else 1
@@ -700,6 +773,9 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
     pod = doc["spec"]["template"]["spec"]
     count = max(doc["spec"].get("completions", 1), doc["spec"].get("parallelism", 1)) + extra_pods     # the whole shared-record group
     digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    why_partial = partial_reason(record)
+    if why_partial:
+        raise SizingHold(why_partial)
     if stage.get("sizing_stale") == digest and stage.get("sizing_oom_pending") != digest:
         raise SizingHold("the record is stale (fleet measurements or an OOM); run a fresh measuring Job")
     floor = max(.4, config.util_policy().get("lab_floor") or 0)

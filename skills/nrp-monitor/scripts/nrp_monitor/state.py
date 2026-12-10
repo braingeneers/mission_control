@@ -469,7 +469,11 @@ LAST_BLOCK = {}             # the raw text of the most recent admission refusal 
 BLOCK_RE = re.compile(r"utilization (is )?too low|exceeded quota|forbidden:.*quota|denied the request.*utiliz", re.I)
 
 TRANSIENT_RE = re.compile(r"ConnectionError|EndpointConnectionError|ReadTimeout|timed out|Temporary failure in name resolution|"
-                          r"SlowDown|503 Service|Connection reset|BrokenPipe|Name or service not known|urlopen error", re.I)
+                          r"SlowDown|503 Service|Connection reset|BrokenPipe|Name or service not known|urlopen error|"
+                          r"ConnectionResetError|IncompleteRead|RemoteDisconnected|ResponseStreamingError|"
+                          # in-cluster S3 / TLS read errors that clear on a retry (certificate and hostname failures are not listed)
+                          r"DECRYPTION_FAILED_OR_BAD_RECORD_MAC|BAD_RECORD_MAC|UNEXPECTED_EOF_WHILE_READING|"
+                          r"EOF occurred in violation of protocol", re.I)
 
 EXC_RE = re.compile(r"^\s*([A-Za-z_][\w.]*(Error|Exception|Interrupt))(:.*)?$")
 

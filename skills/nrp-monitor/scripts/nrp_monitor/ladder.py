@@ -1,6 +1,7 @@
 """The task failure ladder: failure records, the guards and tiers of handle_failure (as data), the deputy and the coordinator."""
 import argparse
 import collections
+import json
 import re
 import types
 
@@ -287,6 +288,10 @@ def observe_task(n, jobs):
             continue
         sid, info = s["id"], jobs.get(s["job"])
         from . import sizing_health
+        if info and info["state"] != "ok":
+            from . import pod_evidence as _m_pod_evidence
+            if _m_pod_evidence.observe(t, s):                         # pods vanish with their exit codes: keep what this listing shows
+                s = _m_state.tstage(_m_state.task_load(n), sid)
         if s.get("sizing_applied") and info and info["state"] != "pending":
             try:
                 sizing_health.collect_fleet(t, s, include_failed=info["state"] == "FAILED")
@@ -336,6 +341,13 @@ def observe_task(n, jobs):
             sizing_health.event("completed", pods=info.get("succeeded") or 1)
             _m_state.PASS["stage_done"] = _m_state.PASS.get("stage_done", 0) + 1
         elif info["state"] == "FAILED":
+            if s.get("sizing_canary"):                                # failed index(es): keep the survivors' measurements in the stage
+                try:
+                    from . import sizing as _m_sizing
+                    job = json.loads(_m_cluster.kubectl("-n", ns, "get", "job", s["job"], "-o", "json").stdout or "{}")
+                    _m_sizing.note_partial_canary(t, s, job)
+                except Exception as exc:
+                    _m_state.log("task %s/%s: partial canary note failed: %s: %s" % (n, sid, type(exc).__name__, str(exc)[:150]))
             p, logtxt = _m_stage_jobs.save_task_logs(t, s, "Job failed")
             cls, sig, detail = _m_task_pass_.classify(t, s, logtxt)
             if str(sig).startswith("oom@"):

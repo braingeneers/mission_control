@@ -171,7 +171,9 @@ One script measures, one record carries the result, and the monitor applies it. 
   all compute. A GPU stage still needs both `download` and `upload` (zero when absent), or must be a small GPU stage (below).
   The helper samples every 2.5 s and prints one `NRP_SIZING {...}` line (anon+shmem peak, lowest post-ramp 10-minute mean,
   `memory.peak`, file cache, `workingset_refault_file`, `memory.events`, mean CPU cores, GPU %, items, items/min, phase durations)
-  and adds the row to the success marker. Pin images by digest and set `NRP_CODE_SHA256`.
+  and adds the row to the success marker. Pin images by digest and set `NRP_CODE_SHA256`. Write the canary as an Indexed Job with
+  `backoffLimit: 0`; the monitor submits it with `backoffLimitPerIndex: 0` so one failed pod does not delete its siblings' measurements.
+  A canary with any failed index never gates a fan-out (all three roles must be measured); it is re-run whole.
 - **Short batches.** When a production pod's batch ends before warm-up plus 10 minutes, the canary does the same: if its batch ends
   first, the row carries the whole-run mean after warm-up (`--ramp-seconds` is the warm-up; at least 60 s must remain after it)
   instead of the lowest 10-minute mean, marked `short_run: true` with its `items`. Declare `sizing.items_per_pod` on the production
