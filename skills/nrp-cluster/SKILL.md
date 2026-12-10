@@ -189,14 +189,15 @@ One script measures, one record carries the result, and the monitor applies it. 
 - **Formula (applied by the monitor).** `limit = max(1.15 x P, P + 300 MiB)`, P = the largest anon+shmem peak in the record;
   `request = limit / 1.2`, rounded so limit/request <= 1.2; from 100 pods/Jobs request = limit. CPU request = measured mean cores
   (minimum 0.1), limit <= 1.2 x request. Every container, init containers included, sets ephemeral-storage request and limit.
-  A recorded OOM limit stays a minimum unless a successful measurement at a lower size on the same stage, with a new commit or image,
-  supersedes it.
+  A recorded OOM limit stays a minimum, strictly above the limit that was killed (x 1.3), unless a successful measurement at a lower size on the same
+  stage, with a new commit or image, supersedes it. An OOM on a record-sized stage allows one raised retry, then the record is stale and the next
+  submit needs a fresh measuring Job.
 - **Verdict.** From the record's lowest post-ramp 10-minute mean against the actual request: under 20% is NRP-infeasible (peak/mean
   above about 4.5 to 5), under 40% is lab-infeasible (peak/mean above about 2.6; about 2.2 from 100 pods). Both mean redesign before
   fan-out: remove the transient, stream, put several items in one pod, or tier the inputs. There is no "run anyway"; nobody can waive it.
 - **Gate and waves.** The monitor refuses a fan-out without a passing record, and holds submits when the account has two NRP-band
   offenders, too many lab-only offenders (more than max(10% of running pods, 5)), unfinished Jobs at the 400 cap, missing ledger data,
-  or three non-exempt pods already ramping. The first wave is at most 10 pods with at most 3 non-exempt pods ramping account-wide;
+  or three non-exempt pods already ramping (Running pods inside their ramp window: the measured time to NRP's band, 5-15 minutes; over 15 the gate refuses). The first wave is at most 10 pods with at most 3 non-exempt pods ramping account-wide;
   the monitor raises parallelism in staggered sub-waves after the first wave has been measured and the account is clean.
   Exempt pods (at most 1 CPU and 2,000,000,000 bytes) count toward the lab cap but are never stopped for CPU/memory bands.
 - **GPU stages.** The record must show download and upload phases of at most 5 minutes or 10% of runtime. Otherwise the gate refuses;

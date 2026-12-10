@@ -142,11 +142,13 @@ def test_recorded_oom_limits_stay_a_minimum_until_a_lower_measured_run_supersede
     stage = {'id': 'full', 'oom_sizing': {'worker': {'limit_bytes': 8 * GIB, 'identity': dict(IDENT, commit='d' * 64)}}}
     low = [sample(memory_limit_bytes=2 * GIB)]
     assert sz.oom_floor({}, stage, 'worker', IDENT, low, single=True) == 0                     # new commit, lower good run
-    assert sz.oom_floor({}, stage, 'worker', dict(IDENT, commit='d' * 64), low, single=True) == 8 * GIB   # same commit
-    assert sz.oom_floor({}, stage, 'worker', IDENT, [sample(memory_limit_bytes=9 * GIB)], single=True) == 8 * GIB
-    assert sz.oom_floor({}, stage, 'worker', IDENT, low, single=False) == 8 * GIB              # unattributed: stays
+    eight, twelve = math.ceil(8 * GIB * 1.3), math.ceil(12 * GIB * 1.3)       # strictly above the limit that was killed
+    assert sz.oom_floor({}, stage, 'worker', dict(IDENT, commit='d' * 64), low, single=True) == eight   # same commit
+    assert sz.oom_floor({}, stage, 'worker', IDENT, [sample(memory_limit_bytes=9 * GIB)], single=True) == eight
+    assert sz.oom_floor({}, stage, 'worker', IDENT, low, single=False) == eight                # unattributed: stays
     task_ = {'attempts': [{'stage': 'full', 'sig': 'oom@12Gi'}]}
-    assert sz.oom_floor(task_, {'id': 'full'}, 'worker', IDENT, low, single=True) == 12 * GIB
+    assert sz.oom_floor(task_, {'id': 'full'}, 'worker', IDENT, low, single=True) == twelve
+    assert sz.oom_floor({}, {'id': 'full'}, 'worker', IDENT, low, single=True) == 0
 
 
 # ---- D6 exemption and D3 ledger caps ----------------------------------------------------------------------------
@@ -322,11 +324,11 @@ def test_fanout_without_a_record_is_refused_and_a_single_pod_is_not(sz, monitor)
 
 def test_the_gate_spares_tasks_registered_before_the_rollout(sz, monitor):
     t = task(monitor)                                                          # created=1
-    with patch.object(sz, 'config_gate_since', return_value=100):
+    with patch.object(sz, 'config_gate_since', return_value=100), patch.object(sz, 'grandfather_until', return_value=4e9):
         out = sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50, env=False), ledger())
     assert out == {'sizing': None, 'wave': None}                              # registered before the rollout: as registered
     with pytest.raises(sz.SizingHold, match='two NRP'):                       # but the account caps still apply
-        with patch.object(sz, 'config_gate_since', return_value=100):
+        with patch.object(sz, 'config_gate_since', return_value=100), patch.object(sz, 'grandfather_until', return_value=4e9):
             sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50, env=False), ledger(nrp=[{'pod': 'a'}, {'pod': 'b'}]))
     with patch.object(sz, 'config_gate_since', return_value=0.5), pytest.raises(sz.SizingHold):
         sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50), ledger())
@@ -339,7 +341,7 @@ def test_a_valid_record_flows_through_prepare_submission_with_waves(sz, monitor)
     with patch.object(sz, 'read_sizing_record', return_value=good_record()):
         out = sz.prepare_submission(t, stage, doc, ledger())
     assert out['sizing']['verdict'] == 'pass'
-    assert doc['spec']['parallelism'] == 3 and out['wave'] == {'requested': 40, 'current': 3, 'stepped': 0, 'exempt': False}
+    assert doc['spec']['parallelism'] == 3 and out['wave'] == {'requested': 40, 'current': 3, 'stepped': 0, 'exempt': False, 'ramp': 900}
     with patch.object(sz, 'read_sizing_record', return_value=good_record()), \
             pytest.raises(sz.SizingHold, match='two NRP'):
         sz.prepare_submission(t, stage, prod_doc(parallelism=40), ledger(nrp=[{'pod': 'a'}, {'pod': 'b'}]))
@@ -451,16 +453,6 @@ def scheduled(monitor, name='sample'):
     monitor.task_txn(name, lambda v: v['stages'][0].update(
         state='running', nrp_stop_observation={'deadline': 500.0, 'pod': 'p1', 'line': NRP_LINE.format('p1')}))
     return t
-
-
-def test_a_scheduled_nrp_stop_keeps_its_deadline_through_a_metrics_outage(monitor):
-    util, state, cluster = mod(monitor, 'util'), mod(monitor, 'state'), mod(monitor, 'cluster')
-    scheduled(monitor)
-    acted = []
-    with patch.object(state, 'now', return_value=1000.0), patch.object(cluster, 'namespace_offenders', side_effect=RuntimeError('down')), \
-            patch.object(util, 'utilization_band_action', lambda *a, **k: acted.append((a, k))):
-        util.due_nrp_stops()
-    assert acted and acted[0][1] == {'scheduled': True}
 
 
 def test_a_scheduled_stop_is_released_when_the_pod_is_back_in_band_and_never_early(monitor):
@@ -709,7 +701,7 @@ def test_the_submit_path_lets_a_grandfathered_fanout_through_unchanged(monitor):
     with Blocked(monitor) as b:
         b.blocked = False
         Path(b.t['stages'][0]['manifest']).write_text(json.dumps(prod_doc(parallelism=20, env=False)))
-        with patch.object(sizing, 'account_ledger', return_value=ledger()), patch.object(sizing, 'config_gate_since', return_value=100):
+        with patch.object(sizing, 'account_ledger', return_value=ledger()), patch.object(sizing, 'config_gate_since', return_value=100), patch.object(sizing, 'grandfather_until', return_value=4e9):
             ok, msg = b.submit()
     assert ok and b.applies == 1
     stage = b.t['stages'][0]
@@ -782,3 +774,353 @@ def test_policy_fetch_identifies_as_a_generic_monitor_because_nrp_ai_refuses_the
     with patch.object(sh.urllib.request, 'urlopen', lambda req, timeout: seen.append(req) or Response()):
         sh.fetch('https://example.invalid/x')
     assert seen[0].get_header('User-agent') == 'nrp-monitor-policy-check/1.0'
+
+
+# =====================================================================================================================
+# Review fixes: OOM floor/stale, breaker events and clearing, Running-only ramping, flag reset, outage stops,
+# per-stage ramp window, grandfather expiry
+# =====================================================================================================================
+
+FAR = 4e9
+
+
+def test_the_oom_floor_applies_through_the_record_so_a_resized_retry_is_strictly_above_the_killed_limit(sz):
+    stage = dict(stage_(), oom_sizing={'worker': {'limit_bytes': 3600 * MIB, 'identity': IDENT}})
+    doc = prod_doc()
+    sz.apply_sizing_record({}, stage, doc, good_record(), 21)                  # peak 3 GiB: the formula alone gives 3533Mi
+    limit = doc['spec']['template']['spec']['containers'][0]['resources']['limits']['memory']
+    assert int(limit[:-2]) * MIB >= math.ceil(3600 * MIB * 1.3) > 3600 * MIB
+    unfloored = prod_doc()
+    sz.apply_sizing_record({}, stage_(), unfloored, good_record(), 21)
+    assert unfloored['spec']['template']['spec']['containers'][0]['resources']['limits']['memory'] == '3533Mi'
+
+
+def test_an_oom_on_a_record_sized_stage_allows_one_raised_retry_then_the_record_is_stale(monitor, sz):
+    from test_blocked_submit import Blocked
+    sizing = sz
+    with Blocked(monitor) as b:
+        b.blocked = False
+        manifest = Path(b.t['stages'][0]['manifest'])
+        manifest.write_text(json.dumps(prod_doc(parallelism=20)))
+        gate = (patch.object(sizing, 'config_gate_since', return_value=0.5), patch.object(sizing, 'grandfather_until', return_value=FAR),
+                patch.object(sizing, 'read_sizing_record', return_value=good_record()), patch.object(sizing, 'account_ledger', return_value=ledger()))
+        for g in gate:
+            g.start()
+        try:
+            ok, _ = b.submit()
+            assert ok
+            applied = b.t['stages'][0]['sizing_applied']
+            assert 'sizing_stale' not in b.t['stages'][0]
+            limit = applied['resources']['worker']['limits']['memory']
+            monitor.task_txn(b.name, lambda v: v.update(failure=None, status='running'))
+            monitor.task_fail(b.name, 'a', 'resources', 'oom@' + limit, 'OOMKilled')
+            stage = b.t['stages'][0]
+            assert stage['sizing_oom_pending'] == applied['record']
+            assert stage['oom_sizing']['worker']['limit_bytes'] == monitor.mem_bytes(limit)
+            monitor.task_txn(b.name, lambda v: v.update(failure=None, status='running') or v['stages'][0].update(state='pending'))
+            ok, _ = b.submit()                                              # the raised retry goes out once
+            assert ok
+            stage = b.t['stages'][0]
+            assert stage['sizing_stale'] == applied['record'] and 'sizing_oom_pending' not in stage
+            new_limit = stage['sizing_applied']['resources']['worker']['limits']['memory']
+            assert monitor.mem_bytes(new_limit) > monitor.mem_bytes(limit)
+            with pytest.raises(sz.SizingHold, match='stale'):               # the next submit must re-measure
+                sz.prepare_submission(b.t, b.t['stages'][0], prod_doc(parallelism=20), ledger())
+            monitor.task_txn(b.name, lambda v: v.update(failure=None, status='running'))
+            monitor.task_fail(b.name, 'a', 'resources', 'oom@' + new_limit, 'OOMKilled')
+            assert 'sizing_oom_pending' not in b.t['stages'][0]              # a second OOM never earns another free retry
+        finally:
+            for g in gate:
+                g.stop()
+
+
+# ---- D8 breaker inputs and clearing ------------------------------------------------------------------------------
+
+def events(monitor):
+    return [r['kind'] for r in mod(monitor, 'sizing_health').recent(10**7)]
+
+
+def test_inline_nrp_stop_emits_a_stop_event_and_a_reflag_emits_once(monitor):
+    util, state = mod(monitor, 'util'), mod(monitor, 'state')
+    t = task(monitor)
+    monitor.task_txn(t['name'], lambda v: v['stages'][0].update(state='running', nrp_flag_since=1.0, sizing_replacement='sample/a/3'))
+    line = NRP_LINE.format('p1')
+    with patch.object(mod(monitor, 'stage_jobs'), 'delete_stage_job', lambda *a, **k: SimpleNamespace(returncode=0, stderr='')), \
+            patch.object(mod(monitor, 'cluster'), 'namespace_offenders', return_value=[]), \
+            patch.object(mod(monitor, 'ladder'), 'to_coordinator'), patch.object(mod(monitor, 'notify'), 'push'), \
+            patch.object(mod(monitor, 'sizing'), 'account_ledger', return_value=ledger()):
+        util.utilization_band_action('sample', 'a', 'p1', line)
+        util.utilization_band_action('sample', 'a', 'p1', line)
+    kinds = events(monitor)
+    assert kinds.count('stop') >= 1 and kinds.count('reflag') == 1
+
+
+def test_a_restarted_stage_that_is_flagged_again_trips_the_breaker_through_the_real_reflag_event(monitor):
+    sh = mod(monitor, 'sizing_health')
+    for i in range(4):
+        sh.event('restart', replacement=f'r{i}', noop=False)
+    sh.check_breaker()
+    assert not sh.breaker_active()
+    sh.event('reflag', replacement='r0')
+    sh.event('reflag', replacement='r1')
+    with patch.object(sh.notify, 'push'):
+        sh.check_breaker()
+    assert sh.breaker_active()
+    assert 'circuit breaker' in Path(mod(monitor, 'state').DIGEST).read_text()
+
+
+def test_the_breaker_clears_itself_after_24h_without_a_trigger_and_by_command(monitor, capsys):
+    sh, state = mod(monitor, 'sizing_health'), mod(monitor, 'state')
+    clock = [1.8e9]
+    with patch.object(state, 'now', lambda: clock[0]), patch.object(sh.notify, 'push'):
+        for i in range(11):
+            sh.event('restart', replacement=f'r{i}')
+        sh.check_breaker()
+        assert sh.breaker_active()
+        clock[0] += 3 * 3600
+        sh.check_breaker()
+        assert sh.breaker_active()                                           # not yet 24 h
+        clock[0] += 22 * 3600
+        sh.check_breaker()
+        assert not sh.breaker_active()                                       # events are older than an hour: no trigger
+        clock[0] += 60
+        assert 'cleared (24 h with no trigger condition)' in Path(state.DIGEST).read_text()
+        for i in range(11):
+            sh.event('restart', replacement=f's{i}')
+        sh.check_breaker()
+        assert sh.breaker_active()
+        assert sh.cmd_sizing_breaker(SimpleNamespace(action='status')) == 0 and 'ACTIVE' in capsys.readouterr().out
+        assert sh.cmd_sizing_breaker(SimpleNamespace(action='clear')) == 0
+        assert not sh.breaker_active()
+        sh.check_breaker()
+        assert not sh.breaker_active()                                       # the old events do not re-trip it at once
+    assert 'cleared by the owner' in Path(state.DIGEST).read_text()
+
+
+def test_a_legacy_fanout_is_counted_for_the_record_share(monitor):
+    from test_blocked_submit import Blocked
+    sizing = mod(monitor, 'sizing')
+    with Blocked(monitor) as b:
+        b.blocked = False
+        Path(b.t['stages'][0]['manifest']).write_text(json.dumps(prod_doc(parallelism=20, env=False)))
+        with patch.object(sizing, 'account_ledger', return_value=ledger()), patch.object(sizing, 'config_gate_since', return_value=100), \
+                patch.object(sizing, 'grandfather_until', return_value=FAR):
+            assert b.submit()[0]
+    assert 'fanout-legacy' in events(monitor)
+
+
+# ---- C4 waves: Running-only ramping, timeout, per-namespace ledgers ----------------------------------------------
+
+def test_pending_pods_are_not_ramping_and_each_pod_uses_its_stage_ramp_window(monitor, sz):
+    uc = load_util_check()
+    uc.USER = 'me'
+    items = [k8s_job('j1', 'me'), k8s_pod('pend', 'me', 'j1', phase='Pending', started='2999-01-01T00:00:00Z'),
+             k8s_pod('run', 'me', 'j1', started='2999-01-01T00:00:00Z')]
+    with patch.object(uc, 'q', lambda argv: json.dumps({'items': items})), patch.object(uc, 'metrics', lambda *a: {}):
+        snap = uc.account_snapshot('braingeneers')
+    assert [p['pod'] for p in snap['ramping']] == ['run'] and snap['starting'] == 1
+
+
+def test_the_monitor_counts_ramping_pods_against_the_stage_window(monitor, sz):
+    t = task(monitor)
+    monitor.task_txn(t['name'], lambda v: v['stages'][0].update(state='running', sizing_applied={'record': 'r', 'ramp_seconds': 300}))
+    snap = {'running': 3, 'pods': 3, 'jobs': 1, 'starting': 3, 'nrp': [], 'lab': [], 'missing': 0, 'measured': 0,
+            'ramping': [{'pod': 'a', 'job': 'work-17', 'age': 200}, {'pod': 'b', 'job': 'work-17', 'age': 400},
+                        {'pod': 'c', 'job': 'other', 'age': 400}]}
+    state = mod(monitor, 'state')
+    state.USER_ANN = 'me'
+    with patch('subprocess.run', lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(snap), stderr='')):
+        out = sz.account_ledger('test', fresh=True)
+    assert out['starting'] == 2                    # 'b' is past its 5-minute window; 'c' has no record: 15 min
+
+
+def test_a_wave_that_waited_thirty_minutes_opens_anyway_unless_the_account_is_at_the_offender_cap(sz):
+    stuck = {'requested': 40, 'current': 3, 'stepped': 1000, 'exempt': False}
+    busy = ledger(starting=3)
+    assert sz.next_wave(stuck, busy, False, 1000 + 1500) is None
+    assert sz.next_wave(stuck, busy, False, 1000 + 1800) == 6
+    assert sz.next_wave(stuck, ledger(starting=3, nrp=[{'pod': 'a'}, {'pod': 'b'}]), False, 1000 + 3600) is None
+    assert sz.next_wave(stuck, ledger(starting=3, missing=1), False, 1000 + 3600) is None
+    full = {'requested': 400, 'current': 10, 'stepped': 1000, 'exempt': False}
+    assert sz.next_wave(full, ledger(lab=['p'] * 60, starting=2), False, 1000 + 1000) is None
+    assert sz.next_wave(full, ledger(lab=['p'] * 60, starting=2), False, 1000 + 1800) == 11      # lab cap does not hold a timed-out wave
+    assert sz.next_wave(dict(full, ramp=300), ledger(), False, 1000 + 400) == 13                  # a 5-minute ramp opens sooner
+
+
+def test_advance_waves_reads_each_namespace_ledger_separately(monitor, sz):
+    for name, ns in (('t1', 'ns1'), ('t2', 'ns2')):
+        t = task(monitor, name)
+        monitor.task_txn(name, lambda v, ns=ns: (v.update(namespace=ns), v['stages'][0].update(
+            state='running', job='job-' + ns, wave={'requested': 40, 'current': 3, 'stepped': 0, 'exempt': False})))
+    asked, patched = [], []
+    def ledger_for(ns, fresh=False):
+        asked.append(ns)
+        return ledger(starting=0 if ns == 'ns1' else 3)
+    kube = lambda *a, **k: patched.append(a[1]) or SimpleNamespace(returncode=0, stdout='', stderr='')
+    with patch.object(sz, 'account_ledger', ledger_for), patch.object(mod(monitor, 'cluster'), 'kubectl', kube), \
+            patch.object(mod(monitor, 'state'), 'now', return_value=1000.0):
+        sz.advance_waves(SimpleNamespace(dry_run=False), None)
+    assert sorted(asked) == ['ns1', 'ns2'] and patched == ['ns1']           # ns2's busy ledger did not hold ns1, nor vice versa
+
+
+# ---- D4 flag clock reset, D7 outage stops ------------------------------------------------------------------------
+
+def test_a_successful_read_with_the_pod_in_band_resets_the_flag_clock_and_the_scheduled_stop(monitor):
+    util = mod(monitor, 'util')
+    t = task(monitor)
+    monitor.task_txn(t['name'], lambda v: v['stages'][0].update(
+        state='running', nrp_flag_since=5.0, nrp_stop_observation={'deadline': 9.0, 'pod': 'p1', 'line': 'x'}))
+    util.reset_recovered({'p1': 'work-17'}, {'p1'})                          # still flagged: nothing changes
+    assert monitor.task_load(t['name'])['stages'][0]['nrp_flag_since'] == 5.0
+    util.reset_recovered({'p1': 'work-17'}, set())
+    stage = monitor.task_load(t['name'])['stages'][0]
+    assert 'nrp_flag_since' not in stage and 'nrp_stop_observation' not in stage
+
+
+def test_a_reflag_after_recovery_starts_a_new_grace_period_instead_of_stopping_at_once(monitor):
+    util, state = mod(monitor, 'util'), mod(monitor, 'state')
+    t = task(monitor)
+    monitor.task_txn(t['name'], lambda v: v['stages'][0].update(state='running', nrp_flag_since=1.0))   # flagged hours ago
+    stopped = []
+    util.reset_recovered({'p1': 'work-17'}, set())
+    with patch.object(mod(monitor, 'stage_jobs'), 'delete_stage_job', lambda *a, **k: stopped.append(a) or SimpleNamespace(returncode=0, stderr='')), \
+            patch.object(mod(monitor, 'cluster'), 'namespace_offenders', return_value=[]), \
+            patch.object(mod(monitor, 'ladder'), 'to_coordinator'), patch.object(mod(monitor, 'notify'), 'push'), \
+            patch.object(mod(monitor, 'sizing'), 'account_ledger', return_value=ledger()), patch.object(util, '_shadow_utilization'), \
+            patch.object(util, 'task_pod_flag'), patch.object(state, 'now', return_value=1.0e9):
+        monitor.task_txn(t['name'], lambda v: v['stages'][0].update(nrp_ramp_up_logged=['p1']))
+        with patch.object(mod(monitor, 'sizing'), 'memory_low_evidence', side_effect=RuntimeError('past the stop decision')), \
+                pytest.raises(RuntimeError, match='past the stop decision'):
+            util.utilization_band_action('sample', 'a', 'p1', NRP_LINE.format('p1'))
+    assert not stopped
+    assert monitor.task_load(t['name'])['stages'][0]['nrp_flag_since'] == 1.0e9
+
+
+def outage(monitor, deadline=500.0):
+    util, state, cluster = mod(monitor, 'util'), mod(monitor, 'state'), mod(monitor, 'cluster')
+    scheduled(monitor)
+    monitor.task_txn('sample', lambda v: v['stages'][0]['nrp_stop_observation'].update(deadline=deadline))
+    acted = []
+    return util, state, cluster, acted, patch.object(util, 'utilization_band_action', lambda *a, **k: acted.append((a, k)))
+
+
+def test_during_a_metrics_outage_the_stop_waits_thirty_minutes_then_needs_a_running_pod(monitor):
+    util, state, cluster, acted, stop = outage(monitor)
+    down = patch.object(cluster, 'namespace_offenders', side_effect=RuntimeError('down'))
+    with stop, down:
+        with patch.object(state, 'now', return_value=700.0), patch.object(util, 'pod_running', return_value=True):
+            util.due_nrp_stops()                                              # 200 s past the deadline: keep waiting
+        assert not acted
+        with patch.object(state, 'now', return_value=500.0 + 1800), patch.object(util, 'pod_running', return_value=None):
+            util.due_nrp_stops()                                              # no read at all: never delete on missing data
+        assert not acted and monitor.task_load('sample')['stages'][0]['nrp_stop_observation']
+        with patch.object(state, 'now', return_value=500.0 + 1800), patch.object(util, 'pod_running', return_value=True):
+            util.due_nrp_stops()
+        assert len(acted) == 1 and acted[0][1] == {'scheduled': True}
+    util, state, cluster, acted, stop = outage(monitor)
+    with stop, down, patch.object(state, 'now', return_value=500.0 + 1800), patch.object(util, 'pod_running', return_value=False):
+        util.due_nrp_stops()                                                  # finished meanwhile: released
+    assert not acted and not monitor.task_load('sample')['stages'][0].get('nrp_stop_observation')
+
+
+def test_a_working_read_decides_at_the_deadline(monitor):
+    util, state, cluster, acted, stop = outage(monitor)
+    still = [{'pod': 'p1', 'line': NRP_LINE.format('p1') + ' fresh'}]
+    with stop, patch.object(state, 'now', return_value=600.0), patch.object(cluster, 'namespace_offenders', return_value=still):
+        util.due_nrp_stops()
+    assert len(acted) == 1 and acted[0][0][3].endswith('fresh')              # stopped on the fresh line, no 30-minute wait
+
+
+def test_pod_running_distinguishes_running_gone_and_unreadable(monitor):
+    util, cluster = mod(monitor, 'util'), mod(monitor, 'cluster')
+    answer = lambda rc, out='', err='': (lambda *a, **k: SimpleNamespace(returncode=rc, stdout=out, stderr=err))
+    with patch.object(cluster, 'kubectl', answer(0, json.dumps({'status': {'phase': 'Running'}, 'metadata': {}}))):
+        assert util.pod_running('ns', 'p') is True
+    with patch.object(cluster, 'kubectl', answer(0, json.dumps({'status': {'phase': 'Succeeded'}, 'metadata': {}}))):
+        assert util.pod_running('ns', 'p') is False
+    with patch.object(cluster, 'kubectl', answer(1, '', 'Error from server (NotFound)')):
+        assert util.pod_running('ns', 'p') is False
+    with patch.object(cluster, 'kubectl', answer(1, '', 'connection refused')):
+        assert util.pod_running('ns', 'p') is None
+
+
+# ---- per-stage ramp window from the record -----------------------------------------------------------------------
+
+def with_band(record, seconds):
+    for row in record['samples']:
+        row['time_to_band_seconds'] = seconds
+    return record
+
+
+@pytest.mark.parametrize('seconds,expected', [(60, 300), (420, 420), (900, 900), (None, 900)])
+def test_ramp_window_is_the_measured_time_to_band_between_five_and_fifteen_minutes(sz, seconds, expected):
+    rec = good_record()
+    if seconds is not None:
+        with_band(rec, seconds)
+    out = sz.apply_sizing_record({}, stage_(), prod_doc(), rec, 21)
+    assert out['ramp_seconds'] == expected
+    assert sz.stage_ramp({'sizing_applied': out}) == expected
+    assert sz.stage_ramp({}) == 900
+
+
+def test_a_record_that_takes_longer_than_fifteen_minutes_to_reach_the_band_is_refused(sz):
+    with pytest.raises(sz.SizingHold, match='ramp window'):
+        sz.apply_sizing_record({}, stage_(), prod_doc(), with_band(good_record(), 901), 21)
+    assert sz.ramp_window(None) == 900 and sz.ramp_window(float('nan')) == 900
+
+
+def test_the_wave_carries_the_stage_ramp_from_the_record(sz, monitor):
+    t = task(monitor)
+    with patch.object(sz, 'read_sizing_record', return_value=with_band(good_record(), 360)):
+        out = sz.prepare_submission(t, stage_(), prod_doc(parallelism=40), ledger())
+    assert out['wave']['ramp'] == 360 and out['sizing']['ramp_seconds'] == 360
+
+
+def test_the_sampler_measures_time_to_band_from_memory_and_cpu():
+    mp = load_memory_peak()
+    peak = 4 * GIB                                                              # band = 20% of 1.15 x 4 GiB / 1.2
+    band = .2 * max(1.15 * peak, peak + 300 * MIB) / 1.2
+    series = [(t, (0 if t < 120 else peak), int(t * 1e6 * (0.05 if t < 200 else 2.0))) for t in range(0, 600, 5)]
+    at = mp.time_to_band(series, peak, 2.0)
+    assert 200 <= at <= 220                                                     # CPU is the slower of the two
+    assert mp.time_to_band([(0, 1, 0), (10, 1, 0)], peak, 2.0) is None
+    assert mp.time_to_band([], peak, 1.0) is None and band > 0
+
+
+# ---- grandfather expiry ----------------------------------------------------------------------------------------------
+
+def test_the_grandfather_exemption_ends_on_the_configured_date(sz, monitor):
+    state = mod(monitor, 'state')
+    old = {'created': 1.0}
+    with patch.object(sz, 'config_gate_since', return_value=100):
+        assert sz.grandfather_until() == 1797465600                             # 2026-12-17 00:00 UTC, the default
+        with patch.object(state, 'now', return_value=1797465599.0):
+            assert not sz.gate_applies(old)
+        with patch.object(state, 'now', return_value=1797465600.0):
+            assert sz.gate_applies(old)
+        state.OWNER['sizing_grandfather_until'] = '2027-01-01'
+        assert sz.grandfather_until() == 1798761600
+        state.OWNER['sizing_grandfather_until'] = 'garbage'
+        assert sz.grandfather_until() == 0 and sz.gate_applies(old)           # an unreadable date ends the exemption
+        state.OWNER.pop('sizing_grandfather_until')
+
+
+def test_after_the_date_an_ungated_fanout_needs_a_record_but_nothing_running_is_touched(sz, monitor):
+    t = task(monitor)
+    state = mod(monitor, 'state')
+    with patch.object(sz, 'config_gate_since', return_value=100), patch.object(state, 'now', return_value=1797465600.0 + 5):
+        with pytest.raises(sz.SizingHold, match='measuring Job'):
+            sz.prepare_submission(t, {'id': 'full'}, prod_doc(parallelism=50), ledger())
+        assert sz.prepare_submission(t, {'id': 'one'}, prod_doc(parallelism=1), ledger()) == {'sizing': None, 'wave': None}
+
+
+def test_the_digest_says_how_many_tasks_are_still_grandfathered(monitor):
+    sh, sz_ = mod(monitor, 'sizing_health'), mod(monitor, 'sizing')
+    task(monitor, 'old-one')
+    monitor.task_txn('old-one', lambda v: v['stages'][0].update(state='pending'))
+    with patch.object(sz_, 'config_gate_since', return_value=100):
+        text = '\n'.join(sh.grandfather_lines())
+        assert '1 live task(s) are grandfathered' in text and 'old-one' in text and '2026-12-17' in text
+        monitor.task_txn('old-one', lambda v: v['stages'][0].update(state='done'))
+        assert 'No live task is grandfathered' in '\n'.join(sh.grandfather_lines())
+    assert sh.grandfather_lines() == []                                        # no gate configured: nothing to report

@@ -80,8 +80,8 @@ Use `nrp-monitor task resize NAME [--stage S] [--cpu X] [--mem Y]` or
 Replacement saves diagnostics, deletes the registered Job and queues submission for the next pass;
 it cancels stale queued wakes and uses no failure/retry/owner notice. Terminal tasks are refused.
 Memory sizing comes from a passing sizing record (program memory, anon + shmem), never from the Thanos working set or `memory.peak`;
-see Sizing below. Recorded OOM limits remain a minimum unless a successful lower-size measurement on the same stage (new commit or
-image) supersedes them.
+see Sizing below. A recorded OOM limit is a minimum strictly above the killed limit (killed limit x the Tier 0 factor 1.3) unless a successful lower-size measurement on the same stage (new commit or
+image) supersedes it. An OOM on a record-sized stage allows one raised retry; the record is then stale and the next submit needs a fresh measuring Job.
 
 ## Sizing and the lab 40% floor
 
@@ -90,7 +90,8 @@ anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs), CPU request
 applies the record (`stage.sizing_applied`), locks the size (`coordinator_sized`) and refuses a fan-out without a passing record
 (`SIZING HOLD`, one `sizing-hold` digest row; the stage stays pending, nothing is deleted). `nrp-monitor task sizing-gate NAME STAGE`
 shows the decision without changing state. Tasks registered before the `sizing_gate_since` key (epoch seconds, `config.json`) are exempt from the record
-requirement (the ledger caps still apply).
+requirement (the ledger caps still apply) until `sizing_grandfather_until` (`config.json`, `YYYY-MM-DD`, default 2026-12-17). After that date any new
+submit of a fan-out needs a record; running Jobs are never touched. The digest's "Sizing gate" section says how many tasks are still grandfathered.
 
 Rules for a running pod under the lab floor (CPU/memory only, never the GPU floor): under 40% for more than 30 minutes after ramp-up,
 one automatic restart at the record size per stage per commit when the stage is resumable; if fewer than 30 minutes remain, let it
@@ -100,7 +101,10 @@ nothing restarts to the same size. GPU pods have no let-it-finish exception.
 
 Exempt pods (at most 1 CPU and 2,000,000,000 bytes, re-tested after every resize, GPU pods never) count toward the lab cap but are
 never stopped for CPU/memory bands. Missing data never creates a new deletion; an already scheduled NRP stop keeps its deadline
-(a pod seen back in band is released); fan-outs are blocked.
+(a pod seen back in band is released); fan-outs are blocked. At a scheduled stop's deadline a successful read decides (still out of band: stop;
+in band, finished or gone: release). If metrics stay down the deadline is kept and re-checked every pass, and the stop happens only once a read works or
+30 minutes past the deadline when a pod read shows it still Running; no read at all never deletes. A successful read with the pod in band also resets the
+flag clock, so a later re-flag starts a fresh grace period.
 
 Both judge and fixer still receive per-pod peaks and ages, request and limit, OOM history and the record verdict; the judge must cite
 the numbers, cannot edit files and cannot run state-changing task commands. The fixer alone edits manifests, resubmits or splits inputs.
@@ -111,9 +115,15 @@ the numbers, cannot edit files and cannot run state-changing task commands. The 
   `nrp.ai/username`, including unannotated `workflows-*`/`nf-*` pods, plus unfinished Jobs and non-exempt pods in ramp-up. Two NRP-band
   offenders block all new submits. More than max(10% of running pods, 5) lab-only offenders block new fan-outs (nothing is deleted).
   The job cap is `max_concurrent_jobs` (NRP's 400, shared default; submits stay staggered).
-- **Waves:** the first wave is at most 10 pods with at most 3 non-exempt pods ramping at once; `advance_waves` raises Job parallelism in
+- **Waves:** the first wave is at most 10 pods with at most 3 non-exempt pods ramping at once (Running pods younger than their stage's ramp window; Pending pods
+  do not count, as NRP's rules look at Running pods). The ramp window comes from the measuring Job's record (`time_to_band_seconds`: memory and CPU inside NRP's 20%
+  band), clamped to 5-15 minutes, 15 without a record; over 15 minutes the gate refuses (prestage, stream or redesign). `advance_waves` raises Job parallelism in staggered
+  sub-waves (`stage.wave` in `task.json`) once the first wave is past its window and the account has no offenders; a wave that has waited 30 minutes opens anyway while the
+  account's NRP offenders are under the cap (missing data still blocks). Ledgers are read per namespace.
   staggered sub-waves (`stage.wave` in `task.json`) once the first wave is measured and the account has no offenders.
-- **Circuit breaker:** if more than 30% of replacement stages in the last hour are re-flagged, or utilization deletions exceed
+- **Circuit breaker:** if more than 30% of replacement stages in the last hour are re-flagged (`reflag` events), or utilization deletions (`restart` plus `stop` events)
+  exceed `sizing_deletions_per_hour` (default 10), resize/restart actions go observe-only, a `sizing-breaker` digest row is written and Hunter gets one DM. It clears itself after
+  24 h with no trigger condition, or with `nrp-monitor sizing-breaker clear` (`status` shows it); each clear is a digest row. Safety stops stay active.
   `sizing_deletions_per_hour` (default 10), resize/restart actions go observe-only and Hunter gets one DM
   (`sizing-breaker.json` in the state dir; delete it to re-arm). Safety stops stay active.
 - **NRP drift (weekly):** hash of the policy page text and the Thanos `req.rules` memory expressions (`sizing-policy-drift.json`).
