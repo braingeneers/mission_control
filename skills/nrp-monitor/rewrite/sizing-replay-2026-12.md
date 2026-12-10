@@ -46,3 +46,12 @@ Keep **1.15× / +300 MiB** as the candidate margin. The archive cannot
 establish whether it increases OOMs. Measuring Jobs must supply paired
 program-memory observations before using the margin on production
 fan-outs. This replay does not certify a safe live cutover.
+
+## Rollout note (implementation, 2026-12-10)
+
+History has no anon/RSS peaks, so the predicted OOMs under the new formula are **unknown**, not zero. The margin stays at
+**1.15x / +300 MiB** (`SIZING_MARGIN_PERCENT` and `SIZING_MARGIN_MIB` in `sizing.py`; the 1.25x / +500 MiB fallback is one edit away).
+The safeguard is the measuring Job: every record carries a real anon+shmem peak for the heaviest inputs, and production pods
+re-emit `NRP_SIZING`, so a record goes stale (fleet p95 peak above 0.9 x limit) before a fan-out repeats. The weekly digest reports
+OOMs per 100 pods and OOMs at a just-set limit; if the latter is non-zero for two weeks, raise the margin and say so. The margin
+never exceeds 1.5x without the coordinator.

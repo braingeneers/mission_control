@@ -130,18 +130,17 @@ submitter.
 - [Known issues](references/known-issues.md): what is broken or unproven.
 - [v3 plan](references/v3-plan.md): agreed design (rename to nrp-monitor, tiered escalation, one coordinator chat in any harness, per-tier backends); partly built.
 
-## Smoke/profile sizing
+## Sizing, measuring Jobs and the fan-out gate
 
-The script never chooses or launches a full fan-out on its own after profiling. Profile 2–3 items expected to be heaviest by input size, unit count or duration, using the real
-configuration. Each profile must report its cgroup true memory peak with
-[nrp-cluster memory_peak.py](../nrp-cluster/references/memory_peak.py). Size memory from the maximum
-true peak (and any recorded OOM limit): ceil(need * 1.5) Gi. RSS is only a fallback diagnostic;
-without a cgroup peak, investigate before fan-out. This 50% headroom rule also applies to later memory LOW review. Mark stages `purpose: "smoke"` or `purpose: "profile"`
-(boolean `smoke`/`profile` also accepted). Registration refuses Job `spec.parallelism` or `spec.completions`
-above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs before registration;
-the script cannot infer the largest input. After a successful profile, the Tier 2 fixer or coordinator chat decides
-the full size within the plan's approved limits and explicitly registers it. Do not register speculative full fan-outs
-behind profile stages.
+The monitor never sizes from the working set. A fan-out needs a passing sizing record: register a measuring Job stage (`sizing_canary: true`,
+at most `smoke_max_jobs` pods: two heaviest inputs and one typical, wrapped with
+[nrp-cluster memory_peak.py](../nrp-cluster/references/memory_peak.py) `--sizing`), then the production stage with
+`sizing: {canary, record, input_tier, process_count}` and the canary in `after`. When the measuring Job is done run
+`nrp-monitor task sizing-record NAME STAGE`; preview with `nrp-monitor task sizing-gate NAME STAGE`. The submit path applies the
+record's sizes, opens a first wave of at most 10 pods and raises parallelism in staggered sub-waves, and holds (`SIZING HOLD`) when the
+record is missing, stale or infeasible, or when the account ledger says no. Mark profile/smoke stages `purpose: "smoke"` or `"profile"` as
+before (`smoke_max_jobs` still caps them). Details and the shadow-mode rules: [Utilization](references/utilization.md) and the nrp-cluster
+"Sizing" section.
 
 When the user has already specified per-tier backends/models, the agent applies them directly with
 `nrp-monitor setup --non-interactive --triage ... --fixer ...`; do not ask the user to run setup.

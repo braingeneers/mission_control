@@ -19,8 +19,7 @@ utilization/quota text, or any real submit refused that way, puts the account in
 state dir). While it lasts no task or chain submits anything (held submits show as `blocked`, `hold: red-alert`), and the
 log says so every pass. Once per alert the monitor maps each pod outside NRP's bands to the task whose stage Job owns it,
 wakes that task's coordinator chat (visible T3 turn where available), and pushes Hunter "NRP RED ALERT" with every pod no
-task owns (those are also listed in every woken chat). The wake demands action now: resize (request = ceil(Thanos
-whole-life working-set peak x 1.5), limit within 20%) or delete low pods; a pod that is not yours goes to its real
+task owns (those are also listed in every woken chat). The wake demands action now: resize from a passing sizing record or delete low pods; a pod that is not yours goes to its real
 owner by `t3 thread send` ("not mine" alone is not an answer). Only a passing dry-run clears the alert; held submits
 then go out. The 10-minute-mean checks stay, to name suspects and warn early.
 
@@ -30,11 +29,12 @@ Applied to a failed stage of an `auto` task before a fix agent is started. Each 
 (retry cap, class budget, GPU approval date, manifest rules); a rule that cannot decide, or whose resubmit is refused, leaves the
 manifest untouched and hands the failure to the ladder below. Tier 0 resubmits are recorded with `by tier0` in the task's attempts and show "(Tier 0 rule)" in `task show`.
 
-- **OOM**: prefer the maximum sampled working set since submit from NRP's Prometheus;
-  fall back to the saved `NRP_MEMORY_PEAK` cgroup reading only without working-set series. Memory becomes
-  `max(peak, OOM limit) x 1.3`, rounded up. Without a true peak, a sample below half the OOM limit
-  is unreliable: use twice that limit instead. With neither reading, leave sizing to the agents. The request keeps the limit within the shared
-  `limit_to_request_tolerance` (20%). Once per stage; above `tier0_mem_cap_gi` (config.json, default 128) or a second OOM goes to the agents.
+- **OOM**: the raise starts from the larger of the observed peak and the OOM limit (on a record-sized stage, the applied limit), times the bounded
+  Tier 0 factor, rounded up. Without a true peak, a sample below half the OOM limit is unreliable: use twice that limit instead. With neither
+  reading, leave sizing to the agents. The request keeps the limit within the shared `limit_to_request_tolerance` (20%). Once per stage; above
+  `tier0_mem_cap_gi` (config.json, default 128) or a second OOM goes to the agents. A raise on a record-sized stage must keep the record's
+  measured mean at or above 20% of the new request and needs ledger data; otherwise it is not applied and the failure escalates as spiky.
+  A new OOM limit is recorded as `oom_sizing` and stays a minimum until a successful lower-size measurement supersedes it.
 - **Known node fault** (pod status/conditions or the log tail of a single-pod Job show an Xid/uncorrectable ECC, no CUDA device,
   nvidia-container-cli, sandbox or volume-mount failure, NodeLost, ContainerStatusUnknown): the node is recorded in a shared fault list and the stage resubmitted with
   `kubernetes.io/hostname NotIn` node affinity. Every task submission uses the shared list;

@@ -40,7 +40,8 @@ About `small_pod_exempt`: NRP's policy page says only that its CPU and memory re
 minutes; kubectl only for pod state. Memory is judged both ways: NRP's own namespace recording rules use RSS (no file cache, so
 it reads lower than the working set) and its violation counter is not readable, so a pod is outside a memory band if either
 measure is (Hunter 2026-11-18: "error on the side of caution"). A flagged memory line shows both (`rss X.XGi N%`). The
-cost is an occasional extra resize or "spiky" wake for a cache-heavy job. One line per flagged pod plus a summary (it counts the account's violating pods only when the local rules ask for that).
+cost is an occasional extra resize or "spiky" wake for a cache-heavy job. Flagging is separate from sizing: sizes never come from the
+working set (see Sizing below). One line per flagged pod plus a summary (it counts the account's violating pods only when the local rules ask for that).
 
 Each flagged line ends `[tag] rule=R`: `gpu` (any GPU flag), `nrp` (a CPU or memory band that NRP counts as a violation)
 or `lab` (only the lab floor flagged it; NRP does not count it). The monitor reads that token (an older line without it is
@@ -78,27 +79,56 @@ Use `nrp-monitor task resize NAME [--stage S] [--cpu X] [--mem Y]` or
 `NRP_TASK=NAME nrp-task resize [--stage S] [--cpu X] [--mem Y]` and `nrp-task restart [--stage S]`.
 Replacement saves diagnostics, deletes the registered Job and queues submission for the next pass;
 it cancels stale queued wakes and uses no failure/retry/owner notice. Terminal tasks are refused.
-Memory sizing prefers Thanos working-set peak; cgroup peak is fallback only without working-set
-series. Recorded OOM limits remain a minimum; utilization requests use ceil(peak × 1.5).
+Memory sizing comes from a passing sizing record (program memory, anon + shmem), never from the Thanos working set or `memory.peak`;
+see Sizing below. Recorded OOM limits remain a minimum unless a successful lower-size measurement on the same stage (new commit or
+image) supersedes them.
 
-For lab-only memory LOW observations, wait until each flagged pod is past ramp-up: 25% of the stage's
-measured runtime, or 30 minutes when no measured history is available. A stage can record measured history as
-`measured_runtime_seconds` in TASK.json; do not substitute its deadline for measured runtime.
-Use each pod's whole-life Thanos peak, including earlier attempts, rather than the 10-minute mean. Set
-`need = max(highest stage pod peak, every recorded OOMKilled attempt's limit)` and `right = ceil(need * 1.5)` Gi.
-Requests at or below `1.2 * right` are sized correctly. Larger requests go to the fixer to update the manifest for
-retries and later runs. Leave running work to finish unless more than two measured hours remain AND the stage is
-resumable; the fixer may then delete and resubmit at the right size. If max/median peaks exceed 3 and low pods stayed
-below 20% of request throughout their completed lives, ask the fixer to split inputs into size groups with separate memory.
-Missing peaks or incomparable pods need explicit review, not a blind shrink.
+## Sizing and the lab 40% floor
 
-Both roles receive per-pod peaks and ages, request and limit, OOM history, need, right size, spread and the script's
-suggested verdict. The judge may disagree with the suggestion but must cite the numbers. It cannot edit files or run
-state-changing task commands. Invalid replies escalate. The fixer alone edits manifests, resubmits or splits inputs.
+Sizes come from one script and one record (nrp-cluster SKILL, "Sizing"): `limit = max(1.15 x P, P + 300 MiB)` with P the largest
+anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs), CPU request = measured mean cores. The monitor's submit path
+applies the record (`stage.sizing_applied`), locks the size (`coordinator_sized`) and refuses a fan-out without a passing record
+(`SIZING HOLD`, one `sizing-hold` digest row; the stage stays pending, nothing is deleted). `nrp-monitor task sizing-gate NAME STAGE`
+shows the decision without changing state. Tasks registered before the `sizing_gate_since` key (epoch seconds, `config.json`) are exempt from the record
+requirement (the ledger caps still apply).
 
-Lab-only worked example: a workload requests 12Gi. Ramp-up can defer both lab observations and NRP-band actions under their respective rules. Whole-life peaks of
-4.5–7.7Gi and a recorded OOM at 6Gi give need 7.7Gi and right 12Gi. Since 12 <= 1.2*12, the request is sized correctly.
-The peak range is only about 1.7x (max/median cannot exceed that range), so there is no split.
+Rules for a running pod under the lab floor (CPU/memory only, never the GPU floor): under 40% for more than 30 minutes after ramp-up,
+one automatic restart at the record size per stage per commit when the stage is resumable; if fewer than 30 minutes remain, let it
+finish; otherwise stop it and block the stage for redesign. A second flag invalidates the record. A restart needs a size at least 20%
+different that comes from a record; otherwise the stage stops once, the coordinator is woken once with the feasibility verdict, and
+nothing restarts to the same size. GPU pods have no let-it-finish exception.
+
+Exempt pods (at most 1 CPU and 2,000,000,000 bytes, re-tested after every resize, GPU pods never) count toward the lab cap but are
+never stopped for CPU/memory bands. Missing data never creates a new deletion; an already scheduled NRP stop keeps its deadline
+(a pod seen back in band is released); fan-outs are blocked.
+
+Both judge and fixer still receive per-pod peaks and ages, request and limit, OOM history and the record verdict; the judge must cite
+the numbers, cannot edit files and cannot run state-changing task commands. The fixer alone edits manifests, resubmits or splits inputs.
+
+## Account ledger, safeguards, shadow mode
+
+- **Ledger** (`nrp-util-check --sizing-ledger`, read in the submit path under `submit.lock`): out-of-band pods across all projects by
+  `nrp.ai/username`, including unannotated `workflows-*`/`nf-*` pods, plus unfinished Jobs and non-exempt pods in ramp-up. Two NRP-band
+  offenders block all new submits. More than max(10% of running pods, 5) lab-only offenders block new fan-outs (nothing is deleted).
+  The job cap is `max_concurrent_jobs` (NRP's 400, shared default; submits stay staggered).
+- **Waves:** the first wave is at most 10 pods with at most 3 non-exempt pods ramping at once; `advance_waves` raises Job parallelism in
+  staggered sub-waves (`stage.wave` in `task.json`) once the first wave is measured and the account has no offenders.
+- **Circuit breaker:** if more than 30% of replacement stages in the last hour are re-flagged, or utilization deletions exceed
+  `sizing_deletions_per_hour` (default 10), resize/restart actions go observe-only and Hunter gets one DM
+  (`sizing-breaker.json` in the state dir; delete it to re-arm). Safety stops stay active.
+- **NRP drift (weekly):** hash of the policy page text and the Thanos `req.rules` memory expressions (`sizing-policy-drift.json`).
+  A refusal while the ledger shows no offenders re-checks immediately; RED ALERT already holds every submit until a server-side
+  dry-run passes.
+- **Production telemetry:** pods emit `NRP_SIZING`; the monitor collects them when pods finish (`stage.sizing_fleet`). The record goes
+  stale when fleet p95 peak exceeds 0.9 x limit or the median mean is under 0.5 x request, and the next submit is re-measured.
+- **Weekly numbers** (digest, "Sizing health"): offender pod-minutes and peak simultaneous offenders, share of pod-hours under 40%,
+  OOMs per 100 pods and at a just-set limit, restarts per completed pod and no-op restarts, share of fan-out pods with a valid record,
+  pod-hours lost to stops, admission refusals. Events: `sizing-events.jsonl` in the state dir.
+- **Shadow mode (rollout, PULSE test period):** the restart/stop rules that are new (no-op-restart refusal, second ten-minute NRP window,
+  lab-floor decision) do not act. Each logs what it would do next to what the live path did: digest rows `sizing-shadow`
+  ("<stage> <pod>: would ...; live: ...") and per-pod `stage.sizing_windows` in `task.json`. The existing NRP safety stops, the GPU floor
+  and RED ALERT are live and never shadowed, paused or circuit-broken. Prevention (record gate, ledger caps, waves, exempt rule,
+  missing-data rule, drift check, health numbers) is live.
 
 NRP bands (`rule=nrp`) use the deterministic action path above for both LOW and HIGH,
 including watch-only tasks. After ramp-up they bypass review cooldowns. Missing measurements
@@ -108,6 +138,10 @@ closed with “no change”.
 For legacy chains and standalone registrations, the existing strike handling remains separate.
 
 ## Historical util failure waivers
+
+Superseded for CPU/memory by the lab-floor rule above once it leaves shadow mode: a pod that stays under 40% is a redesign, not a waiver
+(there is no waiver for a GPU stage or an NRP band, as before). During the shadow period the live path still honors waivers and the
+shadow log records what the new rule would have done.
 
 A healthy, I/O-bound Job can sit under the lab floor for hours; deleting it would lose work. The util fix agent may then end
 with `UTIL_OK: <one paragraph of evidence>` (the Job is still running and progressing, the flag is utilization only, a
@@ -129,9 +163,3 @@ flag of that Job is not recorded again; NRP-band and GPU flags are never suppres
 `util-waived` digest line and a task event record it, `task show NAME` lists the waivers (active or ended), and when the task
 has a handoff a Fix log entry says so. After `until`, a Job that is still running and flagged again goes through the fix agent
 again and may be waived again until the cap; then the owner is asked.
-
-Prefer the Thanos working-set peak; fall back to the helper's saved cgroup peak only
-without working-set series. Retain whole-life working-set peaks and OOM evidence as lower bounds. Sizing uses 50% headroom consistently
-with profiling. A recorded OOM limit remains a proven need even if usage is below the band between
-short loading spikes. When the request is within the right-size tolerance, the judge records this
-reason and CLOSES for lab-only flags. NRP band flags always use the action path above.

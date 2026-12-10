@@ -100,16 +100,11 @@ every argument; it is their only shell tool for task work.
 
 ## Smoke/profile sizing
 
-The script never chooses or launches a full fan-out on its own after profiling. Register a few representative
-smoke/profile jobs, including the largest/longest item. Mark stages `purpose: "smoke"` or `purpose: "profile"`
-(boolean `smoke`/`profile` also accepted). Registration refuses Job `spec.parallelism` or `spec.completions`
-above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs before registration;
-the script cannot infer the largest input. After a successful profile, the Tier 2 fixer or coordinator chat decides
-the full size within the plan's approved limits and explicitly registers it. Do not register speculative full fan-outs
-behind profile stages.
-
-`nrp-monitor task stage NAME STAGE --resumable` marks an existing stage via task_txn and logs an event. Use only when rerunning skips finished items.
-`nrp-monitor task stage NAME STAGE --done-s3 s3://bucket/key` replaces the stage's success marker (one exact object, checked like `task add`; it may not repeat an `after_s3` gate). Use it when a Job's output prefix changes instead of editing task.json.
+The script never chooses or launches a full fan-out on its own after profiling. Register a measuring Job (`sizing_canary: true`, or
+`purpose: "smoke"`/`"profile"`; at most `smoke_max_jobs` pods) with the two heaviest inputs plus one typical input, wrapped with
+nrp-cluster's `memory_peak.py --sizing`. Then `nrp-monitor task sizing-record NAME STAGE` writes the record and the production stage
+(`sizing: {canary, record, input_tier, process_count}`, canary in `after`) is gated on it: sizes come from the record, never by hand.
+See [utilization](utilization.md) and the nrp-cluster "Sizing" section.
 
 ## Coordinator use of nrp-task
 

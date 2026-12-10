@@ -48,8 +48,9 @@ needs cluster diagnostics. Nextflow owns submission and retries of its workers.
 
 ## Policy Reminders (high priority)
 
-- **Keep ConfigMaps to a few KB of runtime settings.** ConfigMaps and Secrets use shared etcd. Put runnable code in the
-  image, or fetch a versioned code bundle from S3 at startup. Put models, datasets, archives, and outputs in S3 or on a PVC
+- **Keep ConfigMaps to a few KB of runtime settings.** ConfigMaps and Secrets use shared etcd. NRP's rule: runnable code
+  belongs in a pinned image (or a git init container). The lab's S3 code-bundle delivery is a stopgap awaiting a separate
+  migration plan, not an exemption: until then keep bundles versioned and hashed, and never ship code in a ConfigMap. Put models, datasets, archives, and outputs in S3 or on a PVC
   (CephFS when Jobs need shared access). Use Secrets for credentials. Base64, compression, and splitting files do not make
   Kubernetes objects suitable for shipping files. Give legitimate per-Job configuration a cleanup path and verify its
   removal after completion or cancellation. See [ConfigMaps, Secrets and etcd](references/nrp_setup.md#configmaps-secrets-and-etcd).
@@ -78,9 +79,7 @@ For namespace usage trends see [NRP Accounting MCP](https://nrp.ai/documentation
 
 ## Resource sizing and utilization
 
-Before fan-out, measure cgroup true memory peaks on the expected heaviest inputs; see
-Smoke/profile sizing below. Size memory as ceil(max(true peaks, recorded OOM limits) * 1.5) Gi.
-Sampled metrics alone can miss transient loading spikes.
+Sizing comes from one script and one record: see [Sizing](#sizing) below. Do not size by hand.
 
 The rules above, as numbers a monitor can check, are also in [references/utilization-policy.json](references/utilization-policy.json);
 the two must agree:
@@ -104,7 +103,7 @@ task pods, other workstreams). Run `kubectl get pods` for every Running pod, the
 bands with its owner and usage. Fix or delete your own pods. Ask the owner before deleting anyone else's pods.
 Never work around the webhook or retry in a loop. nrp-monitor treats this as an account RED ALERT: it holds every
 task's submits until NRP's server-side dry-run accepts again, wakes the owners of the low pods, and alerts Hunter.
-If woken, act now: resize (request = ceil(Thanos working-set peak x 1.5), limit within 20%) or delete your low pods,
+If woken, act now: resize from a passing sizing record (see Sizing; never from a hand-computed number) or delete your low pods,
 and hand pods that are not yours to their real owner (`t3 thread send`); "no change" does not clear the alert.
 
 ## Reference Loading
@@ -167,24 +166,56 @@ Escalate for issues that are clearly out-of-repo:
 - Persistent cluster scheduling failures unrelated to job YAML.
 - Registry permission errors preventing image push.
 
-## Smoke/profile sizing
+## Sizing
 
-The script never chooses or launches a full fan-out on its own after profiling. Profile 2–3 items expected to be heaviest by input size, unit count or duration, using the real
-configuration. Each profile must report its cgroup true memory peak with
-[memory_peak.py](references/memory_peak.py). Size memory from the maximum
-true peak (and any recorded OOM limit): ceil(need * 1.5) Gi. RSS is only a fallback diagnostic;
-without a cgroup peak, investigate before fan-out. This 50% headroom rule also applies to later memory LOW review. Mark stages `purpose: "smoke"` or `purpose: "profile"`
-(boolean `smoke`/`profile` also accepted). Registration refuses Job `spec.parallelism` or `spec.completions`
-above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs before registration;
-the script cannot infer the largest input. After a successful profile, the Tier 2 fixer or coordinator chat decides
-the full size within the plan's approved limits and explicitly registers it. Do not register speculative full fan-outs
-behind profile stages.
+One script measures, one record carries the result, and the monitor applies it. Agents never compute sizes by hand.
+
+- **Basis.** NRP judges program memory (the RSS column; its `namespace_memory_utilization` rule is `container_memory_rss / requests`),
+  not working set or page cache. Size from cgroup v2 `anon + shmem` (tmpfs emptyDir counts as shmem). Do not size from the Thanos
+  working set, cgroup `memory.peak`, or whole-life peaks: they include cache.
+- **Measuring Job.** For every new stage, and after a change of commit, image digest, input tier or process count, run a measuring
+  Job (a Job, not a bare pod; stage key `sizing_canary: true`, at most 3 pods = `smoke_max_jobs`): the two heaviest inputs plus one
+  typical input, run past startup and cache warm-up (at least `--ramp-seconds`, default 600, plus one full 10-minute window).
+  Wrap the workload: `python memory_peak.py --sizing --container C --input I --input-role heavy|typical --done-json MARKER
+  --progress-json P -- CMD`. The workload writes `P` as `{"items": N, "phases_seconds": {"download": s, "compute": s, "upload": s}}`
+  (zero when a phase is absent). The helper samples every 2.5 s and prints one `NRP_SIZING {...}` line (anon+shmem peak, lowest
+  post-ramp 10-minute mean, `memory.peak`, file cache, `workingset_refault_file`, `memory.events`, mean CPU cores, GPU %,
+  items/min, phase durations) and adds the row to the success marker. Pin images by digest and set `NRP_CODE_SHA256`.
+- **Record.** After the measuring Job finishes, `nrp-monitor task sizing-record NAME STAGE` builds the record from the Job's own markers
+  (identity: stage, code, image digests, input tier, process count; see `nrp-monitor task sizing-identity`) and writes it to the stage's
+  `sizing.record` S3 URI. Never write one by hand. Production stages declare `sizing: {canary, record, input_tier, process_count}`,
+  list the canary in `after`, and set `fanout: true` (implied by `parallelism`/`completions` above 1). Preview the gate without
+  changing anything: `nrp-monitor task sizing-gate NAME STAGE`.
+- **Formula (applied by the monitor).** `limit = max(1.15 x P, P + 300 MiB)`, P = the largest anon+shmem peak in the record;
+  `request = limit / 1.2`, rounded so limit/request <= 1.2; from 100 pods/Jobs request = limit. CPU request = measured mean cores
+  (minimum 0.1), limit <= 1.2 x request. Every container, init containers included, sets ephemeral-storage request and limit.
+  A recorded OOM limit stays a minimum unless a successful measurement at a lower size on the same stage, with a new commit or image,
+  supersedes it.
+- **Verdict.** From the record's lowest post-ramp 10-minute mean against the actual request: under 20% is NRP-infeasible (peak/mean
+  above about 4.5 to 5), under 40% is lab-infeasible (peak/mean above about 2.6; about 2.2 from 100 pods). Both mean redesign before
+  fan-out: remove the transient, stream, put several items in one pod, or tier the inputs. There is no "run anyway"; nobody can waive it.
+- **Gate and waves.** The monitor refuses a fan-out without a passing record, and holds submits when the account has two NRP-band
+  offenders, too many lab-only offenders (more than max(10% of running pods, 5)), unfinished Jobs at the 400 cap, missing ledger data,
+  or three non-exempt pods already ramping. The first wave is at most 10 pods with at most 3 non-exempt pods ramping account-wide;
+  the monitor raises parallelism in staggered sub-waves after the first wave has been measured and the account is clean.
+  Exempt pods (at most 1 CPU and 2,000,000,000 bytes) count toward the lab cap but are never stopped for CPU/memory bands.
+- **GPU stages.** The record must show download and upload phases of at most 5 minutes or 10% of runtime. Otherwise the gate refuses;
+  fix it with a CPU prestage Job (exempt-sized) that writes to S3 or scratch first, or with faster parallel or streamed downloads. There
+  is no let-it-finish exception for GPU pods. The same applies to long low-memory phases on CPU stages.
+- **Production pods** wrap their workload the same way (`--input-role production`). The record goes stale, and the next submit is
+  re-measured, when the fleet's p95 peak exceeds 0.9 x limit or the median mean is under 0.5 x request.
+- **Monitor actions.** NRP-band stops after the grace period, the GPU floor and RED ALERT are always active. The lab-floor restart/stop,
+  the no-op-restart refusal and the second-window NRP stop are in shadow mode: the monitor logs what it would do beside what it did
+  (`nrp-monitor digest`, rows `sizing-shadow`; per-stage `sizing_windows` in `task.json`). Recorded sizes are locked
+  (`coordinator_sized`); an OOM raise must keep RSS above 20% of the request or it escalates as spiky.
 
 ## Memory LOW review
 
-A utilization flag alone never fails or holds a healthy running task stage. For memory (20–150% of request), skip LOW review during ramp-up: 25% of measured stage runtime, or 30 minutes without history (this is the review rule; nrp-monitor's action on an NRP-band flag waits at most 15 minutes, 10 without history). Prefer reported cgroup true peaks; also retain whole-life per-pod Thanos peaks and recorded OOM limits: need is their maximum, right is ceil(need*1.5) Gi. A request <=1.2*right is sized correctly. Otherwise the fixer updates the manifest for retries/later runs; resubmit running work only when resumable and more than two measured hours remain. A max/median peak spread >3 with completed low pods below 20% throughout their lives calls for input size groups. The triage judge receives all numbers and returns CLOSE or ESCALATE; only the fixer changes anything. Missing peaks require review. Example: 12Gi request, peaks 4.5–7.7Gi, earlier OOM at 6Gi => need 7.7, right 12Gi, sized correctly; a 1.2Gi mean at 17 minutes is still ramp-up.
-
-- `nrp-monitor` asks the coordinator after six hours unschedulable for GPU stages (`queue_wait_ceiling` overrides it); the Job stays queued, resume doubles the ceiling, and CPU fallback requires an explicit coordinator choice.
+A utilization flag alone never fails or holds a healthy running task stage. Memory is judged on RSS (20-150% of request); skip
+review during ramp-up (25% of measured stage runtime, or 10 minutes without history, at most 15). The fixer or coordinator
+changes a size only from a passing sizing record; a low pod that cannot be fixed that way is a redesign (see Sizing). A
+max/median peak spread above 3 with completed pods below 20% throughout calls for input size groups. The triage judge receives all
+numbers and returns CLOSE or ESCALATE; only the fixer changes anything.
 
 ### Reporting memory peaks
 
@@ -198,4 +229,5 @@ The helper reads cgroup v2 `memory.peak`, then v1 `memory.max_usage_in_bytes`, t
 Run it in a fresh job cgroup so the peak belongs to that run. An OOM can kill the wrapper before
 it reports: no line is not evidence of low usage. The monitor reads saved log lines; markers are
 for provenance, not an alternative success check. For multi-container Jobs report each container separately.
-The 1.3x Tier 0 repair factor is a bounded recovery rule; deliberate profile/review sizing uses 1.5x.
+Add `--sizing` for the measuring Job and production pods (see Sizing): it samples cgroup v2 `anon + shmem` and prints `NRP_SIZING {...}`.
+The Tier 0 OOM repair factor is a bounded recovery rule and never replaces a record: on a record-sized stage it must keep RSS above 20% of the request.
