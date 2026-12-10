@@ -260,6 +260,10 @@ def advance_task(n, jobs, a):
                     _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).update(reship_wait=msg))
                     _m_notify.digest("waiting-reship", f"stage {s['id']}: {msg}", n)
                 continue
+            if not ok and msg.startswith(_m_stage_jobs.JOB_WAIT):               # a same-name Job stands in the way: the reason is recorded and shown
+                continue
+            if s.get("job_wait"):
+                _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).pop("job_wait", None))
             if s.get("reship_wait"):
                 _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).pop("reship_wait", None))
             if not ok and msg.startswith("SIZING HOLD:"):

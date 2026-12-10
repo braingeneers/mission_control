@@ -4,6 +4,7 @@ Sizing evidence belongs to sizing.py; task state transitions stay in task/model.
 All destructive action guards retain fresh single-Job reads.
 """
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -13,15 +14,32 @@ import tempfile
 from pathlib import Path
 
 
-def save_task_logs(t, s, reason):
+EVIDENCE_HEAD = "## recorded pod evidence (captured by the monitor while the pods existed)"
+
+
+def job_attempt(s):
+    """The attempt number of the Job that exists under the stage's name. A resumed stage is `pending` with its attempt already raised
+    while the Job of the attempt before it still stands, so that Job belongs to attempt - 1."""
+    attempt = s.get("attempt", 1)
+    return max(1, attempt - 1) if s["state"] == "pending" and s.get("submitted") else attempt
+
+
+def save_task_logs(t, s, reason, attempt=None):
     from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     ns, job = t["namespace"], s["job"]
-    p = _m_state.task_dir(t["name"]) / "logs" / ("%s-a%d.txt" % (job, s.get("attempt", 1)))
+    attempt = attempt or s.get("attempt", 1)
+    p = _m_state.task_dir(t["name"]) / "logs" / ("%s-a%d.txt" % (job, attempt))
     if reason != "Job succeeded" and p.exists() and p.stat().st_size > 200:
-        return str(p), p.read_text()
-    parts, logtxt = ["# task %s stage %s job %s attempt %d  saved %s\n# reason: %s\n" % (t["name"], s["id"], job, s.get("attempt", 1), _m_state.iso(), reason)], ""
+        text = p.read_text()
+        from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+        recorded = _m_pod_evidence.report(_m_pod_evidence.stage_records(t, s))
+        if recorded and EVIDENCE_HEAD not in text:               # saved before the evidence existed: add it, keep the logs as they were
+            text += "\n%s\n%s" % (EVIDENCE_HEAD, recorded[-20000:])
+            p.write_text(text[-120000:])
+        return str(p), text
+    parts, logtxt = ["# task %s stage %s job %s attempt %d  saved %s\n# reason: %s\n" % (t["name"], s["id"], job, attempt, _m_state.iso(), reason)], ""
     for title, args in (("logs (last 300 lines)", ["logs", "job/" + job, "--all-containers", "--tail=300"]),
                         ("describe job", ["describe", "job", job]),
                         ("describe pods", ["describe", "pods", "-l", "job-name=" + job])):
@@ -36,7 +54,7 @@ def save_task_logs(t, s, reason):
     from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
     recorded = _m_pod_evidence.report(_m_pod_evidence.stage_records(t, s))
     if recorded:                                                   # the pods may be gone: this is what the monitor saw while they existed
-        parts.append("\n## recorded pod evidence (captured by the monitor while the pods existed)\n%s" % recorded[-20000:])
+        parts.append("\n%s\n%s" % (EVIDENCE_HEAD, recorded[-20000:]))
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("".join(parts)[-120000:])
     if reason == "Job succeeded":
@@ -71,6 +89,44 @@ def gpu_retry_unchanged(stage, doc):
     stopped = stage["gpu_stopped_fingerprint"]
     # None: the manifest could not be read at the stop, so there is nothing to compare; do not block a redesigned stage forever.
     return stopped is not None and stopped == job_fingerprint(doc)
+
+
+JOB_WAIT = "waiting: Job "
+JOB_STATE_WORDS = {"ok": "Complete", "FAILED": "Failed", "running": "running", "pending": "pending", "error": "state unknown"}
+
+
+def job_is_ours(t, s, live):
+    """(True, basis) when the existing Job is provably this stage's own; (False, why not) otherwise.
+    Ours = it carries the monitor's owner label, or task state records that this stage was submitted (a recorded attempt) and the Job was
+    created no later than that submit (a same-name Job made by hand afterwards is not ours). The kubectl delete behind this still checks
+    the NRP username annotation and the Job's UID (cluster.delete_owned_job)."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    meta = live.get("metadata") or {}
+    if (meta.get("labels") or {}).get(_m_state.OWNER_LABEL_KEY) == _m_state.OWNER_LABEL:
+        return True, "it carries the monitor's %s label" % _m_state.OWNER_LABEL_KEY
+    submitted = s.get("submitted")
+    if not submitted:
+        return False, "this stage was never submitted by the monitor and the Job has no %s label" % _m_state.OWNER_LABEL_KEY
+    try:
+        created = datetime.datetime.fromisoformat(str(meta["creationTimestamp"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return False, "the Job has no readable creation time to match against the recorded submit"
+    if created > submitted + 120:
+        return False, "the Job was created at %s, after the recorded submit of this stage at %s" % (_m_state.iso(created), _m_state.iso(submitted))
+    return True, "recorded in task state: stage %s attempt %d was submitted by the monitor" % (s["id"], job_attempt(s))
+
+
+def _wait_for_job(n, s, st_, why=""):
+    """A same-name Job stands in the way: say so (task event + log, once per change), keep the stage pending, never fail the task."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    msg = "%s%s still exists (%s)%s" % (JOB_WAIT, s["job"], JOB_STATE_WORDS[st_], "; " + why if why else "")
+    def put(cur):
+        stage = _m_state.tstage(cur, s["id"])
+        if stage.get("job_wait") != msg:
+            stage["job_wait"] = msg
+            _m_state.tev(cur, "stage %s %s" % (s["id"], msg))
+    _m_state.task_txn(n, put)
+    return False, msg
 
 
 def do_submit(n, sid, reason, by):
@@ -150,7 +206,16 @@ def _do_submit(n, sid, reason, by):
         return False, zero
     st_ = _m_cluster.job_state(s["job"], ns)
     if st_ in ("running", "pending", "error"):
-        return False, "Job %s is still %s" % (s["job"], st_)
+        return _wait_for_job(n, s, st_)
+    live = None
+    if st_ in ("ok", "FAILED"):                                    # a finished Job holds the name: ours (delete it) or not (wait)
+        live, err = _m_cluster.job_object(s["job"], ns)
+        if err:
+            return _wait_for_job(n, s, "error", err)
+        if live is not None:
+            ours, basis = job_is_ours(t, s, live)
+            if not ours:
+                return _wait_for_job(n, s, st_, "it is not provably this task's own (%s), so the monitor never deletes it" % basis)
     try:
         bundle = code_shipping.ensure_bundle(t, s, doc)
     except (_m_state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
@@ -165,10 +230,15 @@ def _do_submit(n, sid, reason, by):
         labels.setdefault(_m_state.OWNER_LABEL_KEY, _m_state.OWNER_LABEL)
     if s.get("sizing_canary"):                    # canary only: one failed index must not delete the pods still measuring
         _m_sizing.render_canary_indexes(doc)
-    if st_ in ("ok", "FAILED"):
+    if live is not None:
+        old_attempt = job_attempt(s)
         d = delete_stage_job(t, s, "before resubmit")
         if d.returncode and "NotFound" not in d.stderr:
-            return False, "could not delete old Job %s: %s" % (s["job"], d.stderr.strip()[:150])
+            return _wait_for_job(n, s, st_, "it could not be deleted: " + d.stderr.strip()[:150])
+        if not d.returncode:
+            saved = "logs saved to %s" % (_m_state.task_dir(n) / "logs" / ("%s-a%d.txt" % (s["job"], old_attempt)))
+            _m_state.task_txn(n, lambda cur: _m_state.tev(cur, "deleted old %s Job %s (attempt %d, %s) before resubmit; %s" % (
+                JOB_STATE_WORDS[st_], s["job"], old_attempt, basis, saved)))
     # Shared exclusions live only in the submitted copy: expiry must restore capacity.
     for node in _m_cluster.bad_nodes():
         _m_tier0.exclude_node(doc, node)
@@ -213,6 +283,7 @@ def _do_submit(n, sid, reason, by):
             if s2.get("sizing_oom_pending") == sizing["record"]:          # the one raised retry after an OOM: stale from now on
                 s2["sizing_stale"] = s2.pop("sizing_oom_pending")
         s2.pop("sizing_hold", None)
+        s2.pop("job_wait", None)
         s2.pop("reship_wait", None)
         s2.pop("wave", None)
         if wave:
@@ -371,7 +442,13 @@ def propagate_resources(t, source):
 
 
 def delete_stage_job(t, s, reason):
-    """Save stage diagnostics before deleting its registered Job; return raw kubectl result."""
+    """Save the Job's logs and pod evidence (under the attempt the Job belongs to) before deleting its registered Job; return raw kubectl
+    result. Nothing is deleted when the saved record is missing."""
+    import subprocess as _sp
     from . import cluster as _m_cluster
-    save_task_logs(t, s, reason)
+    attempt = job_attempt(s)
+    saved = save_task_logs(t, s, reason, attempt)
+    path = saved[0] if isinstance(saved, tuple) and saved else None
+    if path is not None and not Path(path).exists():
+        return _sp.CompletedProcess([], 1, "", "refused to delete Job %s: its logs and evidence were not saved to %s" % (s["job"], path))
     return _m_cluster.delete_owned_job(t["namespace"], s["job"], wait=True)

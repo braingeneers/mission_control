@@ -106,15 +106,28 @@ def jobs_in(ns):
 def job_state(name, ns):
     """'ok' | 'FAILED' | 'running' | 'pending' | 'missing' | 'error'"""
     r = kubectl("-n", ns, "get", "job", name, "-o", "jsonpath={.status.succeeded}/{.status.failed}/{.status.active}/{.spec.completions}"
-                "/{.status.conditions[?(@.type==\"Complete\")].status}")
+                "/{.status.conditions[?(@.type==\"Complete\")].status}/{.status.conditions[?(@.type==\"Failed\")].status}")
     if r.returncode:
         return "missing" if "NotFound" in r.stderr else "error"
-    ok, fail, act, comp, done = (r.stdout.split("/") + ["", "", "", "", ""])[:5]
+    ok, fail, act, comp, done, failed_cond = (r.stdout.split("/") + ["", "", "", "", "", ""])[:6]
     if job_complete(int(ok) if ok.isdigit() else 0, int(comp) if comp.isdigit() else None, bool(act), done == "True"):
         return "ok"
-    if fail.isdigit() and int(fail) >= 1 and not act:
+    if not act and (failed_cond == "True" or (fail.isdigit() and int(fail) >= 1)):   # a Failed condition ends the Job even with no failed pod counted
         return "FAILED"
     return "running" if act else "pending"
+
+
+def job_object(name, ns):
+    """(Job as a dict, "") when it exists; (None, "") when it is gone; (None, error text) when kubectl could not tell."""
+    r = kubectl("-n", ns, "get", "job", name, "-o", "json", "--ignore-not-found")
+    if r.returncode:
+        return (None, "") if "NotFound" in r.stderr else (None, r.stderr.strip()[:150] or "kubectl failed")
+    if not r.stdout.strip():
+        return None, ""
+    try:
+        return json.loads(r.stdout), ""
+    except ValueError:
+        return None, "unreadable kubectl output"
 
 
 def job_complete(succeeded, completions, active, complete_cond):

@@ -202,6 +202,9 @@ def cmd_task_show(a):
         if s["state"] == "pending" and s.get("after_s3"):                 # gate on another task's success marker
             for u in (s["waiting_on"] if "waiting_on" in s else s["after_s3"]):
                 print("      waiting-on %s" % u)
+        why = _m_state.stage_wait_reason(t, s)
+        if why:
+            print("      pending because: %s" % why)
     for x in t["attempts"]:
         print("  retry: %s [%s] %s -> %s" % (x["job"], x["cls"], x["detail"][:100], x["fix"][:120] + " fp=" + str(x.get("fingerprint"))))
     for r in t.get("agent_runs", [])[-3:]:

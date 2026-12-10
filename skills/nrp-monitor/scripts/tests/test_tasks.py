@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,7 +37,9 @@ def jobobj(n, j):
     st = dict(st, startTime=ts(j.get("start", time.time() - 600)))
     if "succeeded" in j: st["succeeded"] = j["succeeded"]                      # partial Indexed Job: running pods + finished shards
     if j.get("reason"): st["conditions"] = [{"type": "Failed", "status": "True", "reason": j["reason"]}]
-    return {"metadata": {"name": n, "uid": n + "-uid", "annotations": {"nrp.ai/username": "%s"}}, "spec": dict({"activeDeadlineSeconds": j.get("deadline", 3600)}, **({"completions": j["completions"]} if "completions" in j else {})), "status": st}
+    meta = {"name": n, "uid": n + "-uid", "annotations": {"nrp.ai/username": "%s"}, "creationTimestamp": ts(j.get("created", j.get("start", time.time() - 600)))}
+    if j.get("labels"): meta["labels"] = j["labels"]
+    return {"metadata": meta, "spec": dict({"activeDeadlineSeconds": j.get("deadline", 3600)}, **({"completions": j["completions"]} if "completions" in j else {})), "status": st}
 def pods(n, j):
     if not any(k in j for k in ("term", "started", "wait", "node", "pod_status")): return []
     cs = {"state": {}}
@@ -796,6 +799,124 @@ class T(unittest.TestCase):
         self.assertEqual(self.cl()["alice-t1-a"]["state"], "running")
         self.assertEqual(self.task()["status"], "running")
         self.assertIn("the next pass resubmits", out)
+
+    # ---- problem 11: a same-name Job must never leave a stage pending without a reason
+    def _failed_then_resumed(self, **add_kw):
+        """A watch-mode task whose only stage failed and was resumed: the stage is pending (attempt 2), the Failed Job still stands."""
+        self.add(mode="watch", **add_kw)
+        self.run_pass()
+        self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1}, log="KeyError: x")
+        self.run_pass()
+        self.assertEqual(self.task()["stages"][0]["state"], "failed")
+        rc, out, err = self.wd("task", "resume", "alice-t1", "--decide", "resubmit", "--note", "again")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.task()["stages"][0]["state"], "pending")
+        self.assertIn("alice-t1-a", self.cl())
+
+    def kubectl_log(self):
+        p = self.fake / "kubectl.log"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_resubmit_deletes_own_terminal_job_then_submits(self):
+        self._failed_then_resumed()
+        self.run_pass()
+        t = self.task()
+        self.assertEqual((t["stages"][0]["state"], t["stages"][0]["attempt"]), ("running", 2))
+        self.assertEqual((self.fake / "deleted.log").read_text().split(), ["alice-t1-a"])
+        self.assertEqual(self.cl()["alice-t1-a"]["state"], "running")                      # the new attempt, not the Failed one
+        self.assertNotIn("job_wait", t["stages"][0])
+        deleted = [e for e in t["events"] if "deleted old Failed Job alice-t1-a (attempt 1" in e]
+        self.assertEqual(len(deleted), 1, t["events"])
+        self.assertIn("alice-t1-a-a1.txt", deleted[0])
+        self.assertIn("deleted old Failed Job alice-t1-a", (self.state / "monitor.log").read_text())
+        self.assertTrue(any("submitted alice-t1-a (attempt 2)" in e for e in t["events"]))
+
+    def test_logs_and_evidence_are_saved_before_the_old_job_is_deleted(self):
+        self._failed_then_resumed()
+        log = self.state / "tasks/alice-t1/logs/alice-t1-a-a1.txt"
+        self.assertTrue(log.exists())
+        log.unlink()                                                    # the monitor has not saved attempt 1 yet
+        (self.fake / "kubectl.log").write_text("")
+        self.run_pass()
+        self.assertEqual((self.fake / "deleted.log").read_text().split(), ["alice-t1-a"])
+        self.assertTrue(log.exists(), "attempt 1's log was saved before the Job was deleted")
+        self.assertIn("attempt 1", log.read_text().splitlines()[0])
+        self.assertFalse((self.state / "tasks/alice-t1/logs/alice-t1-a-a2.txt").exists(), "the old Job's logs are not filed under attempt 2")
+        calls = self.kubectl_log()
+        saved = next(i for i, c in enumerate(calls) if " logs job/alice-t1-a" in c)
+        deleted = next(i for i, c in enumerate(calls) if " delete --raw" in c)
+        self.assertLess(saved, deleted)
+
+    def test_resubmit_waits_with_a_reason_while_the_old_job_is_running(self):
+        self._failed_then_resumed()
+        self.set_job("alice-t1-a", state="running")
+        self.run_pass()
+        t = self.task()
+        reason = "waiting: Job alice-t1-a still exists (running)"
+        self.assertEqual(t["stages"][0]["state"], "pending")
+        self.assertEqual(t["stages"][0]["job_wait"], reason)
+        self.assertFalse((self.fake / "deleted.log").exists(), "a running Job is never deleted")
+        self.assertEqual(t["status"], "running", "waiting does not fail the task")
+        self.assertIsNone(t.get("failure"))
+        self.run_pass()                                                 # logged once per change, not once per pass
+        events = [e for e in self.task()["events"] if reason in e]
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual((self.state / "monitor.log").read_text().count(reason), 1)
+        rc, out, _ = self.wd("task", "show", "alice-t1")
+        self.assertIn("pending because: " + reason, out)
+        self.assertIn("waiting for Job", out)
+        rc, out, _ = self.wd("status")
+        self.assertIn(reason, out)
+        self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1})   # it ends: the wait resolves by itself
+        self.run_pass()
+        t = self.task()
+        self.assertEqual((t["stages"][0]["state"], t["stages"][0]["attempt"]), ("running", 2))
+        self.assertNotIn("job_wait", t["stages"][0])
+
+    def test_resubmit_never_deletes_a_job_that_is_not_ours(self):
+        self.add(mode="watch")
+        self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1})   # made by hand: the monitor never submitted this stage
+        self.run_pass()
+        t = self.task()
+        reason = "waiting: Job alice-t1-a still exists (Failed)"
+        self.assertEqual(t["stages"][0]["state"], "pending")
+        self.assertTrue(t["stages"][0]["job_wait"].startswith(reason), t["stages"][0].get("job_wait"))
+        self.assertIn("not provably this task's own", t["stages"][0]["job_wait"])
+        self.assertFalse((self.fake / "deleted.log").exists())
+        self.assertFalse((self.fake / "applied.log").exists())
+        self.assertIn(reason, self.wd("task", "show", "alice-t1")[1])
+        # a same-name Job made by hand AFTER the monitor's own Job was removed is not ours either
+        self.set_job("alice-t1-a", state="FAILED", labels={}, created=time.time() + 3600)
+        self.task_edit(lambda t: t["stages"][0].update(submitted=time.time() - 60, job_wait=None))
+        self.run_pass()
+        self.assertFalse((self.fake / "deleted.log").exists())
+        self.assertIn("created at", self.task()["stages"][0]["job_wait"])
+
+    def test_job_with_the_monitor_label_is_ours_even_without_a_recorded_submit(self):
+        self.add(mode="watch")
+        self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1}, labels={"nrp-monitor/owner": "alice"})
+        self.run_pass()
+        self.assertEqual((self.fake / "deleted.log").read_text().split(), ["alice-t1-a"])
+        self.assertEqual(self.cl()["alice-t1-a"]["state"], "running")
+        self.assertTrue(any("carries the monitor's nrp-monitor/owner label" in e for e in self.task()["events"]))
+
+    def task_edit(self, fn):
+        p = self.state / "tasks/alice-t1/task.json"
+        t = json.loads(p.read_text())
+        fn(t)
+        p.write_text(json.dumps(t))
+
+    def test_pending_stage_always_says_why(self):
+        self.add(mode="watch", stages=[
+            {"id": "a", "job": "alice-t1-a", "manifest": self.manifest("alice-t1-a"), "done_s3": ["s3://braingeneersdev/alice/test/t1/a.txt"]},
+            {"id": "b", "job": "alice-t1-b", "manifest": self.manifest("alice-t1-b"), "done_s3": ["s3://braingeneersdev/alice/test/t1/b.txt"], "after": ["a"]}])
+        t = self.task()
+        self.assertIn("waiting for stage(s) a", __import__("nrp_monitor.state", fromlist=["x"]).stage_wait_reason(t, t["stages"][1]) if False else self.wd("task", "show", "alice-t1")[1])
+        self.run_pass()
+        self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1}, log="KeyError: x")
+        self.run_pass()                                                  # a failed: the task is held, b is pending behind it
+        out = self.wd("task", "show", "alice-t1")[1]
+        self.assertIn("pending because: waiting for stage(s) a to finish", out)
 
     def test_resume_skip_says_skipped_not_resubmitted(self):
         self.add(mode="watch")

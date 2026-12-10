@@ -101,6 +101,9 @@ def cmd_status(a):
     n_reship = sum(1 for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if _m_state.stage_label(s) == "waiting for reship")
     if n_reship:
         desc += "; %d stage(s) waiting for reship (`nrp-task reship JOB`)" % n_reship
+    job_waits = [(n, s) for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if _m_state.stage_label(s) == "waiting for Job"]
+    if job_waits:
+        desc += "; %d stage(s) waiting for a same-name Job" % len(job_waits)
     if active and (age is None or age > _m_state.HEART_WARN_S):
         print("WARNING: nrp-monitor %s but %s; nothing is being submitted, checked or notified. Start: "
               "sh -c 'while :; do nrp-monitor run; sleep 300; done'" %
@@ -140,6 +143,9 @@ def cmd_status(a):
                   "; NO runner left, agent work is waiting" if no_runner else "; work uses the next runner"))
         else:
             hidden.append("runner usage")
+    if job_waits and main:
+        for n, s in job_waits[:5]:
+            print("nrp-monitor: task %s stage %s is pending: %s" % (n, s["id"], s["job_wait"]))
     pointer()
     if not a.quiet:
         print("ok: heartbeat %s, %s" % ("none" if age is None else _m_state.ago(hb) + " ago", desc))

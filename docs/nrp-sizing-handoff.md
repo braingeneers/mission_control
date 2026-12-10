@@ -28,6 +28,23 @@ the saved failure log use it when the pod is gone (OOMKilled and Evicted are `re
 `backoffLimit`; server dry run accepted on the cluster (v1.34.11). A canary that ends with a failed index keeps the survivors' measurements in `partial_canary`,
 blocks fan-out (a partial record never gates) and is re-run whole by the ladder. (c) S3/SSL read errors (DECRYPTION_FAILED_OR_BAD_RECORD_MAC, connection reset, read
 timeout) found anywhere in the last traceback chain are `infra` transient, not `code`.
+**Update, problem 11 (hschweig-s21-canary: `task resume --decide resubmit` left stages `pending` at attempt 2 for 45-60 min with no log line):**
+done in one commit, installed. Root cause, from the task state and monitor.log (13:17-14:26): there was no submit refusal to log. After a resume the stage is
+`pending` with its attempt already raised, and the pass only reaches the submit loop when the task is not held and has no open failure. Each of the three resumes
+was followed within one pass (about 11 min) by another stage's failure (canary-trained 13:24, canary-rates 14:02), which put the whole task back in
+WITH_COORDINATOR, so the resumed stages were never visited; the "Failed 0/3" Jobs of the earlier attempt were only the visible leftover (a stage with a
+Failed Job was already deleted and resubmitted by `do_submit`, reproduced in tests). Nothing said so: `task show` printed only `pending`. Real silent spots
+fixed: (a) a same-name Job that was running/pending/unknown made `do_submit` fail the stage (`submit failed: Job X is still ...`), and one that could not be
+deleted did the same; both are now a recorded wait, `waiting: Job NAME still exists (STATE)` (stage `job_wait`, one task event and one log line per change,
+shown by `task show`, `task list` label "waiting for Job" and `status`), the task is not failed; (b) a terminal Job is deleted only when provably the stage's own
+(carries the `nrp-monitor/owner` label, or the stage was submitted by the monitor and the Job was created no later than that submit; `delete_owned_job` still
+checks the NRP username annotation and UID), otherwise it waits and is never deleted; (c) the logs and pod evidence are saved under the Job's real attempt
+(`job_attempt`: a resumed pending stage's Job is attempt-1, not 2) before deletion, evidence is appended to an older saved log that lacks it, and nothing is
+deleted if the saved file is missing; the deletion is a task event and a log line; (d) `job_state` now treats a Failed condition with no counted failed pod as
+FAILED instead of "pending"; (e) `task show` prints `pending because: ...` for every pending stage (after-stages, S3 keys, reship, sizing hold, task held,
+open failure, blocked, or "queued"). Other paths checked: Tier 0 (OOM, lost pod, node), deadline resubmit, coordinator decisions, `nrp-task submit` and the
+blocked re-apply all go through `do_submit`, so they get the same behavior; the restart path (`utilization_restart`) deletes through the same helper and keeps
+the same attempt. Remaining by design: a held task (WITH_COORDINATOR / NEEDS_OWNER) or an open failure still submits nothing, now stated in `task show`.
 **In flight (history):** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), follow-ups:
 1 `--stage-json` preview plus clearer canary messages; 2 automatic sizing record on canary completion (wake only on refusal);
 3 `small_gpu_stage` (≤30 GPU-min: one pod, no canary); 4 combined task flow, cross-task `sizing.canary` TASK/STAGE, shared

@@ -587,8 +587,38 @@ def tev(t, msg):
 
 
 def stage_label(s):
-    """The state shown in `task list`, `status` and the digest: a pending stage whose code pins are still empty is waiting for reship."""
-    return "waiting for reship" if s["state"] == "pending" and s.get("reship_wait") else s["state"]
+    """The state shown in `task list`, `status` and the digest: a pending stage whose code pins are still empty is waiting for reship,
+    and one blocked by a same-name Job is waiting for that Job."""
+    if s["state"] == "pending" and s.get("reship_wait"):
+        return "waiting for reship"
+    return "waiting for Job" if s["state"] == "pending" and s.get("job_wait") else s["state"]
+
+
+def stage_wait_reason(t, s):
+    """Why a pending stage has not been submitted, in words ("" when it is not pending). Every reason the pass can have for leaving a
+    pending stage alone is named here, so `task show` never has to say "pending" without one."""
+    if s["state"] != "pending":
+        return ""
+    if s.get("job_wait"):
+        return s["job_wait"]
+    if s.get("reship_wait"):
+        return s["reship_wait"]
+    if s.get("sizing_hold"):
+        return s["sizing_hold"]
+    undone = [x for x in s.get("after", []) if tstage(t, x)["state"] != "done"]
+    if undone:
+        return "waiting for stage(s) %s to finish" % ", ".join(undone)
+    if s.get("waiting_on"):
+        return "waiting for %d S3 key(s): %s" % (len(s["waiting_on"]), ", ".join(s["waiting_on"])[:200])
+    if t.get("status") in TASK_HELD:
+        return "task is %s: nothing is submitted until it is resumed%s" % (
+            t["status"], " (%s)" % t["reason"][:150] if t.get("reason") else "")
+    if t.get("failure"):
+        f = t["failure"]
+        return "stage %s has an open failure [%s] being handled; pending stages submit after it" % (f["stage"], f["cls"])
+    if t.get("status") == "blocked":
+        return "the task's submit is blocked (%s)" % ((t.get("pending") or {}).get("refusal") or "NRP refused or held it")[:150]
+    return "queued: the next monitor pass submits it"
 
 
 def tstage(t, sid):

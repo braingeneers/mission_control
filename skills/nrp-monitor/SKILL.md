@@ -84,6 +84,10 @@ submitter.
 
 - Submits stages whose conditions hold (`after`, `after_s3`), checks success with an exact S3 `head-object` per key
   (never a prefix listing), saves logs, deletes only its own finished Jobs after the markers are verified.
+- Before any resubmit, a same-name Job that is Failed or Complete and provably the stage's own (monitor owner label, or recorded as submitted by the monitor)
+  is deleted by the monitor after its logs and pod evidence are saved; the deletion is a task event. A Job that is running, pending, state-unknown or not provably
+  ours is never deleted: the stage stays `pending` with the reason `waiting: Job NAME still exists (STATE)` in `task show` (`pending because: ...`) and `status`.
+  Do not delete Jobs by hand to unstick a resume; read `task show` first. A held task (WITH_COORDINATOR / NEEDS_OWNER) or an open failure submits nothing, and `task show` says so.
 - Applies fixed Tier 0 rules before any agent: OOM resubmit using cgroup true peak when available, otherwise sampled peak, with a 2x OOM-limit backstop for unreliable low samples, exclusion of a node with a known fault, an unchanged resubmit of a lost pod (no exit code and no traceback from our container: the environment failed, not our code), and the
   scheduler's reason for a long Pending; see [operations](references/operations.md).
   An OOM raise can move a pod above the small-pod exemption, after which band checks judge (and may stop) its
