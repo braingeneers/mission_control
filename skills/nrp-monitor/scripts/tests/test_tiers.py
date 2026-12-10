@@ -115,6 +115,21 @@ class Failover(Base):
         self.assertIn("using claude/haiku", seen[0])
         self.assertTrue(self.w.runner_blocked("agy"))
 
+    def test_rejected_model_is_not_a_triage_verdict_or_a_runner_block(self):
+        from nrp_monitor import agents
+
+        error = 'invalid model selection (--model "retired" --effort ""): model retired is not recognized'
+        finished = subprocess.CompletedProcess([], 1, "", "error: " + error)
+        with patch.object(agents, "agy_workspace"), patch.object(agents.subprocess, "run", return_value=finished):
+            result = self.w.exec_agy({"tier": "triage", "allowed": [], "json": False}, "p", self.tmp, 10, {})
+        self.assertEqual(result[0], "model")
+        seen = []
+        res, calls = self.run_dispatch({"agy": result, "claude": ("ok", "CLOSE: x", "", 0)}, on=seen.append)
+        self.assertEqual(res.runner, "claude")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("configured model rejected", seen[0])
+        self.assertFalse(self.w.runner_blocked("agy"))
+
     def test_auth_failure_and_missing_cli_also_fail_over(self):
         seen = []
         res, calls = self.run_dispatch({"agy": ("auth", "", "not signed in", 1), "claude": ("ok", "x", "", 0)}, on=seen.append)
@@ -188,11 +203,11 @@ class Setup(Base):
             rc = self.w.cmd_setup(self.args(**kw))
         return rc, out.getvalue()
 
-    def test_non_interactive_default_is_gemini_flash_lowest_then_sonnet(self):
+    def test_non_interactive_default_is_gemini_hydrogen_low_then_sonnet(self):
         rc, out = self.run_setup()
         self.assertEqual(rc, 0)
         cfg = json.loads(self.w.AGENTS_CFG.read_text())
-        self.assertEqual(cfg["tiers"]["triage"][0], {"runner": "agy", "model": "gemini-3.8-flash-low"})
+        self.assertEqual(cfg["tiers"]["triage"][0], {"runner": "agy", "model": "gemini-4-hydrogen-low"})
         self.assertEqual(cfg["tiers"]["task"][0], {"runner": "claude", "model": "sonnet"})
         self.assertEqual(cfg["tiers"]["task"][1]["runner"], "codex", "the other subscription is the failover")
         self.assertIn("agy", cfg["runners"], "setup records tier-only runners too")

@@ -722,6 +722,45 @@ def wake_t3(target, text):
 WAKE_EXEC = {"claude": wake_session, "codex": wake_session, "t3-cli": wake_t3}     # tests replace these; the T3 relay is the webhook path below
 
 
+def stale_util_wake(task, event):
+    """Return a reason only when a pod-specific NRP warning is no longer current."""
+    from . import cluster
+
+    if event.get("event_type") != "util_nrp":
+        return None
+    observation = event.get("observation")
+    if observation:
+        stage = next((s for s in task.get("stages", []) if s["id"] == observation["stage"]), {})
+        if stage.get("state") != "running" or stage.get("submitted") != observation["submitted"]:
+            return "stage %s is no longer running the observed submission" % observation["stage"]
+        pod = observation["pod"]
+    else:
+        # Older band warnings carried only the checker output in the summary.
+        legacy = re.search(r"mean/request: LOW ([a-z0-9][a-z0-9.-]*)\b", event.get("summary") or "")
+        if not legacy:
+            return None
+        pod = legacy.group(1)
+
+    try:
+        result = cluster.kubectl("-n", task["namespace"], "get", "pod", pod, "-o", "json",
+                                 "--ignore-not-found", timeout=10)
+        if result.returncode:
+            raise WakeError("could not verify observed pod %s (kubectl rc %d)" % (pod, result.returncode))
+        if not result.stdout.strip():
+            return "observed pod %s no longer exists" % pod
+        doc = json.loads(result.stdout)
+        metadata = doc["metadata"]
+        phase = doc["status"]["phase"]
+        uid = metadata["uid"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        raise WakeError("could not verify observed pod %s (%s)" % (pod, type(exc).__name__)) from exc
+    if observation and observation.get("uid") and uid != observation["uid"]:
+        return "observed pod %s was replaced" % pod
+    if metadata.get("deletionTimestamp") or phase != "Running":
+        return "observed pod %s is no longer running" % pod
+    return None
+
+
 def process_task_webhooks(a, st):
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -734,13 +773,28 @@ def process_task_webhooks(a, st):
         target = wake_target(t) or {"harness": "t3"}                   # no target: the webhook path fails and is counted like any failed wake
         for event in (t.get("webhook_outbox") or [])[:10]:
             current = _m_state.task_load(n) or {}
-            if (current.get("status") == "cancelled" and event.get("event_type") != "plan-fallback") or (current.get("status") == "done" and event.get("event_type") not in ("done", "plan-fallback")):
+            if not any(e["event_id"] == event["event_id"] for e in current.get("webhook_outbox", [])):
+                continue
+            terminal = (
+                (current.get("status") == "cancelled" and event.get("event_type") != "plan-fallback")
+                or (current.get("status") == "done" and event.get("event_type") not in ("done", "plan-fallback"))
+            )
+            try:
+                stale = "terminal task" if terminal else stale_util_wake(current, event)
+            except WakeError as exc:
+                _m_state.log("task %s wake delayed: %s" % (n, exc))
+                wake_failed(n, event, str(exc))
+                continue
+            if stale:
                 def discard(cur):
                     cur["webhook_outbox"] = [e for e in cur.get("webhook_outbox", []) if e.get("event_id") != event["event_id"]]
                     (cur.get("wake_tries") or {}).pop(event["event_id"], None)
-                    _m_state.tev(cur, "ignored queued %s wake for terminal task" % event.get("event_type"))
+                    for stage in cur.get("stages", []):
+                        if stage.get("nrp_woken") == event["event_id"]:
+                            stage.pop("nrp_woken")
+                    _m_state.tev(cur, "ignored queued %s wake: %s" % (event.get("event_type"), stale))
                 _m_state.task_txn(n, discard)
-                _m_notify.digest("wake-ignored", "queued %s wake for terminal task" % event.get("event_type"), n)
+                _m_notify.digest("wake-ignored", "queued %s wake: %s" % (event.get("event_type"), stale), n)
                 continue
             try:
                 usage = None

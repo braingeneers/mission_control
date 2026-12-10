@@ -349,10 +349,13 @@ def codex_parse(spec, r, text):
     return text or (r.stdout if r.returncode else "")
 
 
+AGY_DEFAULT_MODEL = "gemini-4-hydrogen-low"
+
+
 def agy_command(spec, prompt, cwd, home, env):
     agy_workspace(home, spec["allowed"])
     return (["agy", "--print", prompt, "--mode", "plan", "--output-format", "json",
-             "--model", (spec.get("backend") or {}).get("model") or "gemini-3.8-flash-low"], None, home, env)
+             "--model", (spec.get("backend") or {}).get("model") or AGY_DEFAULT_MODEL], None, home, env)
 
 
 def agy_parse(spec, r, text):
@@ -393,7 +396,7 @@ def scratch_home(prefix):
 
 
 def exec_backend(runner, spec, prompt, cwd, timeout, env):
-    """(status, out, err, rc) of one backend run. status: ok | timeout | limit | auth (the last two set the runner aside) | error."""
+    """(status, out, err, rc) of one backend run. status: ok | timeout | limit | auth (limit and auth set the runner aside) | model | error."""
     b = BACKENDS[runner]
     refused = b["refuse"](spec)
     if refused:
@@ -408,6 +411,10 @@ def exec_backend(runner, spec, prompt, cwd, timeout, env):
         for status, hit in (("limit", limit_hit), ("auth", auth_hit)):
             if hit(r.returncode, out, r.stderr):
                 return status, out, r.stderr, r.returncode
+        if runner == "agy":
+            failed, answer = _answer(r.returncode, out)
+            if failed and re.search(r"(?im)^(?:error: )?invalid model selection \(--model ", answer + "\n" + r.stderr):
+                return "model", out, r.stderr, r.returncode
         return "ok", b["parse"](spec, r, out), r.stderr, r.returncode
 
 
@@ -450,6 +457,9 @@ def dispatch_agent(spec, prompt, cwd, timeout=None, env=None, on_failover=None):
         if status in ("limit", "auth"):
             block_runner(runner, out, err, status)
             note_failover(spec, backends, i, "usage limit" if status == "limit" else "not signed in", on_failover)
+            continue
+        if status == "model":
+            note_failover(spec, backends, i, "configured model rejected", on_failover)
             continue
         if spec.get("json"):
             try:

@@ -165,9 +165,9 @@ rules: [Utilization](references/utilization.md).
 
 When the user has already specified per-tier backends/models, the agent applies them directly with
 `nrp-monitor setup --non-interactive --triage ... --fixer ...`; do not ask the user to run setup.
-Example configuration: Gemini Flash with lowest thinking then Haiku for triage; Codex gpt-6.2-sol then Claude Sonnet for the fixer:
+Example configuration: Gemini 4 Hydrogen (Low) then Haiku for triage; Codex gpt-6.2-sol then Claude Sonnet for the fixer:
 ```sh
-nrp-monitor setup --non-interactive --triage agy:gemini-3.8-flash-low,claude:haiku --fixer codex:gpt-6.2-sol,claude:sonnet
+nrp-monitor setup --non-interactive --triage agy:gemini-4-hydrogen-low,claude:haiku --fixer codex:gpt-6.2-sol,claude:sonnet
 ```
 
 ## Coordinator commands
@@ -181,7 +181,7 @@ To persist a stage-specific exclusion: `nrp-monitor task stage NAME STAGE --excl
 (repeatable). To change a stage's success marker: `nrp-monitor task stage NAME STAGE --done-s3 s3://bucket/key`.
 Automatic node exclusions are shared and expire 24 hours after the last fault.
 The optional Antigravity `agy` runner is triage-only; select it through setup, e.g.
-`--triage agy:gemini-3.8-flash-low,claude:haiku`. Changing source does not change live config.
+`--triage agy:gemini-4-hydrogen-low,claude:haiku`. Changing source does not change live config.
 
 ## Utilization review and wake routes
 

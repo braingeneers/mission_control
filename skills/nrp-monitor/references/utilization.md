@@ -185,3 +185,5 @@ flag of that Job is not recorded again; NRP-band and GPU flags are never suppres
 `util-waived` digest line and a task event record it, `task show NAME` lists the waivers (active or ended), and when the task
 has a handoff a Fix log entry says so. After `until`, a Job that is still running and flagged again goes through the fix agent
 again and may be waived again until the cap; then the owner is asked.
+
+Before delivering an NRP band warning about a specific pod, the monitor rechecks the stage submission and the running pod's Kubernetes UID. It drops the warning if the submission or pod is gone or has changed. If T3 already accepted the warning while the coordinator was busy, the message asks the coordinator to check the same pod before acting. A warning that the monitor stopped a Job still reports the stop.

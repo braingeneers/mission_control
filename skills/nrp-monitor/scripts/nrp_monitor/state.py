@@ -231,7 +231,7 @@ def slack_esc(s):
 # user has. The next entry is used ONLY when the one before it is unavailable (usage/rate limit, not signed in, CLI missing); a bad
 # answer never fails over. Every failover is a line in the task's events and the digest. Without "tiers" the old `runners` x `models`
 # form still loads and means the same ordered list per tier.
-#   "tiers": {"triage": [{"runner": "agy", "model": "gemini-3.8-flash-low"}, {"runner": "claude", "model": "haiku"}],
+#   "tiers": {"triage": [{"runner": "agy", "model": "gemini-4-hydrogen-low"}, {"runner": "claude", "model": "haiku"}],
 #             "task":   [{"runner": "claude", "model": "sonnet"}]}
 # Tier 3 is always the task's coordinator chat (no entry); there is no separate Opus tier.
 # Codex runs `codex exec` with approvals off, a workspace-write sandbox (no network, writes only to the agent's own

@@ -480,7 +480,28 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
         if ok: return
         details += "; restart failed: " + why
     if not s.get("nrp_woken"):
-        _m_state.task_txn(n, lambda cur: (_m_state.tstage(cur, sid).update(nrp_woken=True), _m_wake.queue_task_webhook(cur, "util_nrp", summary=details), _m_state.tev(cur, details)))
+        try:
+            pods = _m_cluster.job_pods(t["namespace"], s["job"])
+        except (OSError, subprocess.TimeoutExpired):
+            pods = []
+        uid = next((meta.get("uid") for item in pods
+                    if (meta := item.get("metadata", {})).get("name") == pod), None)
+
+        def queue_review(cur):
+            stage = _m_state.tstage(cur, sid)
+            if stage["state"] != "running" or stage.get("submitted") != s.get("submitted") or stage.get("nrp_woken"):
+                return
+            observed = f"{pod} (UID {uid})" if uid else pod
+            check = (f"Before acting on this warning, confirm pod {observed} is still running in {cur['namespace']} "
+                     f"for stage {sid}. If the pod is gone, replaced, or no longer running, record this as a stale wake "
+                     "and end this wake without changing the stage or its replacement.")
+            stage["nrp_woken"] = _m_wake.queue_task_webhook(
+                cur, "util_nrp", summary=check + "\n" + details,
+                observation={"stage": sid, "submitted": s.get("submitted"), "pod": pod, "uid": uid},
+            ) or True
+            _m_state.tev(cur, details)
+
+        _m_state.task_txn(n, queue_review)
         _m_notify.digest("util-review", details, n)
 
 

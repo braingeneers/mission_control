@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from subprocess import CompletedProcess
 import threading
 import unittest
 from unittest.mock import patch
@@ -87,6 +88,51 @@ class Webhooks(unittest.TestCase):
         self.assertNotIn("webhook-token", self.wd.LOG.read_text())
         # Cloudflare in front of the relay rejects Python-urllib's default agent (error 1010).
         self.assertTrue(Handler.agents and all(a == "nrp-monitor/1.0" for a in Handler.agents), Handler.agents)
+
+    def test_pod_warning_is_rechecked_before_each_delivery(self):
+        def queue(task):
+            task["namespace"] = "test"
+            stage = task["stages"][0]
+            stage["submitted"] = 100
+            stage["nrp_woken"] = self.wd.queue_task_webhook(
+                task, "util_nrp",
+                observation={"stage": "a", "submitted": 100, "pod": "job-abc", "uid": "old-uid"},
+            )
+
+        self.wd.task_txn("example", queue)
+        original = {"metadata": {"uid": "old-uid"}, "status": {"phase": "Running"}}
+        replaced = dict(original, metadata={"uid": "new-uid"})
+        with patch.object(self.wd, "kubectl", side_effect=[
+            CompletedProcess([], 1, "", "timed out"),
+            CompletedProcess([], 0, json.dumps(original), ""),
+            CompletedProcess([], 0, json.dumps(replaced), ""),
+        ]) as lookup:
+            self.deliver()
+            self.assertEqual(Handler.received, [])
+            Handler.status = 503
+            self.deliver()
+            Handler.status = 200
+            self.deliver()
+        self.assertEqual(lookup.call_count, 3)
+        self.assertEqual(len(Handler.received), 1)
+        task = self.wd.task_load("example")
+        self.assertEqual(task["webhook_outbox"], [])
+        self.assertEqual(task["wake_tries"], {})
+        self.assertNotIn("nrp_woken", task["stages"][0])
+        self.assertIn("observed pod job-abc was replaced", self.wd.LOG.read_text())
+
+    def test_legacy_pod_warning_is_dropped_when_the_pod_is_gone(self):
+        def queue(task):
+            task["namespace"] = "test"
+            self.wd.queue_task_webhook(task, "util_nrp", summary="mean/request: LOW job-abc age 15m")
+
+        self.wd.task_txn("example", queue)
+        with patch.object(self.wd, "kubectl", return_value=CompletedProcess([], 0, "", "")) as lookup:
+            self.deliver()
+        lookup.assert_called_once_with("-n", "test", "get", "pod", "job-abc", "-o", "json",
+                                       "--ignore-not-found", timeout=10)
+        self.assertEqual(Handler.received, [])
+        self.assertEqual(self.wd.task_load("example")["webhook_outbox"], [])
 
     def test_permissions_symlink_and_dry_run(self):
         self.wd.task_txn("example", lambda t: self.wd.queue_task_webhook(t, "done"))
