@@ -84,7 +84,10 @@ branch uses the source repo's existing access settings, including public visibil
    `--from` selects one directory for this invocation. The manifest records that selection for recovery.
    To initialize or update the monitor's stored manifest in place, put an `NRP_CODE_URI` entry (an empty value is
    sufficient) in exactly one container or init container, then run `NRP_TASK=<task> nrp-task reship JOB` before
-   the stage is eligible to submit or after its previous Job has finished. The job's startup must consume
+   the stage is eligible to submit or after its previous Job has finished. Reship is for a task with a code clone. A stage whose
+   `NRP_CODE_URI`, `NRP_CODE_SHA256` and `NRP_CODE_COMMIT` are already literal (a task that reuses another task's bundle, see "Cross-task
+   production stages" below) needs no reship: in a task without a clone `nrp-task reship JOB` says so and names the bundle, and the monitor
+   submits the pins as written. The job's startup must consume
    `NRP_CODE_URI` and `NRP_CODE_SHA256`, either through the printed command or its own entrypoint.
 3. Shipping pushes to the source checkout's `origin` as `nrp-tasks/<owner>/<task>` before any S3 upload. Set
    `code.branch_prefix` in the task or `code_branch_prefix` in the owner's `config.json` to change that
@@ -148,14 +151,36 @@ production-sized batch, wrapped with nrp-cluster's `memory_peak.py --sizing`. Th
 (`sizing: {canary, record, input_tier, process_count[, items_per_pod]}`, same-task canary in `after`) is gated on the record: sizes come
 from it, never by hand. When the canary finishes, the monitor writes and judges the record by itself on the next pass: a pass is a
 digest row, a refusal or a record that cannot be built wakes the owner; `nrp-monitor task sizing-record NAME STAGE` re-runs it by hand.
-Before registering the production stage, preview it: `nrp-monitor task sizing-identity NAME --stage-json DRAFT.json` and `sizing-gate NAME
---stage-json DRAFT.json` (nothing is registered or written; on the canary itself `sizing-identity` reports the missing sizing block and
+Before registering the production stage, preview it: `nrp-monitor task sizing-identity NAME --stage-json DRAFT.json...` and `sizing-gate NAME
+--stage-json DRAFT.json...` (each file is a stage object, a list of stages or a whole TASK.json, so one call previews a whole task; NAME may be
+a task that is not registered yet, which is judged with the account ledger and gates but no task state; a stage that declares `sizing.record` or
+`sizing.canary` counts as part of a fan-out, as in the registered path; nothing is registered or written; on the canary itself `sizing-identity` reports the missing sizing block and
 `sizing-gate` reports the canary as exempt). Patterns: a combined task is preferred; for a canary registered alone use
 `sizing.canary: "TASK/STAGE"` (done, same namespace, after `nrp-monitor task sizing-declare TASK STAGE --input-tier T --process-count N`,
 or `sizing_identity` at registration); several one-pod stages may declare the same `sizing.record` and are gated, waved and counted
 against the 400-Job and ramp caps as one fan-out; a GPU stage of 30 GPU-minutes or less is one pod with `small_gpu_stage: true` and
 `gpu_minutes` (no record; a fan-out of it is refused with "merge into one pod"). See [utilization](utilization.md) and the nrp-cluster
 "Sizing" section.
+
+### Cross-task production stages (reusing a canary task's record and bundle)
+
+When the measuring Jobs ran in their own task (the canary task, registered and finished or still running), register the production stages as a
+second task that borrows its sizing and its code:
+
+- Each production stage declares `sizing: {canary: "CANARY_TASK/CANARY_STAGE", record: "s3://.../sizing/<name>.json", input_tier, process_count}`
+  (same namespace). The canary stage must have declared what it measured (`sizing_identity` at registration, or `nrp-monitor task sizing-declare
+  CANARY_TASK CANARY_STAGE --input-tier T --process-count N`). The production task has no canary stage of its own, and nothing may fake a
+  `done` stage.
+- One-pod production Jobs that share one `sizing.record` need no `fanout: true` and no `after` chain: they count together for waves, the ramp
+  cap and the 400-Job cap. Put every Job of a variant on that variant's record (`input_tier` per variant).
+- Code: the production manifests carry the canary's exact `NRP_CODE_URI`, `NRP_CODE_SHA256`, `NRP_CODE_COMMIT`, container name and image digests
+  as literal values (the record's identity includes them; any difference holds the stage). The production task has no `code` block, so there is
+  no clone and `nrp-task reship` is not needed: it prints "reship is not needed ... from bundle X". If the bundle expires from S3 the monitor
+  cannot rebuild it without a clone; re-register with a `code` block in that case.
+- Preview before registering: `nrp-monitor task sizing-gate NEWNAME --stage-json production/TASK.json` (or one file per stage). It answers HELD
+  ("a completed measuring Job with a sizing record is required") until the canary is done and its record is written, exactly as the registered
+  stages will, then PASS. The record is written automatically when the canary task's Jobs finish; production stages submit in waves after that.
+
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs
 before registration; the script cannot infer the largest input. Do not register speculative full fan-outs behind profile stages.

@@ -49,8 +49,9 @@ def monitor_parser():
         x = tk.add_parser(command, help=text)
         x.add_argument("name")
         x.add_argument("stage", nargs="?", help="a registered stage id (optional with --stage-json)")
-        x.add_argument("--stage-json", metavar="FILE", help="preview a draft production stage (one JSON stage object) before "
-                       "registering it; nothing is registered or written")
+        x.add_argument("--stage-json", metavar="FILE", nargs="+", help="preview draft production stages before registering them: "
+                       "one or more files, each a stage object, a list of stages or a whole TASK.json; NAME may be a task that does "
+                       "not exist yet; nothing is registered or written")
         x.add_argument("--manifest", metavar="FILE", help="the draft stage's manifest, when the JSON does not name one")
         x.set_defaults(f=fn)
     x = tk.add_parser("sizing-declare", help="declare the input tier and process count a registered measuring Job measured")

@@ -332,7 +332,8 @@ def test_stages_sharing_a_record_are_one_fanout_without_a_fanout_flag(monitor):
         with World(b, parallelism=1) as w:
             doc = prod_doc(parallelism=1)
             stage = b.t['stages'][1]
-            assert not w.sizing.is_fanout(stage, doc, b.t)             # a lone one-pod Job is not
+            assert w.sizing.is_fanout(stage, doc, b.t)                 # a stage that declares a record is part of a fan-out, alone or not
+            assert not w.sizing.is_fanout({'id': 'x'}, doc, b.t)       # a lone one-pod Job with no sizing block is not
             shared_group(w, 3)
             task = b.t
             assert w.sizing.is_fanout(task['stages'][1], doc, task) and len(w.sizing.group_stages(task, task['stages'][1])) == 3
@@ -615,3 +616,99 @@ def test_a_canary_may_declare_what_it_measured(monitor, tmp_path):
     assert err is None and ok['stages'][0]['sizing_identity'] == {'input_tier': 't', 'process_count': 2}
     _, err = register(monitor, tmp_path, [{'sizing_canary': True, 'sizing_identity': {'input_tier': 't'}}])
     assert 'sizing_identity' in err
+
+
+# ---- problem 12: the preview reaches the registered gate's verdict, for new tasks and whole tasks ---------------------------
+
+def shape_of_the_tester_task(w, count):
+    """The tester's task: `count` one-pod stages sharing one record, each naming a canary in another task that is still running
+    (so the registered gate says HELD: a completed measuring Job with a sizing record is required). Returns the stage ids."""
+    shared_group(w, count)
+    other_task(w, state='running')
+
+    def edit(t):
+        t['stages'].remove(t['stages'][0])
+        for stage in t['stages']:
+            stage['sizing']['canary'] = 'other-canary/probe'
+            stage['after'] = []
+    w.m.task_txn(w.b.name, edit)
+    return [x['id'] for x in w.b.t['stages']]
+
+
+def gate_text(w, capsys, **kw):
+    code = w.sizing.cmd_sizing_gate(SimpleNamespace(**dict(dict(name='brand-new', stage=None, stage_json=None, manifest=None), **kw)))
+    return code, capsys.readouterr().out
+
+
+def test_preview_and_registered_verdicts_agree_on_n_one_pod_stages_sharing_a_record(monitor, tmp_path, capsys):
+    with Blocked(monitor) as b:
+        with World(b, parallelism=1) as w:
+            ids = shape_of_the_tester_task(w, 4)
+            registered = {}
+            for sid in ids:
+                code, text = gate_text(w, capsys, name=b.name, stage=sid)
+                assert code == 1 and text.startswith('HELD: a completed measuring Job with a sizing record is required')
+                registered[sid] = text.strip()
+            stages = {x['id']: dict(x) for x in b.t['stages']}
+            # (a) the same stages as separate draft files, previewed under a task name that does not exist yet
+            files = []
+            for sid in ids:
+                path = tmp_path / f'{sid}.json'
+                path.write_text(json.dumps(stages[sid]))
+                files.append(str(path))
+            code, text = gate_text(w, capsys, stage_json=files)
+            assert code == 1
+            assert {line.split(': ', 1)[0]: line.split(': ', 1)[1] for line in text.splitlines()[:len(ids)]} == registered
+            assert text.splitlines()[-1] == f'{len(ids)} stages previewed: 0 pass, {len(ids)} held'
+            # (b) a whole TASK.json
+            whole = tmp_path / 'TASK.json'
+            whole.write_text(json.dumps({'name': 'brand-new', 'namespace': b.t['namespace'], 'stages': [stages[i] for i in ids]}))
+            assert gate_text(w, capsys, stage_json=[str(whole)]) == (1, text)
+            # (c) the false PASS: ONE draft stage of the group, previewed alone, must still be HELD like the registered stage
+            for sid, path in zip(ids, files):
+                code, text = gate_text(w, capsys, stage_json=[path])
+                assert (code, text.strip()) == (1, registered[sid])
+            # (d) a draft with a record or a canary but one pod and no siblings counts as part of a fan-out
+            lone = tmp_path / 'lone.json'
+            lone.write_text(json.dumps({'id': 'solo', 'manifest': stages[ids[0]]['manifest'],
+                                        'sizing': dict(stages[ids[0]]['sizing'], record='s3://b/solo.json')}))
+            code, text = gate_text(w, capsys, stage_json=[str(lone)])
+            assert code == 1 and text.startswith('HELD: a completed measuring Job')
+            lone.write_text(json.dumps({'id': 'solo', 'manifest': stages[ids[0]]['manifest'], 'sizing': {'canary': 'other-canary/probe'}}))
+            assert gate_text(w, capsys, stage_json=[str(lone)])[0] == 1
+
+
+def test_a_preview_of_a_task_that_does_not_exist_yet_needs_stage_json_and_registers_nothing(monitor, tmp_path, capsys):
+    with Blocked(monitor) as b:
+        with World(b, parallelism=1) as w:
+            names = set(monitor.task_names())
+            assert gate_text(w, capsys) == (1, 'Unknown task brand-new\n')              # no --stage-json: still an unknown task
+            path = draft_file(tmp_path, w, id='x')
+            code, text = gate_text(w, capsys, stage_json=[path])
+            assert code == 1 and text.startswith('HELD:')                               # judged with the account ledger and gates, no task state
+            assert set(monitor.task_names()) == names and not (b.m.STATE / 'digest.log').exists()
+            w.store[RECORD] = dict(good_record(), identity=w.sizing.sizing_identity(
+                {'name': 'brand-new', 'namespace': 'ns', 'stages': [], 'created': 1}, json.loads(Path(path).read_text()),
+                prod_doc(parallelism=20)))
+            two = tmp_path / 'two.json'                                                 # two files, one id twice: refused, not guessed
+            two.write_text(Path(path).read_text())
+            code, text = gate_text(w, capsys, stage_json=[path, str(two)])
+            assert code == 1 and 'distinct ids' in text
+            code, text = gate_text(w, capsys, stage_json=[path], stage='nope')
+            assert code == 1 and 'no draft stage nope' in text
+
+
+def test_identity_previews_several_drafts_in_one_call(monitor, tmp_path, capsys):
+    with Blocked(monitor) as b:
+        with World(b, parallelism=1) as w:
+            ids = shape_of_the_tester_task(w, 3)
+            files = []
+            for x in b.t['stages']:
+                path = tmp_path / f"{x['id']}.json"
+                path.write_text(json.dumps(x))
+                files.append(str(path))
+            args = SimpleNamespace(name='brand-new', stage=None, stage_json=files, manifest=None)
+            code = w.sizing.cmd_sizing_identity(args)
+            out = json.loads(capsys.readouterr().out)
+            assert code == 0 and sorted(out) == sorted(ids)
+            assert {v['stage'] for v in out.values()} == {'record:' + RECORD}

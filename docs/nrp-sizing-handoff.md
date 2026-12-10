@@ -45,6 +45,23 @@ FAILED instead of "pending"; (e) `task show` prints `pending because: ...` for e
 open failure, blocked, or "queued"). Other paths checked: Tier 0 (OOM, lost pod, node), deadline resubmit, coordinator decisions, `nrp-task submit` and the
 blocked re-apply all go through `do_submit`, so they get the same behavior; the restart path (`utilization_restart`) deletes through the same helper and keeps
 the same attempt. Remaining by design: a held task (WITH_COORDINATOR / NEEDS_OWNER) or an open failure still submits nothing, now stated in `task show`.
+**Update, problem 12 (hschweig-s21-production: false PASS in the preview, new-task preview, reship message, cross-task docs), one commit, installed; monitor suite 989 passed (was 982), repo tests 43 passed + the known paste-during-startup failure:**
+(1) `sizing-gate` on one draft one-pod stage printed "PASS: no fan-out record required" because the preview saw one stage, not the nine sharing its
+record. A stage that declares `sizing.record` or `sizing.canary` is now a fan-out (`is_fanout`, so the registered and preview paths share one rule; this
+also means a lone registered one-pod stage that declares a record now needs one, which the old `test_stages_sharing_a_record_are_one_fanout...` had
+asserted the opposite of; changed on purpose). `--stage-json` now takes several files, each a stage object, a list of stages or a whole TASK.json
+(`sizing-gate` prints `STAGE: verdict` per stage and a summary, exit 1 if any is held; `sizing-identity` prints a JSON object keyed by stage id). Test:
+preview and registered verdicts agree for N one-pod stages sharing a record (separate files, a TASK.json, and each draft alone).
+(2) The preview no longer needs NAME to exist: with `--stage-json` an unknown NAME is previewed as a new task (account ledger and gates, no task state; the
+namespace comes from a TASK.json or the default). Without `--stage-json` it is still "Unknown task".
+(3) `NRP_TASK=<t> nrp-task reship <job>` in a task without a code clone and with literal `NRP_CODE_*` pins now prints "reship is not needed ... from bundle
+X" and exits 0; with empty pins it still refuses, now saying what to do. Docs (nrp-monitor SKILL.md, references/tasks.md) no longer say to always reship.
+(4) New "Cross-task production stages" section in references/tasks.md; nrp-cluster Sizing section updated for the preview.
+(5) A stage that waits on a same-name Job (`waiting: Job NAME still exists (STATE)`) wakes the coordinator once after 2 hours (`job_wait_since`,
+`job_wait_woken`; the normal Tier 3 wake; the wait itself still has no cap; the fields clear when the stage submits).
+(6) Findings, not changed: `~/.claude/skills/nrp-monitor/scripts` is a stale full copy (older `nrp_monitor/`, tests). Nothing on PATH, in launchd or in the monitor
+state references it (launchd runs `~/.local/bin/nrp-monitor`, `SKILL_VERSION_PATH` points at the repo), but the skill docs say `sh "<SKILL>/scripts/install.sh"`
+and `<SKILL>/scripts/tests`, so an agent following them from the installed skill would copy the stale `nrp_monitor/` over the live one. Left in place for Hunter.
 **In flight (history):** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), follow-ups:
 1 `--stage-json` preview plus clearer canary messages; 2 automatic sizing record on canary completion (wake only on refusal);
 3 `small_gpu_stage` (≤30 GPU-min: one pod, no canary); 4 combined task flow, cross-task `sizing.canary` TASK/STAGE, shared

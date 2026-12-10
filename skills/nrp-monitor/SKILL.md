@@ -87,6 +87,7 @@ submitter.
 - Before any resubmit, a same-name Job that is Failed or Complete and provably the stage's own (monitor owner label, or recorded as submitted by the monitor)
   is deleted by the monitor after its logs and pod evidence are saved; the deletion is a task event. A Job that is running, pending, state-unknown or not provably
   ours is never deleted: the stage stays `pending` with the reason `waiting: Job NAME still exists (STATE)` in `task show` (`pending because: ...`) and `status`.
+  A wait that passes 2 hours wakes the coordinator chat once (the normal Tier 3 wake; the wait itself has no other limit).
   Do not delete Jobs by hand to unstick a resume; read `task show` first. A held task (WITH_COORDINATOR / NEEDS_OWNER) or an open failure submits nothing, and `task show` says so.
 - Applies fixed Tier 0 rules before any agent: OOM resubmit using cgroup true peak when available, otherwise sampled peak, with a 2x OOM-limit backstop for unreliable low samples, exclusion of a node with a known fault, an unchanged resubmit of a lost pod (no exit code and no traceback from our container: the environment failed, not our code), and the
   scheduler's reason for a long Pending; see [operations](references/operations.md).
@@ -149,8 +150,9 @@ The monitor never sizes from the working set. A fan-out needs a passing sizing r
 judges the record itself (digest row on a pass; the owner is woken only on a refusal or when the record cannot be built), then the
 gate and waves take over: the first wave is at most 10 pods, with at most 3 non-exempt ramping, and the monitor holds (`SIZING HOLD`)
 when the record is missing, stale or infeasible, or when the account ledger says no. `nrp-monitor task sizing-record NAME STAGE` is the
-manual re-run; preview a draft production stage before registering it with `nrp-monitor task sizing-identity NAME --stage-json FILE` and
-`sizing-gate NAME --stage-json FILE`. A multi-pod Indexed canary is submitted with `backoffLimitPerIndex: 0`, `maxFailedIndexes` = its pods
+manual re-run; preview draft production stages before registering them with `nrp-monitor task sizing-identity NAME --stage-json FILE...` and
+`sizing-gate NAME --stage-json FILE...` (several files, or a whole TASK.json, in one call; NAME may be a task that does not exist yet; a stage that
+declares `sizing.record` or `sizing.canary` is judged as part of a fan-out, exactly as the registered gate would). A multi-pod Indexed canary is submitted with `backoffLimitPerIndex: 0`, `maxFailedIndexes` = its pods
 and no Job-wide `backoffLimit` (your file keeps `backoffLimit: 0`; only the submitted copy changes), so one failed index no longer deletes the
 pods still measuring. The Job still ends (every index runs once; `activeDeadlineSeconds` is unchanged). A canary that ends with a failed index
 is a failed stage: the survivors' measurements are kept in the stage (`partial_canary`, `task show`), fan-out stays blocked (a partial record
@@ -170,7 +172,8 @@ nrp-monitor setup --non-interactive --triage agy:gemini-3.8-flash-low,claude:hai
 
 ## Coordinator commands
 
-A coordinator chat selects its task explicitly: `NRP_TASK=<name> nrp-task reship JOB`,
+A coordinator chat selects its task explicitly: `NRP_TASK=<name> nrp-task reship JOB` (only for a task with a code clone, to ship changed
+code; a task that reuses another task's bundle has literal pins and `reship` says it is not needed),
 `NRP_TASK=<name> nrp-task show`. Find names with `nrp-monitor task list`.
 `nrp-task --help` and `nrp-task reship --help` work without `NRP_TASK`.
 After completion, `nrp-monitor task code-cleanup NAME --dry-run` shows tags for submitted commits and remote branch cleanup.

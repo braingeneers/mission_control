@@ -308,9 +308,12 @@ def group_stages(task, stage):
 
 
 def is_fanout(stage, doc, task=None):
-    """More than one pod, an explicit fanout flag, or a shared sizing record (many one-pod Jobs are one fan-out)."""
+    """More than one pod, an explicit fanout flag, a stage that declares a sizing record or canary (it is meant to be part of a
+    fan-out whose siblings may not be registered yet), or a shared sizing record (many one-pod Jobs are one fan-out)."""
     spec = doc["spec"]
+    sizing = stage.get("sizing") or {}
     return (stage.get("fanout") is True or max(spec.get("parallelism", 1), spec.get("completions", 1)) > 1
+            or bool(sizing.get("record") or sizing.get("canary"))
             or (task is not None and len(group_stages(task, stage)) > 1))
 
 
@@ -672,23 +675,51 @@ def cmd_sizing_declare(args):
     return 0
 
 
+def stage_json_files(args):
+    value = getattr(args, "stage_json", None)
+    return [value] if isinstance(value, str) else list(value or [])
+
+
+def draft_stages(args):
+    """The draft stages of --stage-json FILE [FILE ...]: a file holds one stage object, a list of stage objects, or a whole
+    TASK.json (its `stages`). Returns (stages, namespace named by a TASK.json or None, error). Nothing is registered."""
+    from . import state
+    out, namespace, files = [], None, stage_json_files(args)
+    for name in files:
+        try:
+            data = json.loads(Path(name).expanduser().read_text())
+        except (OSError, ValueError) as exc:
+            return None, None, f"cannot read {name}: {exc}"
+        if isinstance(data, dict) and isinstance(data.get("stages"), list):
+            if isinstance(data.get("namespace"), str):
+                namespace = namespace or data["namespace"]
+            items = data["stages"]
+        else:
+            items = data if isinstance(data, list) else [data]
+        if not items or not all(isinstance(x, dict) for x in items):
+            return None, None, "--stage-json must hold one stage object, a list of them, or a TASK.json"
+        for item in items:
+            draft = dict(item)
+            draft.setdefault("id", args.stage if len(files) == 1 and len(items) == 1 and args.stage else
+                             "draft" if len(files) == 1 and len(items) == 1 else Path(name).stem)
+            draft.setdefault("state", "pending")
+            if getattr(args, "manifest", None) and len(files) == 1 and len(items) == 1:
+                draft["manifest"] = args.manifest
+            if not draft.get("manifest"):
+                return None, None, f"the draft stage {draft['id']} needs a manifest path (in the JSON or --manifest)"
+            draft["manifest"] = str(Path(draft["manifest"]).expanduser())
+            out.append(draft)
+    ids = [x["id"] for x in out]
+    if len(set(ids)) != len(ids):
+        return None, None, "the draft stages need distinct ids (found " + ", ".join(sorted({i for i in ids if ids.count(i) > 1})) + " twice)"
+    return out, namespace or state.NS, None
+
+
 def draft_stage(args, task):
     """The stage a preview runs on: the registered one, or a draft read from --stage-json (nothing is registered)."""
-    if getattr(args, "stage_json", None):
-        try:
-            draft = json.loads(Path(args.stage_json).read_text())
-        except (OSError, ValueError) as exc:
-            return None, f"cannot read {args.stage_json}: {exc}"
-        if not isinstance(draft, dict):
-            return None, "--stage-json must hold one stage object"
-        draft = dict(draft)
-        draft.setdefault("id", args.stage or "draft")
-        if getattr(args, "manifest", None):
-            draft["manifest"] = args.manifest
-        if not draft.get("manifest"):
-            return None, "the draft stage needs a manifest path (in the JSON or --manifest)"
-        draft["manifest"] = str(Path(draft["manifest"]).expanduser())
-        return draft, None
+    if stage_json_files(args):
+        drafts, _, err = draft_stages(args)
+        return (drafts[0] if drafts else None), err
     if not args.stage:
         return None, "give a stage id or --stage-json FILE"
     stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
@@ -697,12 +728,39 @@ def draft_stage(args, task):
     return stage, None
 
 
-def with_draft(task, draft):
-    """A copy of the task in which the draft stands in for any registered stage of the same id (a draft joins its record group)."""
+def with_drafts(task, drafts):
+    """A copy of the task in which the drafts stand in for any registered stage of the same id (a draft joins its record group)."""
     import copy
     view = copy.copy(task)
-    view["stages"] = [x for x in task["stages"] if x["id"] != draft["id"]] + [draft]
+    ids = {x["id"] for x in drafts}
+    view["stages"] = [x for x in task["stages"] if x["id"] not in ids] + list(drafts)
     return view
+
+
+def with_draft(task, draft):
+    return with_drafts(task, [draft])
+
+
+def preview_target(args):
+    """(task view, stages to judge, error) for a preview. A registered task is judged as it stands (with the drafts standing in for
+    their stage ids); a NAME that is not registered yet is previewed as a new task with only the drafts and the account's state."""
+    from . import state
+    task = state.task_load(args.name)
+    if not stage_json_files(args):
+        if not task:
+            return None, None, f"Unknown task {args.name}"
+        stage, err = draft_stage(args, task)
+        return (task, [stage], None) if not err else (None, None, err)
+    drafts, namespace, err = draft_stages(args)
+    if err:
+        return None, None, err
+    if not task:
+        task = {"name": args.name, "namespace": namespace, "status": "running", "created": state.now(), "stages": []}
+    view = with_drafts(task, drafts)
+    judged = [x for x in drafts if x["id"] == args.stage] if args.stage else drafts
+    if not judged:
+        return None, None, f"no draft stage {args.stage} in --stage-json"
+    return view, judged, None
 
 
 def cmd_sizing_record(args):
@@ -742,28 +800,26 @@ def registry_doc(stage):
 
 
 def cmd_sizing_identity(args):
-    from . import state
-    task = state.task_load(args.name)
-    if not task:
-        print(f"Unknown task {args.name}")
-        return 1
-    stage, err = draft_stage(args, task)
+    view, stages, err = preview_target(args)
     if err:
         print(err)
         return 1
-    if stage.get("sizing_canary") and not stage.get("sizing"):
-        print(NO_SIZING_BLOCK)
-        return 1
-    try:
-        view = with_draft(task, stage) if getattr(args, "stage_json", None) else task
-        print(json.dumps(sizing_identity(view, stage, registry_doc(stage)), indent=1))
-    except (OSError, ValueError) as exc:
-        if isinstance(exc, SizingHold):
-            print(str(exc) if str(exc) == NO_SIZING_BLOCK else f"HELD: {exc}")
-        else:
-            print(f"HELD: {exc}")
-        return 1
-    return 0
+    found, code = {}, 0
+    for stage in stages:
+        if stage.get("sizing_canary") and not stage.get("sizing"):
+            found[stage["id"]], code = NO_SIZING_BLOCK, 1
+            continue
+        try:
+            found[stage["id"]] = sizing_identity(view, stage, registry_doc(stage))
+        except (OSError, ValueError) as exc:
+            found[stage["id"]] = str(exc) if str(exc) == NO_SIZING_BLOCK else f"HELD: {exc}"
+            code = 1
+    if len(stages) == 1:
+        only = found[stages[0]["id"]]
+        print(only if isinstance(only, str) else json.dumps(only, indent=1))
+    else:
+        print(json.dumps(found, indent=1))
+    return code
 
 
 def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
@@ -1113,27 +1169,31 @@ def advance_waves(args, _):
             ledgers.pop(ns, None)       # starting pods in that namespace changed
 
 
+def gate_verdict(view, stage, ledger):
+    """(passed, text) for one stage: the same prepare_submission the registered stage meets at submit."""
+    if stage.get("sizing_canary"):
+        return True, CANARY_EXEMPT
+    try:
+        result = prepare_submission(view, stage, registry_doc(stage), ledger)
+    except (OSError, ValueError) as exc:
+        return False, f"HELD: {exc}"
+    if result["sizing"] or result["wave"]:
+        return True, "PASS: " + json.dumps(result)
+    return True, "PASS: no fan-out record required" + ("" if gate_applies(view) else " (task predates sizing_gate_since)")
+
+
 def cmd_sizing_gate(args):
-    from . import state
-    task = state.task_load(args.name)
-    if not task:
-        print(f"Unknown task {args.name}")
-        return 1
-    stage, err = draft_stage(args, task)
+    view, stages, err = preview_target(args)
     if err:
         print(err)
         return 1
-    if stage.get("sizing_canary"):
-        print(CANARY_EXEMPT)
-        return 0
-    try:
-        view = with_draft(task, stage) if getattr(args, "stage_json", None) else task
-        result = prepare_submission(view, stage, registry_doc(stage), account_ledger(task["namespace"]))
-    except (OSError, ValueError) as exc:
-        print(f"HELD: {exc}")
-        return 1
-    if result["sizing"] or result["wave"]:
-        print("PASS: " + json.dumps(result))
-    else:
-        print("PASS: no fan-out record required" + ("" if gate_applies(task) else " (task predates sizing_gate_since)"))
-    return 0
+    ledger = account_ledger(view["namespace"])
+    verdicts = [(stage["id"],) + gate_verdict(view, stage, ledger) for stage in stages]
+    if len(verdicts) == 1:
+        print(verdicts[0][2])
+        return 0 if verdicts[0][1] else 1
+    for sid, ok, text in verdicts:
+        print(f"{sid}: {text}")
+    held = sum(not ok for _, ok, _ in verdicts)
+    print(f"{len(verdicts)} stages previewed: {len(verdicts) - held} pass, {held} held")
+    return 1 if held else 0

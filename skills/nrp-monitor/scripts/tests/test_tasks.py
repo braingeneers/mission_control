@@ -873,6 +873,34 @@ class T(unittest.TestCase):
         self.assertEqual((t["stages"][0]["state"], t["stages"][0]["attempt"]), ("running", 2))
         self.assertNotIn("job_wait", t["stages"][0])
 
+    # ---- problem 12: reship in a task that reuses another task's bundle
+    def _no_clone_task_with_pins(self, uri="s3://braingeneerscache/nrp-monitor/code/alice/" + "e" * 64 + ".tgz", sha="e" * 64, commit="0257a6fb" + "0" * 32):
+        import yaml
+        self.add()
+        man = self.task()["stages"][0]["manifest"]
+        doc = yaml.safe_load(Path(man).read_text())
+        doc["spec"]["template"]["spec"]["containers"][0]["env"] = [
+            {"name": "NRP_CODE_URI", "value": uri}, {"name": "NRP_CODE_SHA256", "value": sha}, {"name": "NRP_CODE_COMMIT", "value": commit}]
+        Path(man).write_text(yaml.safe_dump(doc))
+        self.assertIsNone(self.task().get("code"))
+
+    def test_reship_in_a_task_without_a_clone_but_with_literal_pins_says_it_is_not_needed(self):
+        self._no_clone_task_with_pins()
+        rc, out = self.tool("alice-t1", "reship", "alice-t1-a")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("reship is not needed for Job alice-t1-a", out)
+        self.assertIn("already literal", out)
+        self.assertIn("from bundle s3://braingeneerscache/nrp-monitor/code/alice/" + "e" * 64 + ".tgz", out)
+        self.assertFalse((self.fake / "applied.log").exists())
+
+    def test_reship_in_a_task_without_a_clone_and_with_empty_pins_still_refuses_and_says_what_to_do(self):
+        self._no_clone_task_with_pins(uri="", sha="", commit="")
+        rc, out = self.tool("alice-t1", "reship", "alice-t1-a")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("no code clone", out)
+        self.assertIn("NRP_CODE_URI", out)
+        self.assertNotIn("not needed", out)
+
     def test_resubmit_never_deletes_a_job_that_is_not_ours(self):
         self.add(mode="watch")
         self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1})   # made by hand: the monitor never submitted this stage

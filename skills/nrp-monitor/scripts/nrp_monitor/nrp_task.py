@@ -163,7 +163,11 @@ def cmd_tool(a):
         opts = parser.parse_args(rest)
         j = opts.job
         if not t.get("code"):
-            sys.exit("this task has no code clone")
+            message, needed = _m_code_shipping.reship_unneeded(j, jobs[j]["manifest"])
+            if needed:
+                sys.exit(message)
+            print(message)
+            return 0
         job_state = _m_cluster.job_state(j, ns)
         if job_state == "error":
             sys.exit("could not verify Job %s has stopped" % j)

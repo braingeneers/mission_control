@@ -98,7 +98,7 @@ Sizes come from one script and one record (nrp-cluster SKILL, "Sizing"): `limit 
 anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs), CPU request = measured mean cores. The monitor's submit path
 applies the record (`stage.sizing_applied`), locks the size (`coordinator_sized`) and refuses a fan-out without a passing record
 (`SIZING HOLD`, one `sizing-hold` digest row; the stage stays pending, nothing is deleted). `nrp-monitor task sizing-gate NAME STAGE`
-shows the decision without changing state (`--stage-json FILE` previews a draft stage that is not registered yet). The record is written and
+shows the decision without changing state (`--stage-json FILE...` previews draft stages, or a whole TASK.json, for a task that is not registered yet). The record is written and
 judged automatically when the measuring Job is done (`sizing-record` digest row; the owner is woken only on a refusal or an unbuildable
 record). Stages that share one `sizing.record` are one fan-out for the gate, waves, the 400-Job cap and the ramp cap. A
 `small_gpu_stage` (30 GPU-minutes or less, one pod) needs no record; the GPU floor stop still applies to it. Tasks registered before the `sizing_gate_since` key (epoch seconds, `config.json`) are exempt from the record

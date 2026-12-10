@@ -116,16 +116,32 @@ def job_is_ours(t, s, live):
     return True, "recorded in task state: stage %s attempt %d was submitted by the monitor" % (s["id"], job_attempt(s))
 
 
+JOB_WAIT_WAKE_S = 2 * 3600        # a same-name Job that still stands in the way after this long wakes the coordinator, once
+
+
 def _wait_for_job(n, s, st_, why=""):
-    """A same-name Job stands in the way: say so (task event + log, once per change), keep the stage pending, never fail the task."""
+    """A same-name Job stands in the way: say so (task event + log, once per change), keep the stage pending, never fail the task.
+    After JOB_WAIT_WAKE_S of waiting the coordinator chat is woken once (the existing Tier 3 wake) so the wait cannot go on unseen."""
+    from . import ladder as _m_ladder  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     msg = "%s%s still exists (%s)%s" % (JOB_WAIT, s["job"], JOB_STATE_WORDS[st_], "; " + why if why else "")
+    out = {}
     def put(cur):
         stage = _m_state.tstage(cur, s["id"])
         if stage.get("job_wait") != msg:
             stage["job_wait"] = msg
             _m_state.tev(cur, "stage %s %s" % (s["id"], msg))
+        since = stage.setdefault("job_wait_since", _m_state.now())
+        if _m_state.now() - since >= JOB_WAIT_WAKE_S and not stage.get("job_wait_woken"):
+            stage["job_wait_woken"] = _m_state.now()
+            out["since"] = since
     _m_state.task_txn(n, put)
+    if out:
+        _m_ladder.to_coordinator(
+            n, "stage %s has waited %s for same-name Job %s: %s. The monitor never deletes a Job that is not provably its own, and it waits "
+               "without limit, so this wake is sent once. Decide: delete or rename that Job yourself if it is yours to remove (the stage then "
+               "submits on the next pass), give this stage a new Job name, or cancel the task." % (
+                   s["id"], _m_state.ago(out["since"]), s["job"], msg[len(JOB_WAIT):]), deputy=False)
     return False, msg
 
 
@@ -283,8 +299,8 @@ def _do_submit(n, sid, reason, by):
             if s2.get("sizing_oom_pending") == sizing["record"]:          # the one raised retry after an OOM: stale from now on
                 s2["sizing_stale"] = s2.pop("sizing_oom_pending")
         s2.pop("sizing_hold", None)
-        s2.pop("job_wait", None)
-        s2.pop("reship_wait", None)
+        for key in ("job_wait", "job_wait_since", "job_wait_woken", "reship_wait"):
+            s2.pop(key, None)
         s2.pop("wave", None)
         if wave:
             wave["stepped"] = _m_state.now()

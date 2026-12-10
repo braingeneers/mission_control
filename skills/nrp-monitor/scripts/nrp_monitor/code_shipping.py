@@ -416,6 +416,28 @@ def unshipped_pins(doc):
     return [name for name in (URI_ENV, SHA_ENV, COMMIT_ENV) if not isinstance(values.get(name), str) or not values[name].strip()]
 
 
+def reship_unneeded(job, manifest):
+    """Why `nrp-task reship JOB` has nothing to do in a task with no code clone: (message, needed). The Job's code pins are already
+    literal (a task that reuses another task's bundle, such as production stages reusing a canary's), so nothing is built or shipped; or the
+    pins are empty/missing and only a code block (a clone) can fill them."""
+    try:
+        doc = registry.manifest_doc(manifest)
+        container = code_container(doc, required=False)
+    except (OSError, ValueError, state.ChainError):
+        container = None
+        doc = None
+    if container is None:
+        return ("this task has no code clone and Job %s declares no %s, so it ships no code: there is nothing to reship" % (job, URI_ENV)), False
+    values = {e.get("name"): e.get("value") for e in container.get("env") or []}
+    empty = unshipped_pins(doc)
+    if empty:
+        return ("this task has no code clone, so reship cannot fill the empty %s in Job %s: set them to the pins of an existing bundle "
+                "(for example the task whose bundle you reuse), or register the task with a code block" % (", ".join(empty), job)), True
+    return ("reship is not needed for Job %s: its code pins are already literal in the manifest, from bundle %s (%s %s, %s %s). "
+            "This task has no code clone of its own, so it reuses a bundle built elsewhere; the monitor submits the pins exactly as written. "
+            "Nothing to ship." % (job, values[URI_ENV], SHA_ENV, values[SHA_ENV][:12], COMMIT_ENV, values[COMMIT_ENV][:12])), False
+
+
 def rewrite_env(container, values):
     env = [entry for entry in container.get("env") or [] if entry.get("name") not in ENV_NAMES]
     container["env"] = env + [{"name": name, "value": value} for name, value in values.items()]

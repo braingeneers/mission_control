@@ -188,9 +188,12 @@ One script measures, one record carries the result, and the monitor applies it. 
   (`--dry-run` prints it). Never write a record by hand. Production stages declare `sizing: {canary, record, input_tier,
   process_count[, items_per_pod]}` and list a same-task canary in `after`; `fanout: true` is implied by `parallelism`/`completions`
   above 1 or by sharing a record (below).
-- **Preview before registering.** `nrp-monitor task sizing-identity NAME --stage-json DRAFT.json` and `sizing-gate NAME --stage-json
-  DRAFT.json` take the draft production stage (one JSON stage object: `id`, `manifest`, `sizing`, ...; or `--manifest FILE`) plus the
-  task name, print the identity or the verdict and register and write nothing. Steps: (1) register the measuring Job, (2) preview
+- **Preview before registering.** `nrp-monitor task sizing-identity NAME --stage-json DRAFT.json...` and `sizing-gate NAME --stage-json
+  DRAFT.json...` take the draft production stages (each file one JSON stage object with `id`, `manifest`, `sizing`, ... or `--manifest FILE`,
+  a list of stages, or a whole TASK.json, so one call previews a whole task) plus the task name, which may be a task that does not exist
+  yet (judged with the account ledger and gates, no task state). A stage that declares `sizing.record` or `sizing.canary` counts as part of
+  a fan-out, so a lone draft of a shared-record group gets the same HELD the registered stage will. They print the identity or the verdict
+  and register and write nothing. Steps: (1) register the measuring Job, (2) preview
   the production stage with `--stage-json`: `sizing-identity` prints the identity the record will carry (it needs a `sizing` block, so
   it cannot run on the canary itself: the canary is exempt), `sizing-gate` prints what the gate would say once the canary is done
   and its record exists (before that it holds with "a completed measuring Job ..." or "sizing record is missing", as the real gate
