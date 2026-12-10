@@ -217,7 +217,7 @@ def render_digest(hours):
     live = [(n, _m_state.task_load(n)) for n in _m_state.task_names()]
     live = [(n, t) for n, t in live if t and t["status"] in _m_state.TASK_LIVE]
     lines.append("\n## Running tasks (%d)" % len(live))
-    lines += ["- %s [%s] %s  (%s)" % (n, t["status"], ", ".join("%s=%s" % (s["id"], s["state"]) for s in t["stages"]),
+    lines += ["- %s [%s] %s  (%s)" % (n, t["status"], ", ".join("%s=%s" % (s["id"], _m_state.stage_label(s)) for s in t["stages"]),
                                   _m_wake.origin_plain(t.get("origin"))) for n, t in live] or ["- none"]
     pl = _m_plan_commands.plan_names()
     if pl:

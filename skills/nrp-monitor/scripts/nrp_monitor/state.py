@@ -582,6 +582,11 @@ def tev(t, msg):
     log("task %s: %s" % (t["name"], msg[:300]))
 
 
+def stage_label(s):
+    """The state shown in `task list`, `status` and the digest: a pending stage whose code pins are still empty is waiting for reship."""
+    return "waiting for reship" if s["state"] == "pending" and s.get("reship_wait") else s["state"]
+
+
 def tstage(t, sid):
     return next(s for s in t["stages"] if s["id"] == sid)
 

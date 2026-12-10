@@ -70,10 +70,15 @@ Use `braingeneerscache`, the bucket Workflows uses, for code bundles including
 those from private repos. Lab credentials can read those bundles. The task
 branch uses the source repo's existing access settings, including public visibility.
 
-1. Declare the directories in `code.dirs`. The bundle preserves paths from the clone root. The shipper commits
+1. Declare the directories in `code.dirs`: each entry must be an existing folder inside the clone, not a file and not a symlink (`task add`
+   and `task code` refuse anything else with "code directory X must be a folder inside the clone without symlinks"; to ship one file, list its
+   parent folder). The bundle preserves paths from the clone root. The shipper commits
    changes in those directories on the task branch and packs the selected regular files directly from that
    commit. Untracked files require a repeatable `--add PATH`. Credential-like paths
    are refused before a push or upload, even when declared. Symlinks and excluded caches stay out of the archive.
+   A stage whose manifest declares `NRP_CODE_URI` but whose `NRP_CODE_URI`, `NRP_CODE_SHA256` or `NRP_CODE_COMMIT` is still empty is never
+   submitted: the pass holds it as `waiting for reship` (shown in `task list`, `task show` and the digest; one `waiting-reship` digest row,
+   no failure, no wake) until `nrp-task reship JOB` fills the pins, then submits it on the next pass.
 2. Use `NRP_TASK=<task> nrp-task ship NAME [--from SUBDIR] [--add PATH ...]` to print the Job container env and a startup command
    that downloads, verifies the SHA-256, extracts and runs from the bundle root. `NAME` starts with the task name.
    `--from` selects one directory for this invocation. The manifest records that selection for recovery.

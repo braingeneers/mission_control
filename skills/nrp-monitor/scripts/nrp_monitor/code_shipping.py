@@ -67,17 +67,29 @@ def shipping_adapter(code, manifest=None):
     return pv3 if pv3.matches(code, manifest) else None
 
 
+DIR_HINT = "; to ship a file, list its parent folder in code.dirs"
+
+
+def dir_error(name):
+    return "code directory %s must be a folder inside the clone without symlinks" % name
+
+
+def dir_ok(clone, name):
+    """True when `name` is an existing plain folder inside the clone (no file, no symlink, no escape)."""
+    rel = Path(name)
+    source = Path(clone).resolve() / rel
+    return not (rel.is_absolute() or ".." in rel.parts or not source.is_dir() or source.resolve() != source)
+
+
 def code_dirs(code, override=None):
     """Resolve declared paths inside the clone, retaining their clone-relative layout."""
     clone = Path(code["clone"]).resolve()
     requested = [override] if override is not None else code.get("dirs") or [code.get("subdir") or "."]
     paths = []
     for name in requested:
-        rel = Path(name)
-        source = clone / rel
-        if rel.is_absolute() or ".." in rel.parts or not source.is_dir() or source.resolve() != source:
-            raise state.ChainError("code directory %s must be a folder inside the clone without symlinks" % name)
-        paths.append(rel)
+        if not dir_ok(clone, name):
+            raise state.ChainError(dir_error(name))
+        paths.append(Path(name))
     return clone, paths
 
 
@@ -389,6 +401,19 @@ def code_container(doc, *, required=True):
     if selected or required:
         raise state.ChainError("declare %s in exactly one Job container before reshipping" % URI_ENV)
     return None
+
+
+RESHIP_WAIT = "WAITING FOR RESHIP:"
+
+
+def unshipped_pins(doc):
+    """Names of the NRP_CODE_* pins that are empty in a Job that ships code (it declares NRP_CODE_URI); [] when all are set or
+    the Job ships no code. A stage in this state sits between `task add` and `nrp-task reship`."""
+    container = code_container(doc, required=False)
+    if container is None:
+        return []
+    values = {e.get("name"): e.get("value") for e in container.get("env") or []}
+    return [name for name in (URI_ENV, SHA_ENV, COMMIT_ENV) if not isinstance(values.get(name), str) or not values[name].strip()]
 
 
 def rewrite_env(container, values):

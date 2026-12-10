@@ -27,7 +27,7 @@ def cmd_task_list(a):
         print("no tasks")
     for n in names:
         t = _m_state.task_load(n)
-        print("%-12s %-28s %s  retries %d/%d  %s  <%s>" % (t["status"], n, ", ".join("%s=%s" % (s["id"], s["state"]) for s in t["stages"])[:70],
+        print("%-12s %-28s %s  retries %d/%d  %s  <%s>" % (t["status"], n, ", ".join("%s=%s" % (s["id"], _m_state.stage_label(s)) for s in t["stages"])[:70],
               len(t["attempts"]), t["max_retries"], (t.get("reason") or "")[:80],
               (t.get("origin") or {}).get("title") or _m_state.ORIGIN_MISSING))
     return 0
@@ -77,8 +77,11 @@ def cmd_task_code(a):
         if not os.path.isabs(os.path.expanduser(x)) and not (clone / x).is_dir() and code.get("subdir"):
             _m_task_registry.git("sparse-checkout", "add", x, cwd=str(clone))
             _m_task_registry.git("checkout", "-q", cwd=str(clone))
+        if x in code.get("dirs", []) and ((clone / x).is_symlink() or (clone / x).exists()) and not code_shipping.dir_ok(clone, x):
+            sys.exit("task code refused: " + code_shipping.dir_error(x) + code_shipping.DIR_HINT)
         if not os.path.isabs(os.path.expanduser(x)) and not (clone / x).is_dir():
-            sys.exit("task code refused: %s is not in the task's code clone %s (it must be committed in %s)" % (x, clone, code["repo"]))
+            sys.exit("task code refused: %s is not in the task's code clone %s (it must be committed in %s)%s"
+                     % (x, clone, code["repo"], code_shipping.DIR_HINT if x in code.get("dirs", []) else ""))
     try:
         adapter = code_shipping.shipping_adapter(code, t["stages"][0]["manifest"])
         if adapter:
@@ -190,7 +193,7 @@ def cmd_task_show(a):
             print("  util waiver %s %s until %s (given %s): %s" % ("ACTIVE" if _m_util.waiver_active(t, w) else "ended", w.get("job", "?"), _m_state.iso(w["until"]) if w.get("until") else "?",
                   _m_state.iso(w["at"]) if w.get("at") else "?", (w.get("reason") or "")[:200]))
     for s in t["stages"]:
-        print("  %-14s %-8s %s attempt %d  %s" % (s["id"], s["state"], s["job"], s.get("attempt", 1), s["manifest"]))
+        print("  %-14s %-8s %s attempt %d  %s" % (s["id"], _m_state.stage_label(s), s["job"], s.get("attempt", 1), s["manifest"]))
         provenance = s.get("done_code") or s.get("submitted_code")
         if provenance:
             unpushed = provenance.get("NRP_CODE_PUSHED") == "false"

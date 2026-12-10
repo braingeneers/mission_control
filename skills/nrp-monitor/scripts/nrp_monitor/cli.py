@@ -98,6 +98,9 @@ def cmd_status(a):
     # counts are registrations, not Kubernetes Jobs: a task covers many Jobs (its stages), a legacy `add` covers one
     n_stage_jobs = sum(1 for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if s["state"] == "running")
     desc = "%d task(s) (%d running stage Job(s)) and %d legacy watched job(s) active" % (len(tasks), n_stage_jobs, len(watching))
+    n_reship = sum(1 for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if _m_state.stage_label(s) == "waiting for reship")
+    if n_reship:
+        desc += "; %d stage(s) waiting for reship (`nrp-task reship JOB`)" % n_reship
     if active and (age is None or age > _m_state.HEART_WARN_S):
         print("WARNING: nrp-monitor %s but %s; nothing is being submitted, checked or notified. Start: "
               "sh -c 'while :; do nrp-monitor run; sleep 300; done'" %

@@ -111,6 +111,10 @@ def _do_submit(n, sid, reason, by):
     if probs:
         return False, "manifest refused: " + "; ".join(probs)
     doc = _m_task_registry.manifest_doc(s["manifest"])
+    empty = code_shipping.unshipped_pins(doc)
+    if empty and t.get("code"):
+        return False, ("%s the manifest's %s %s empty; run `nrp-task reship %s` (the stage is submitted by the next pass once the pins are set)"
+                       % (code_shipping.RESHIP_WAIT, ", ".join(empty), "is" if len(empty) == 1 else "are", s["job"]))
     if gpu_retry_unchanged(s, doc):
         return False, GPU_REDESIGN_REQUIRED
     fingerprint = job_fingerprint(doc)
@@ -200,6 +204,7 @@ def _do_submit(n, sid, reason, by):
             if s2.get("sizing_oom_pending") == sizing["record"]:          # the one raised retry after an OOM: stale from now on
                 s2["sizing_stale"] = s2.pop("sizing_oom_pending")
         s2.pop("sizing_hold", None)
+        s2.pop("reship_wait", None)
         s2.pop("wave", None)
         if wave:
             wave["stepped"] = _m_state.now()

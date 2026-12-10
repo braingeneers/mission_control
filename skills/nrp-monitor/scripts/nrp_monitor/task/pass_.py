@@ -205,6 +205,14 @@ def advance_task(n, jobs, a):
                 _m_notify.digest("done", message, n)
                 continue
             ok, msg = _m_stage_jobs.do_submit(n, s["id"], "stage ready", "monitor")
+            from .. import code_shipping as _m_code_shipping
+            if not ok and msg.startswith(_m_code_shipping.RESHIP_WAIT):        # pins still empty between task add and reship: a wait, not a failure
+                if s.get("reship_wait") != msg:
+                    _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).update(reship_wait=msg))
+                    _m_notify.digest("waiting-reship", f"stage {s['id']}: {msg}", n)
+                continue
+            if s.get("reship_wait"):
+                _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).pop("reship_wait", None))
             if not ok and msg.startswith("SIZING HOLD:"):
                 if s.get("sizing_hold") != msg:
                     _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).update(sizing_hold=msg))

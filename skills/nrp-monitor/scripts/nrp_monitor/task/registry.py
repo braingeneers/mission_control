@@ -345,6 +345,10 @@ def clone_code(name, code, warn):
         if skipped:
             warn.append("%d untracked file(s) under %s are NOT in the clone (not source or over %d MiB; e.g. %s); commit them or set code.commit"
                         % (len(skipped), sub or repo, _m_state.CLONE_MAX_FILE >> 20, skipped[0]))
+    from .. import code_shipping                                    # a file or symlink in code.dirs would only fail later, at reship
+    for x in dirs:
+        if not code_shipping.dir_ok(dest, x):
+            raise _m_state.ChainError(code_shipping.dir_error(x) + code_shipping.DIR_HINT)
     out = {"repo": str(repo), "base": sha, "clone": str(dest), "branch": "monitor/" + name, "subdir": sub,
            "snapshot": git("rev-parse", "HEAD", cwd=str(dest)).stdout.strip()}         # past here = commits a fixer made, not task-add copies
     if code.get("full_checkout"):
@@ -740,6 +744,13 @@ def run_preflight(task, warn):
             warn.append("NRP preflight warnings for %s: %s" % (manifest, result.stdout.strip()[-400:]))
 
 
+def handoff_warning(why):
+    return ("no handoff: %s, so the agents that fix or continue this task later start with only the task fields. After the monitor is "
+            "started, write the handoff from templates/handoff.md (`## Registrar`: what is being done and why, what each stage produces, "
+            "what to check, decisions made, what NOT to do, where the code and outputs are) and set \"handoff\": \"PATH\" in the task file: "
+            "register first, then attach with `nrp-monitor task handoff NAME FILE`." % why)
+
+
 def task_add_raw(raw, src_file, by="session", parent=None):
     """Register a task. by = "session" (a person or chat: `task add`) or "continuation" (the plan agent, via `nrp-task next-add`)."""
     from .. import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -791,10 +802,7 @@ def task_add_raw(raw, src_file, by="session", parent=None):
     except _m_state.ChainError as e:
         sys.exit("task refused: %s" % e)
     if htext is None or hthin:
-        msg = ("no handoff: %s, so the agents that fix or continue this task later start with only the task fields. After the monitor is "
-               "started, write the handoff from templates/handoff.md (`## Registrar`: what is being done and why, what each stage produces, "
-               "what to check, decisions made, what NOT to do, where the code and outputs are) and set \"handoff\": \"PATH\" in the task file."
-               % hwhy)
+        msg = handoff_warning(hwhy)
         if os.environ.get("NRP_MONITOR_REQUIRE_HANDOFF") and by == "session":     # a continue agent registering the next step is only warned
             sys.exit("task refused: " + msg)
         warn.append(msg)
