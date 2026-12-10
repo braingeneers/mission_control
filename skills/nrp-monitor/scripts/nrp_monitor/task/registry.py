@@ -717,20 +717,36 @@ def cmd_task_add(a):
             raw["origin"] = _m_wake.origin_overlay(raw.get("origin"), a)
     except _m_state.ChainError as e:
         sys.exit("task refused: %s" % e)
-    return task_add_raw(raw, a.file, by="session")
+    return task_add_raw(raw, a.file, by="session", preflight=not getattr(a, "no_preflight", False))
 
 
-def run_preflight(task, warn):
-    override = os.environ.get("NRP_PREFLIGHT_PATH")
-    root = Path.home() / ".claude/plugins"
-    script = (Path(override).expanduser() if override else
-              next(iter(sorted(root.rglob("nrp_preflight.py"), reverse=True)), None))
+PREFLIGHT_MISSING = ("preflight unavailable: set preflight_path in the monitor config (~/.local/state/nrp-monitor/config.json, or "
+                     "NRP_PREFLIGHT_PATH) to nrp_preflight.py from the NRP plugin")
+
+
+def preflight_script():
+    """The NRP preflight script: NRP_PREFLIGHT_PATH, then `preflight_path` in config.json, then a plugin copy under ~/.claude/plugins.
+    None when nothing is configured or installed; a configured path is returned as is (the caller checks it is a file)."""
+    from .. import state as _m_state
+    configured = os.environ.get("NRP_PREFLIGHT_PATH") or _m_state.OWNER.get("preflight_path")
+    if configured:
+        return Path(str(configured)).expanduser()
+    return next(iter(sorted((Path.home() / ".claude/plugins").rglob("nrp_preflight.py"), reverse=True)), None)
+
+
+def run_preflight(task, warn, enabled=True):
+    """Check every manifest with the NRP preflight before registering. No script is an error, never a silent skip: only an explicit
+    `task add --no-preflight` (tests) skips it, and that is said in the warnings."""
+    script = preflight_script()
     manifests = sorted({stage["manifest"] for stage in task["stages"] if stage.get("manifest")})
     if not manifests:
         return
-    if script is None or not script.is_file():
-        warn.append("NRP preflight skipped: install the Claude NRP plugin or set NRP_PREFLIGHT_PATH")
+    if not enabled:
+        warn.append("NRP preflight SKIPPED by --no-preflight (tests only)")
         return
+    if script is None or not script.is_file():
+        from .. import state as _m_state
+        raise _m_state.ChainError(PREFLIGHT_MISSING + ("" if script is None else " (%s is not a file)" % script))
     from .. import state
     env = dict(os.environ)
     env.pop("NRP_PREFLIGHT_ALLOW", None)
@@ -751,7 +767,7 @@ def handoff_warning(why):
             "register first, then attach with `nrp-monitor task handoff NAME FILE`." % why)
 
 
-def task_add_raw(raw, src_file, by="session", parent=None):
+def task_add_raw(raw, src_file, by="session", parent=None, preflight=True):
     """Register a task. by = "session" (a person or chat: `task add`) or "continuation" (the plan agent, via `nrp-task next-add`)."""
     from .. import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .. import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -782,7 +798,7 @@ def task_add_raw(raw, src_file, by="session", parent=None):
         for name in [t["name"], *(stage["job"] for stage in t["stages"])]:
             if not name.startswith(prefix) or name == prefix:
                 raise _m_state.ChainError("task and Job names must start with %s (got %s)" % (prefix, name))
-        run_preflight(t, warn)
+        run_preflight(t, warn, preflight)
     except (_m_state.ChainError, OSError, subprocess.TimeoutExpired) as e:
         sys.exit("task refused: %s" % e)
     if od:

@@ -195,12 +195,15 @@ class T(unittest.TestCase):
         shutil.copy(HERE / "nrp-task", self.bin / "nrp-task")
         shutil.copytree(HERE / "templates", self.state / "templates")
         # Preserve coverage of the switchable pre-deputy ladder; batch A tests exercise default-on separately.
-        (self.state / "config.json").write_text(json.dumps({"nrp_username": "alice", "nrp_user_annotation": USER, "deputy_enabled": False, "ladder": {"triage_judge": True}}))
+        stub = self.tmp / "nrp_preflight.py"                                    # `task add` refuses without a preflight script
+        stub.write_text("print('RESULT=ok')\n")
+        (self.state / "config.json").write_text(json.dumps({"nrp_username": "alice", "nrp_user_annotation": USER, "deputy_enabled": False, "ladder": {"triage_judge": True},
+                                                            "preflight_path": str(stub)}))
         (self.fake / "cluster.json").write_text('{"jobs": {}}')
         (self.fake / "s3.json").write_text("[]")
         self.env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.tmp), "NRP_MONITOR_OWNER_NAME": "Sam", "FAKE_DIR": str(self.fake),
                     "NRP_MONITOR_STATE": str(self.state), "NRP_MONITOR_NRP_USERNAME": "alice", "NRP_MONITOR_USER_ANNOTATION": USER, "NRP_TASK_CACHE": str(self.tmp / "cache"),
-                    "NRP_MONITOR_NO_PUSH": "1", "NRP_MONITOR_SLACK_URL": "http://127.0.0.1:9/never"}
+                    "NRP_MONITOR_NO_PUSH": "1", "NRP_MONITOR_SLACK_URL": "http://127.0.0.1:9/never", "NRP_PREFLIGHT_PATH": str(stub)}
         self.env.update(wake_env(self.tmp))
         # a code repo with a bug
         self.repo = self.tmp / "repo"

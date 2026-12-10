@@ -21,9 +21,15 @@ os.environ["KUBECONFIG"] = str(_DENY_DIR / "empty-kubeconfig")
 (_DENY_DIR / "empty-kubeconfig").write_text("apiVersion: v1\nkind: Config\n")
 
 
+# `task add` refuses without a preflight script. Tests get an explicit always-ok stub; the preflight tests set their own path.
+_PREFLIGHT_STUB = Path(_COLLECTION_HOME.name) / "stub_nrp_preflight.py"
+_PREFLIGHT_STUB.write_text("print('RESULT=ok')\n")
+
+
 @pytest.fixture(autouse=True)
 def isolated_wakes(monkeypatch, tmp_path):
     env = wake_env(tmp_path / 'wake-isolation')
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setenv('NRP_PREFLIGHT_PATH', str(_PREFLIGHT_STUB))
     monkeypatch.setenv('PATH', str(Path(env['NRP_MONITOR_T3_BIN']).parent) + os.pathsep + os.environ['PATH'])

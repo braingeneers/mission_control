@@ -306,8 +306,10 @@ def cmd_task_handoff(a):
     t = _m_state.task_load(a.name)
     if not t:
         sys.exit("no task %s" % a.name)
-    if t.get("handoff"):
-        sys.exit("task %s already has a handoff: the Registrar is written once and agents only add to the other sections" % a.name)
+    replace = bool(getattr(a, "replace", False)) and bool(t.get("handoff"))
+    if t.get("handoff") and not replace:
+        sys.exit("task %s already has a handoff: the Registrar is written once and agents only add to the other sections "
+                 "(a person can replace it after a code fix: `nrp-monitor task handoff %s FILE --replace`)" % (a.name, a.name))
     try:
         text, thin, why = _m_wake.handoff_load(a.file, str(Path.cwd() / "x"))
     except _m_state.ChainError as e:
@@ -323,11 +325,22 @@ def cmd_task_handoff(a):
     src = _m_wake.handoff_path(a.file, str(Path.cwd() / "x"))
 
     def attach(t):
+        if replace:
+            if not t.get("handoff"):
+                return False
+            _m_wake.handoff_replace(t, text, thin, src)
+            return None
         if t.get("handoff"):
             return False
         _m_wake.handoff_attach(t, text, thin, src)
     if not _m_state.task_txn(a.name, attach):
         sys.exit("task %s changed while attaching; run `nrp-monitor task show %s`" % (a.name, a.name))
+    if replace:
+        from . import notify as _m_notify
+        _m_notify.digest("handoff-replaced", "handoff Registrar of %s replaced by a person (agent sections kept)" % a.name, a.name)
+        print("handoff Registrar replaced on %s (copy: %s); the Fix log, Continuation and For the owner sections were kept"
+              % (a.name, _m_state.task_dir(a.name) / "handoff.md"))
+        return 0
     print("handoff attached to %s (copy: %s)" % (a.name, _m_state.task_dir(a.name) / "handoff.md"))
     return 0
 

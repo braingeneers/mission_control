@@ -30,6 +30,12 @@ confirmed, attach it afterwards:
 Both validate the file and copy it to `<state>/tasks/NAME/handoff.md`. That copy is the only one agents ever see (the
 scheduler cannot read `~/Desktop`), and `handoff.orig.md` beside it is the unmodified original. Edit your source file
 afterwards and nothing changes. A task that already has a handoff keeps it: the Registrar is written once.
+After a code fix makes the Registrar wrong, a person (or the registering agent) can update it:
+
+    nrp-monitor task handoff NAME FILE --replace
+
+`--replace` validates the new file like an attach, swaps in its `## Registrar`, refreshes `handoff.orig.md` and the stored hash, keeps the
+Fix log, Continuation and For the owner sections the agents wrote, logs a task event and a `handoff-replaced` digest row. Agents cannot do it.
 `nrp-monitor task show NAME` prints `handoff: accepted, Registrar intact, ...` and the number of entries in each
 section; `handoff: none` means nothing was accepted.
 

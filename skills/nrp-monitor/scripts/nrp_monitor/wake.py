@@ -304,6 +304,25 @@ def handoff_attach(t, text, thin, source):
     _m_state.tev(t, "handoff accepted (%d characters in the Registrar%s)" % (handoff_chars(handoff_body(handoff_split(text), "Registrar")), ", thin" if thin else ""))
 
 
+def handoff_replace(t, text, thin, source):
+    """Replace the Registrar of an attached handoff (a person, after a code fix); the agents' Fix log, Continuation and For the owner
+    sections stay. handoff.orig.md (the restore source) and the stored hash follow the new Registrar. Inside task_txn."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    d = _m_state.task_dir(t["name"])
+    current = d / "handoff.md"
+    new_secs = handoff_split(text)
+    if current.exists():
+        secs = handoff_set(handoff_split(current.read_text()), "Registrar", handoff_body(new_secs, "Registrar"))
+        merged = handoff_join(secs)
+    else:
+        merged = text
+    handoff_write(current, merged)
+    handoff_write(d / "handoff.orig.md", text)
+    t["handoff"].update(registrar_sha256=handoff_sha(handoff_split(merged)), thin=thin, replaced=_m_state.now(), source=str(source))
+    _m_state.tev(t, "handoff Registrar replaced by a person (%d characters%s); agent sections kept"
+                 % (handoff_chars(handoff_body(new_secs, "Registrar")), ", thin" if thin else ""))
+
+
 def handoff_clean(s, limit):
     """Agent text for the file: control characters out, nothing that can open a heading, a fence or a comment (an entry must not
     be able to start a new section or hide the rest of the file)."""

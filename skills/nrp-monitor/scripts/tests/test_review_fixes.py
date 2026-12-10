@@ -184,15 +184,16 @@ def test_manifest_rejects_restart_ttl_storage_backoff_and_trailing_sleep(tmp_pat
                ["backoffLimit", "ttlSecondsAfterFinished", "restartPolicy", "ephemeral-storage", "trailing"])
 
 
-def test_preflight_runs_for_each_manifest_and_warns_once_when_missing(tmp_path, monkeypatch):
+def test_preflight_runs_for_each_manifest_and_refuses_when_missing(tmp_path, monkeypatch):
     script = tmp_path / "nrp_preflight.py"
     args = []
     monkeypatch.setenv("NRP_PREFLIGHT_PATH", str(script))
     monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: args.append(argv) or completed())
     task = {"stages": [{"manifest": name} for name in ("a.yaml", "b.yaml", "a.yaml")]}
     warnings = []
-    registry.run_preflight(task, warnings)
-    assert len(warnings) == 1 and not args
+    with pytest.raises(state.ChainError, match="preflight unavailable: set preflight_path"):
+        registry.run_preflight(task, warnings)
+    assert not args
     script.touch()
     registry.run_preflight(task, [])
     assert [argv[-1] for argv in args] == ["a.yaml", "b.yaml"]

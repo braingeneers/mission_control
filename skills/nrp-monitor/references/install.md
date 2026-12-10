@@ -47,6 +47,10 @@ included unverified. The Gemini CLI runner exists for the triage tier only (agen
    can instead be an environment variable: `NRP_MONITOR_USER_ANNOTATION`, `NRP_MONITOR_SLACK_USER`,
    `NRP_MONITOR_OWNER_LABEL`, `NRP_MONITOR_OWNER_NAME`. `owner_name` is how DMs and agent prompts refer to you (default: the
    label). `code_python` is optional: the interpreter that runs `nrp-task code-test` (it needs pytest) and `reship`; by default the one that runs the script, which under launchd may be a system Python without pytest.
+   `preflight_path` is the NRP manifest preflight run by `nrp-monitor task add`: the absolute path of `nrp_preflight.py` from the NRP plugin
+   (`plugins/nrp-nautilus/skills/nrp/scripts/nrp_preflight.py` in the sdsc-marketplace checkout). Lookup order: `NRP_PREFLIGHT_PATH`, then
+   `preflight_path`, then a copy under `~/.claude/plugins`. If none is found `task add` refuses ("preflight unavailable: set
+   preflight_path"); it never skips silently. `task add --no-preflight` exists for tests only.
 3. `sh "<SKILL>/scripts/install.sh" --schedule` enables the scheduler. `--launchd` is an alias.
    On Linux without an available systemd user manager, add the printed line with `crontab -e`.
    Verify with `nrp-monitor status` (heartbeat within 10 minutes) and `nrp-monitor agents test`.
