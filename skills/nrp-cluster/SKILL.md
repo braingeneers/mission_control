@@ -91,9 +91,11 @@ Python submitters. The Claude Bash hook returns quickly and silently for
 unrelated commands. It misses variable paths such as `kubectl apply -f "$var"`,
 piped manifests, wrapped commands such as `env`, `timeout`, and `bash -c`, and
 submissions through `nrp-task`, `nrp-monitor`, or the launchd monitor.
-`nrp-monitor task add` runs its own preflight on registered manifests when
-the script is available. For a local plugin checkout, export its script path
-as `NRP_PREFLIGHT_PATH` for the monitor. Leave `NRP_PREFLIGHT_ALLOW` unset.
+`nrp-monitor task add` runs its own preflight on registered manifests with the
+pinned copy of `nrp_preflight.py` bundled in nrp-monitor
+(`~/.local/bin/nrp_monitor/vendor/nrp_preflight/`; an installed NRP skill or
+`NRP_PREFLIGHT_PATH` takes precedence) and refuses to register without a script.
+Leave `NRP_PREFLIGHT_ALLOW` unset.
 If the script is unavailable, report the gap and always use server-side dry-run. Follow [Deploy](.agent/workflows/deploy-job.md)
 for script setup and the check order.
 

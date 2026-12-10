@@ -15,8 +15,11 @@ skipped before, probably since the thin-layer code), and `task handoff --replace
 **Update 13:40:** follow-up 9 is done and installed (2670d57; 978 tests pass, 1 pre-existing pty failure). Preflight had never run since
 2026-11-25 (433 task adds skipped). Now `preflight_path` points to the sdsc-marketplace clone (branch nrp-nautilus-0.3.0 @98bc617, not
 main, which lacks the script), and `task add` refuses without it. `task handoff --replace` exists. The implementer's work is complete.
-Open for Hunter: preflight depends on a local clone on a non-main branch. Recommend installing NRP's plugin properly, or pinning the
-clone to a tag.
+Decision 1 is settled (Hunter, 2026-12-10, "Bundle a pinned copy"): the bundled pinned copy of NRP's `nrp_preflight.py` ships inside nrp-monitor
+(`skills/nrp-monitor/scripts/nrp_monitor/vendor/nrp_preflight/`, commit 98bc617 of NRP's open PR #1, Apache-2.0, `UPSTREAM.md` records the
+sha256 and the removal plan) until PR #1 merges. Lookup order: `NRP_PREFLIGHT_PATH`, config `preflight_path`, an official NRP skill install,
+the bundled copy. The weekly drift check compares the copy with NRP's `main` and the PR head and says "PR merged: add NRP's skill as a catalog
+member and remove the bundled copy" or "update the bundled copy".
 **In flight (history):** implementer = T3 delegate thread "NRP sizing redesign (Claude, continue)" (Sonnet), follow-ups:
 1 `--stage-json` preview plus clearer canary messages; 2 automatic sizing record on canary completion (wake only on refusal);
 3 `small_gpu_stage` (≤30 GPU-min: one pod, no canary); 4 combined task flow, cross-task `sizing.canary` TASK/STAGE, shared

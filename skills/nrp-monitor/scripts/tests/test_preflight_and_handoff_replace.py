@@ -32,19 +32,42 @@ def home(tmp_path, monkeypatch):
 
 # ---- a: lookup order -----------------------------------------------------------------------------------------------
 
-def test_lookup_order_is_env_then_config_then_plugins(home, monkeypatch):
+def test_lookup_order_is_env_then_config_then_official_skill_then_plugins_then_bundled(home, monkeypatch):
+    assert registry.preflight_script() == registry.BUNDLED_PREFLIGHT         # nothing else installed: the pinned copy ships in the package
     plugin = script(home / 'home/.claude/plugins/cache/nrp/scripts/nrp_preflight.py')
+    assert registry.preflight_script() == plugin
+    skill = script(home / 'home/.claude/skills/nrp/scripts/nrp_preflight.py')
+    assert registry.preflight_script() == skill
     configured = script(home / 'configured.py')
     from_env = script(home / 'env.py')
-    assert registry.preflight_script() == plugin
     monkeypatch.setattr(state, 'OWNER', {'preflight_path': str(configured)})
     assert registry.preflight_script() == configured
     monkeypatch.setenv('NRP_PREFLIGHT_PATH', str(from_env))
     assert registry.preflight_script() == from_env
 
 
-def test_nothing_configured_or_installed_finds_nothing(home):
+def test_the_bundled_copy_is_the_pinned_upstream_file():
+    """UPSTREAM.md records the sha256 of the unmodified upstream script; the copy must still match it."""
+    import hashlib
+    vendor = registry.BUNDLED_PREFLIGHT.parent
+    sha = hashlib.sha256(registry.BUNDLED_PREFLIGHT.read_bytes()).hexdigest()
+    assert sha in (vendor / 'UPSTREAM.md').read_text()
+    assert (vendor / 'LICENSE').read_text().startswith('Apache License')
+    assert not any(p.is_symlink() for p in vendor.rglob('*'))                # Braingeneers One's suite.py refuses symlinks
+
+
+def test_the_bundled_copy_runs_and_checks_a_manifest(home, tmp_path):
+    manifest = tmp_path / 'job.json'
+    manifest.write_text('{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "x"}, "spec": {"template": {"spec": {"containers": []}}}}')
+    out = subprocess.run([sys.executable, str(registry.preflight_script()), str(manifest)], capture_output=True, text=True, timeout=60)
+    assert 'RESULT=' in out.stdout, out.stdout + out.stderr
+
+
+def test_nothing_configured_installed_or_bundled_finds_nothing(home, monkeypatch):
+    monkeypatch.setattr(registry, 'BUNDLED_PREFLIGHT', home / 'gone/nrp_preflight.py')
     assert registry.preflight_script() is None
+    with pytest.raises(state.ChainError, match='preflight unavailable: set preflight_path'):
+        registry.run_preflight(TASK, [])
 
 
 def test_a_configured_path_expands_the_home_marker(home, monkeypatch):
@@ -71,7 +94,8 @@ def test_the_config_key_is_read_from_config_json(tmp_path, monkeypatch):
 TASK = {'stages': [{'manifest': 'a.yaml'}, {'manifest': 'b.yaml'}]}
 
 
-def test_task_add_refuses_when_no_preflight_script_is_found(home):
+def test_task_add_refuses_when_no_preflight_script_is_found(home, monkeypatch):
+    monkeypatch.setattr(registry, 'BUNDLED_PREFLIGHT', home / 'gone/nrp_preflight.py')
     with pytest.raises(state.ChainError, match='preflight unavailable: set preflight_path'):
         registry.run_preflight(TASK, [])
 
@@ -112,7 +136,8 @@ def test_task_add_cli_takes_no_preflight_and_passes_it_on():
         assert seen['preflight'] is expected
 
 
-def test_cmd_task_add_refuses_end_to_end_without_a_script(home):
+def test_cmd_task_add_refuses_end_to_end_without_a_script(home, monkeypatch):
+    monkeypatch.setattr(registry, 'BUNDLED_PREFLIGHT', home / 'gone/nrp_preflight.py')
     with patch.object(registry, 'load_chain_file', lambda p: [{}]), patch('nrp_monitor.wake.origin_overlay', lambda o, a: o), \
             patch.object(registry, 'validate_task', lambda raw, warn, plan_gpu=None: dict(
                 name='alice-t', stages=[{'job': 'alice-j', 'manifest': 'a.yaml'}], code=None)), \

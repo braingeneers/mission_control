@@ -1,6 +1,7 @@
 """Weekly sizing observations and safeguards for replacement actions."""
 import hashlib
 import json
+import urllib.error
 import urllib.request
 from collections import Counter
 from html.parser import HTMLParser
@@ -154,21 +155,71 @@ def policy_fingerprints():
             "memory_rules": hashlib.sha256(json.dumps(expressions).encode()).hexdigest()}
 
 
+PREFLIGHT_REPO = "nrp-nautilus/sdsc-marketplace"
+PREFLIGHT_FILE = "plugins/nrp-nautilus/skills/nrp/scripts/nrp_preflight.py"
+PREFLIGHT_PR = 1
+MERGED_TEXT = "NRP's nrp_preflight.py is now on the main branch of %s (PR #%d merged): add NRP's skill as a catalog member and remove the bundled copy" % (
+    PREFLIGHT_REPO, PREFLIGHT_PR)
+
+
+def upstream_preflight_sha(repo, ref):
+    """sha256 of nrp_preflight.py at `ref` of `repo`, or None when that ref has no such file (HTTP 404). Other failures raise OSError."""
+    url = "https://raw.githubusercontent.com/%s/%s/%s" % (repo, ref, PREFLIGHT_FILE)
+    try:
+        with fetch(url) as response:
+            return hashlib.sha256(response.read()).hexdigest()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+
+
+def preflight_upstream():
+    """{"main": sha256 or None, "pr": sha256 or None, "pr_head": commit}: the script on NRP's main branch and at the head of PR #1."""
+    with fetch("https://api.github.com/repos/%s/pulls/%d" % (PREFLIGHT_REPO, PREFLIGHT_PR)) as response:
+        head = json.load(response)["head"]
+    repo = (head.get("repo") or {}).get("full_name") or PREFLIGHT_REPO
+    return {"main": upstream_preflight_sha(PREFLIGHT_REPO, "main"), "pr": upstream_preflight_sha(repo, head["sha"]), "pr_head": head["sha"]}
+
+
+def check_preflight_drift():
+    """Compare the bundled nrp_preflight.py (nrp_monitor/vendor/nrp_preflight/UPSTREAM.md) with NRP's main branch and PR #1 head.
+    Raises OSError/ValueError/KeyError/TypeError when GitHub cannot be read (the caller sends that to the digest only)."""
+    from .task import registry
+    bundled = registry.bundled_preflight()
+    if bundled is None:
+        notify.digest("sizing-drift", "the bundled nrp_preflight.py is missing from this install: reinstall nrp-monitor")
+        return
+    mine = hashlib.sha256(bundled.read_bytes()).hexdigest()
+    upstream = preflight_upstream()
+    if upstream["main"]:
+        notify.push(MERGED_TEXT, "preflight-pr-merged:" + upstream["main"])
+    differs = [name for name, sha in (("main", upstream["main"]), ("PR #%d head" % PREFLIGHT_PR, upstream["pr"])) if sha and sha != mine]
+    if differs:
+        notify.push("NRP's nrp_preflight.py on %s differs from the bundled copy (sha256 %s): update the bundled copy" % (" and ".join(differs), mine[:12]),
+                    "preflight-drift:%s:%s:%s" % (mine[:12], (upstream["main"] or "-")[:12], (upstream["pr"] or "-")[:12]))
+
+
 def check_drift():
     path = state.STATE / "sizing-policy-drift.json"
     old = notify.read_json(path, {})
     if state.now() - old.get("checked", 0) < 7 * 86400:
         return
+    failed = False
     try:
         current = policy_fingerprints()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         notify.digest("sizing-drift", "NRP policy drift check unavailable: " + str(exc)[:180])
-        notify.write_json(path, dict(old, checked=state.now() - 6 * 86400))
-        return
+        current, failed = {}, True
     changed = [key for key, value in current.items() if key in old and old[key] != value]
     if changed:
         notify.push("NRP sizing policy changed: " + ", ".join(changed), "sizing-policy-drift:" + ":".join(current.values()))
-    notify.write_json(path, dict(current, checked=state.now()))
+    try:
+        check_preflight_drift()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        notify.digest("sizing-drift", "NRP preflight drift check unavailable: " + str(exc)[:180])
+        failed = True
+    notify.write_json(path, dict(old, **current, checked=state.now() - 6 * 86400 if failed else state.now()))
 
 
 def on_refusal(namespace, message):

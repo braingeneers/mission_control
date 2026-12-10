@@ -31,6 +31,10 @@ class Install(unittest.TestCase):
             version = (HERE.parent / "VERSION").read_text().strip()
             self.assertIn('VERSION = "%s"' % version, Path(home, ".local/bin/nrp-monitor").read_text())
             self.assertIn("config.json is missing", r.stdout)
+            vendor = Path(home, ".local/bin/nrp_monitor/vendor/nrp_preflight")      # the bundled NRP preflight travels with the installed package
+            for name in ("nrp_preflight.py", "LICENSE", "UPSTREAM.md"):
+                self.assertTrue((vendor / name).is_file(), name)
+            self.assertEqual((vendor / "nrp_preflight.py").read_bytes(), (HERE / "nrp_monitor/vendor/nrp_preflight/nrp_preflight.py").read_bytes())
 
     def test_linux_installs_timer_or_prints_cron_entry(self):
         cases = [(True, None), (True, "--schedule"), (True, "--launchd"), (False, "--schedule")]

@@ -510,7 +510,7 @@ def test_policy_drift_alerts_once_per_change_and_checks_weekly(monitor):
     prints = iter([{'policy': 'a', 'memory_rules': 'm'}, {'policy': 'a', 'memory_rules': 'm'}, {'policy': 'b', 'memory_rules': 'm'}])
     clock = [1.8e9]
     with patch.object(sh, 'policy_fingerprints', lambda: next(prints)), patch.object(sh.notify, 'push', lambda *a, **k: pushed.append(a)), \
-            patch.object(state, 'now', lambda: clock[0]):
+            patch.object(sh, 'check_preflight_drift', lambda: None), patch.object(state, 'now', lambda: clock[0]):
         sh.check_drift()
         clock[0] += 86400
         sh.check_drift()                                           # too soon: not even fetched
@@ -520,6 +520,124 @@ def test_policy_drift_alerts_once_per_change_and_checks_weekly(monitor):
         clock[0] += 8 * 86400
         sh.check_drift()
     assert len(pushed) == 1 and 'policy' in pushed[0][0]
+
+
+# ---- bundled NRP preflight drift (nrp_monitor/vendor/nrp_preflight/UPSTREAM.md) -----------------------------------------------
+
+def preflight_world(monkeypatch, monitor, main, pr, tmp_path):
+    """Mock GitHub: `main` and `pr` are file bytes (None = 404). Returns (bundled sha256, urls fetched)."""
+    import hashlib
+    import io
+    import urllib.error
+    sh, registry = mod(monitor, 'sizing_health'), mod(monitor, 'task.registry')
+    bundled = tmp_path / 'nrp_preflight.py'
+    bundled.write_bytes(b'bundled\n')
+    monkeypatch.setattr(registry, 'BUNDLED_PREFLIGHT', bundled)
+    urls = []
+
+    def fake_fetch(url):
+        urls.append(url)
+        if url.endswith('/pulls/1'):
+            return io.BytesIO(json.dumps({'head': {'sha': 'abc123', 'repo': {'full_name': 'nrp-nautilus/sdsc-marketplace'}}}).encode())
+        body = main if '/main/' in url else pr if '/abc123/' in url else b'?'
+        if body is None:
+            raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+        return io.BytesIO(body)
+    monkeypatch.setattr(sh, 'fetch', lambda url: _Closing(fake_fetch(url)))
+    return hashlib.sha256(b'bundled\n').hexdigest(), urls
+
+
+class _Closing:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        return self.stream
+
+    def __exit__(self, *exc):
+        return False
+
+
+def run_preflight_drift(sh, monkeypatch):
+    pushed, digested = [], []
+    monkeypatch.setattr(sh.notify, 'push', lambda *a, **k: pushed.append(a))
+    monkeypatch.setattr(sh.notify, 'digest', lambda *a, **k: digested.append(a))
+    sh.check_preflight_drift()
+    return pushed, digested
+
+
+def test_preflight_drift_is_quiet_when_both_refs_match_or_have_no_script(monitor, monkeypatch, tmp_path):
+    sh = mod(monitor, 'sizing_health')
+    for main, pr in ((None, b'bundled\n'), (None, None)):
+        preflight_world(monkeypatch, monitor, main, pr, tmp_path)
+        assert run_preflight_drift(sh, monkeypatch) == ([], [])
+
+
+def test_preflight_drift_says_update_when_the_pr_head_differs(monitor, monkeypatch, tmp_path):
+    sh = mod(monitor, 'sizing_health')
+    _, urls = preflight_world(monkeypatch, monitor, None, b'newer\n', tmp_path)
+    pushed, digested = run_preflight_drift(sh, monkeypatch)
+    assert len(pushed) == 1 and 'update the bundled copy' in pushed[0][0] and 'PR #1 head' in pushed[0][0] and not digested
+    assert 'merged' not in pushed[0][0]
+    assert any(u.endswith('/nrp-nautilus/sdsc-marketplace/main/' + sh.PREFLIGHT_FILE) for u in urls)
+    assert any('/abc123/' in u for u in urls)
+
+
+def test_preflight_drift_announces_the_merge_when_main_has_the_script(monitor, monkeypatch, tmp_path):
+    sh = mod(monitor, 'sizing_health')
+    preflight_world(monkeypatch, monitor, b'bundled\n', b'bundled\n', tmp_path)
+    pushed, _ = run_preflight_drift(sh, monkeypatch)
+    assert [p[0] for p in pushed] == ["NRP's nrp_preflight.py is now on the main branch of nrp-nautilus/sdsc-marketplace (PR #1 merged): "
+                                      "add NRP's skill as a catalog member and remove the bundled copy"]
+    preflight_world(monkeypatch, monitor, b'merged and changed\n', b'merged and changed\n', tmp_path)
+    pushed, _ = run_preflight_drift(sh, monkeypatch)
+    assert len(pushed) == 2 and 'PR #1 merged' in pushed[0][0]
+    assert 'update the bundled copy' in pushed[1][0] and 'main and PR #1 head' in pushed[1][0]
+
+
+def test_preflight_drift_network_failure_goes_to_the_digest_only_and_retries_tomorrow(monitor, monkeypatch, tmp_path):
+    sh, state = mod(monitor, 'sizing_health'), mod(monitor, 'state')
+    preflight_world(monkeypatch, monitor, None, None, tmp_path)
+
+    def down(url):
+        raise OSError('network is unreachable')
+    monkeypatch.setattr(sh, 'fetch', down)
+    pushed, digested = [], []
+    monkeypatch.setattr(sh.notify, 'push', lambda *a, **k: pushed.append(a))
+    monkeypatch.setattr(sh.notify, 'digest', lambda *a, **k: digested.append(a))
+    monkeypatch.setattr(sh, 'policy_fingerprints', lambda: {'policy': 'a', 'memory_rules': 'm'})
+    monkeypatch.setattr(state, 'now', lambda: 1.8e9)
+    sh.check_drift()
+    assert not pushed and len(digested) == 1 and 'preflight drift check unavailable' in digested[0][1]
+    assert sh.notify.read_json(state.STATE / 'sizing-policy-drift.json', {})['checked'] == 1.8e9 - 6 * 86400    # tried again in a day
+
+
+def test_preflight_drift_http_error_other_than_404_is_a_failure_not_a_missing_script(monitor, monkeypatch, tmp_path):
+    import urllib.error
+    sh = mod(monitor, 'sizing_health')
+    preflight_world(monkeypatch, monitor, None, None, tmp_path)
+
+    def server_error(url):
+        raise urllib.error.HTTPError(url, 503, 'Unavailable', {}, None)
+    monkeypatch.setattr(sh, 'fetch', server_error)
+    with pytest.raises(OSError):
+        sh.check_preflight_drift()
+
+
+def test_check_drift_runs_the_preflight_comparison_weekly(monitor, monkeypatch, tmp_path):
+    sh, state = mod(monitor, 'sizing_health'), mod(monitor, 'state')
+    calls = []
+    monkeypatch.setattr(sh, 'check_preflight_drift', lambda: calls.append(1))
+    monkeypatch.setattr(sh, 'policy_fingerprints', lambda: {'policy': 'a', 'memory_rules': 'm'})
+    clock = [1.8e9]
+    monkeypatch.setattr(state, 'now', lambda: clock[0])
+    sh.check_drift()
+    clock[0] += 86400
+    sh.check_drift()
+    assert len(calls) == 1
+    clock[0] += 7 * 86400
+    sh.check_drift()
+    assert len(calls) == 2
 
 
 def test_refusal_with_zero_ledger_offenders_checks_drift_and_is_counted(monitor):

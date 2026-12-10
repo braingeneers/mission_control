@@ -720,18 +720,29 @@ def cmd_task_add(a):
     return task_add_raw(raw, a.file, by="session", preflight=not getattr(a, "no_preflight", False))
 
 
-PREFLIGHT_MISSING = ("preflight unavailable: set preflight_path in the monitor config (~/.local/state/nrp-monitor/config.json, or "
-                     "NRP_PREFLIGHT_PATH) to nrp_preflight.py from the NRP plugin")
+PREFLIGHT_MISSING = ("preflight unavailable: set preflight_path in the monitor config (~/.local/state/nrp-monitor/config.json) or "
+                     "NRP_PREFLIGHT_PATH to nrp_preflight.py, or reinstall nrp-monitor (its bundled copy is missing)")
+BUNDLED_PREFLIGHT = Path(__file__).resolve().parents[1] / "vendor" / "nrp_preflight" / "nrp_preflight.py"
+
+
+def bundled_preflight():
+    """The pinned copy of NRP's nrp_preflight.py that ships inside nrp-monitor (vendor/nrp_preflight/UPSTREAM.md); None if the install lost it."""
+    return BUNDLED_PREFLIGHT if BUNDLED_PREFLIGHT.is_file() else None
 
 
 def preflight_script():
-    """The NRP preflight script: NRP_PREFLIGHT_PATH, then `preflight_path` in config.json, then a plugin copy under ~/.claude/plugins.
-    None when nothing is configured or installed; a configured path is returned as is (the caller checks it is a file)."""
+    """The NRP preflight script, first match wins: NRP_PREFLIGHT_PATH, `preflight_path` in config.json, an official NRP skill install
+    (~/.claude/skills/nrp, then a plugin copy under ~/.claude/plugins), then the bundled pinned copy. None when none exists; a
+    configured path is returned as is (the caller checks it is a file)."""
     from .. import state as _m_state
     configured = os.environ.get("NRP_PREFLIGHT_PATH") or _m_state.OWNER.get("preflight_path")
     if configured:
         return Path(str(configured)).expanduser()
-    return next(iter(sorted((Path.home() / ".claude/plugins").rglob("nrp_preflight.py"), reverse=True)), None)
+    skill = Path.home() / ".claude/skills/nrp/scripts/nrp_preflight.py"
+    if skill.is_file():
+        return skill
+    plugin = next(iter(sorted((Path.home() / ".claude/plugins").rglob("nrp_preflight.py"), reverse=True)), None)
+    return plugin or bundled_preflight()
 
 
 def run_preflight(task, warn, enabled=True):

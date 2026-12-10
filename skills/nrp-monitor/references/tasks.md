@@ -286,8 +286,8 @@ Use the configured NRP username followed by a hyphen for both task and Job names
 Job manifests require `restartPolicy: Never`, `backoffLimit: 0`, a TTL of at least
 3600 seconds and ephemeral-storage requests and limits on every container, including
 init containers. End the command when the work finishes. Registration runs NRP
-preflight when the Claude plugin script is available. Set `NRP_PREFLIGHT_PATH` to
-choose the script explicitly.
+preflight with the copy bundled in nrp-monitor (or an installed NRP skill). Set
+`NRP_PREFLIGHT_PATH` to choose a script explicitly; registration refuses if none is found.
 
 Code bundles older than 30 days are refreshed at shipping and before submission,
 including retries. The manifest records the uncompressed tar hash for recovery and

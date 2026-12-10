@@ -26,12 +26,15 @@ job_dir=$(mktemp -d) &&
    `skills/nrp/scripts/nrp_preflight.py`. The example below uses the local
    marketplace checkout from the [plugin installation instructions](../../SKILL.md#nrps-own-agent-tooling).
    For a cached plugin or a different checkout, export the actual absolute
-   script path first. An exported `NRP_PREFLIGHT_PATH` serves both this workflow
+   script path first. Without any of these, use the pinned copy bundled with
+   nrp-monitor (`$HOME/.local/bin/nrp_monitor/vendor/nrp_preflight/nrp_preflight.py`).
+   An exported `NRP_PREFLIGHT_PATH` serves both this workflow
    and `nrp-monitor task add`. Preflight any legitimate small ConfigMap too and verify
    its cleanup path. Repeat validation on the final render after any change.
 
 ```bash
 local_preflight="$HOME/.local/share/nrp-nautilus/sdsc-marketplace/plugins/nrp-nautilus/skills/nrp/scripts/nrp_preflight.py"
+[[ -r "$local_preflight" ]] || local_preflight="$HOME/.local/bin/nrp_monitor/vendor/nrp_preflight/nrp_preflight.py"
 NRP_PREFLIGHT_SCRIPT="${NRP_PREFLIGHT_SCRIPT:-${NRP_PREFLIGHT_PATH:-$local_preflight}}"
 if [[ -n "${NRP_PREFLIGHT_SCRIPT:-}" && -r "$NRP_PREFLIGHT_SCRIPT" ]]; then
   python3 "$NRP_PREFLIGHT_SCRIPT" "$job_manifest"
