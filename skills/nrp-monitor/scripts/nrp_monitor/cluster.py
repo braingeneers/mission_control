@@ -112,7 +112,7 @@ def fetch_jobs(ns):
     for j in json.loads(r.stdout).get("items", []):
         m = j["metadata"]
         out[m["name"]] = {"state": classify_job(j), "start": _m_state.parse_ts(j.get("status", {}).get("startTime")),
-                          "deadline": (j.get("spec") or {}).get("activeDeadlineSeconds"),
+                          "deadline": (j.get("spec") or {}).get("activeDeadlineSeconds"), "succeeded": j.get("status", {}).get("succeeded"),
                           "ours": m.get("annotations", {}).get("nrp.ai/username") == _m_state.USER_ANN}
     return out
 
@@ -175,6 +175,11 @@ def apply_manifest(ns, path):
         if r.returncode:
             msg = (r.stderr.strip() or r.stdout.strip())[:400]
             if _m_state.BLOCK_RE.search(msg):
+                from . import sizing_health
+                try:
+                    sizing_health.on_refusal(ns, msg)
+                except Exception as exc:        # accounting must never keep the RED ALERT from being entered
+                    _m_state.log(f"refusal accounting failed: {exc}")
                 _m_state.LAST_BLOCK["msg"] = msg
                 _m_red_alert.red_alert_enter(ns, msg, "submit refused")
                 return "blocked"

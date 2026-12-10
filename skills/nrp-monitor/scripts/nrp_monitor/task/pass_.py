@@ -197,6 +197,11 @@ def advance_task(n, jobs, a):
                 _m_notify.digest("done", message, n)
                 continue
             ok, msg = _m_stage_jobs.do_submit(n, s["id"], "stage ready", "monitor")
+            if not ok and msg.startswith("SIZING HOLD:"):
+                if s.get("sizing_hold") != msg:
+                    _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).update(sizing_hold=msg))
+                    _m_notify.digest("sizing-hold", f"stage {s['id']}: {msg}", n)
+                continue
             if not ok and msg.startswith("GPU APPROVAL"):
                 _m_ladder.escalate(n, msg.split(". Report STOPPED")[0], a)
                 return

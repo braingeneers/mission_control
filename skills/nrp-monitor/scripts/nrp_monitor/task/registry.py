@@ -543,7 +543,7 @@ def validate_task(raw, warn, plan_gpu=None):
             except Exception as e:
                 bad.append("%s: %s" % (w, manifest_error(m, e)))
         purpose = str(s.get("purpose") or s.get("type") or s.get("kind") or sid).lower()
-        smoke = s.get("smoke") is True or s.get("profile") is True or purpose in ("smoke", "profile")
+        smoke = s.get("sizing_canary") is True or s.get("smoke") is True or s.get("profile") is True or purpose in ("smoke", "profile")
         if smoke and isinstance(m, str) and os.path.isfile(os.path.expanduser(m)):
             try:
                 spec = manifest_doc(os.path.expanduser(m))["spec"]
@@ -575,6 +575,20 @@ def validate_task(raw, warn, plan_gpu=None):
             res = None
         stage = {"id": sid, "job": job, "manifest": os.path.expanduser(m) if isinstance(m, str) else None,
                  "after": after, "done_s3": d3, "state": st0, "attempt": 1}
+        for key in ("fanout", "sizing_canary"):
+            if key in s:
+                if type(s[key]) is not bool:
+                    bad.append(f"{w}: {key} must be a boolean")
+                else:
+                    stage[key] = s[key]
+        if "sizing" in s:
+            sz = s["sizing"]
+            if (not isinstance(sz, dict) or not _m_s3.s3_split(sz.get("record"))
+                    or not all(isinstance(sz.get(k), str) and sz[k].strip() for k in ("canary", "input_tier"))
+                    or type(sz.get("process_count")) is not int or sz["process_count"] < 1):
+                bad.append(f"{w}: sizing needs canary stage, exact record URI, input tier and positive process count")
+            else:
+                stage["sizing"] = {k: sz[k] for k in ("canary", "record", "input_tier", "process_count")}
         if "resource_group" in s:
             if isinstance(s["resource_group"], str) and s["resource_group"].strip():
                 stage["resource_group"] = s["resource_group"]
@@ -618,6 +632,14 @@ def validate_task(raw, warn, plan_gpu=None):
         for x in s["after"]:
             if x not in ids:
                 bad.append("stage %s: after refers to unknown stage %s" % (s["id"], x))
+    for s in stages:
+        sz = s.get("sizing")
+        if sz:
+            canary = next((c for c in stages if c["id"] == sz["canary"]), None)
+            if (not canary or canary is s or not canary.get("sizing_canary") or not canary.get("manifest")
+                    or sz["record"] in canary["done_s3"] or canary["id"] not in s["after"]):
+                bad.append(f"stage {s['id']}: sizing must depend on (after) a measuring Job; its record URI is written by "
+                           "`nrp-monitor task sizing-record` and must not be one of that Job's own success markers")
     for b in sorted(buckets):
         ok = s3_bucket_ok(b)
         if ok is False:

@@ -217,3 +217,444 @@ def container_memory_peak(t, s, container, single=False, all_attempts=False):
     if peak is None and single:
         peak = saved_memory_peak(t, s, all_attempts=all_attempts)
     return peak
+
+
+MIB = 2**20
+SIZING_MARGIN_PERCENT = 115
+SIZING_MARGIN_MIB = 300
+EQUAL_RESOURCES_AT = 100
+
+
+class SizingHold(ValueError):
+    """A stage waiting for evidence or capacity, outside the failure/retry ladder."""
+
+
+def positive_number(value):
+    import math
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def measured_resources(peak_bytes, lowest_mean_bytes, mean_cores, fleet_size, oom_floor=0):
+    """Derive rounded resources and the feasibility of their actual request."""
+    import math
+    if not all(positive_number(x) for x in (peak_bytes, lowest_mean_bytes, mean_cores)):
+        raise SizingHold("program-memory peak, full post-ramp mean and mean CPU are required")
+    if lowest_mean_bytes > peak_bytes:
+        raise SizingHold("program-memory mean exceeds peak")
+    equal = fleet_size >= EQUAL_RESOURCES_AT
+    peak = math.ceil(peak_bytes)
+    limit = max((peak * SIZING_MARGIN_PERCENT + 100 * MIB - 1) // (100 * MIB),
+                (peak + (SIZING_MARGIN_MIB + 1) * MIB - 1) // MIB, math.ceil(oom_floor / MIB))
+    request = limit if equal else (limit * 5 + 5) // 6
+    cpu = max(100, math.ceil(mean_cores * 1000))
+    utilization = lowest_mean_bytes / (request * MIB)
+    verdict = "NRP-infeasible" if utilization < .2 else "lab-infeasible" if utilization < .4 else "pass"
+    return {"requests": {"cpu": f"{cpu}m", "memory": f"{request}Mi"},
+            "limits": {"cpu": f"{cpu if equal else cpu * 6 // 5}m", "memory": f"{limit}Mi"}}, verdict
+
+
+def parse_sizing_lines(text):
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("NRP_SIZING "):
+            try:
+                row = json.loads(line.split(" ", 1)[1])
+                if isinstance(row, dict) and row.get("version") == 1:
+                    rows.append(row)
+            except ValueError:
+                continue
+    return rows
+
+
+def is_fanout(stage, doc):
+    spec = doc["spec"]
+    return stage.get("fanout") is True or max(spec.get("parallelism", 1), spec.get("completions", 1)) > 1
+
+
+def stage_images(doc):
+    pod = doc["spec"]["template"]["spec"]
+    return {c["name"]: c.get("image", "").rsplit("@", 1)[-1]
+            for c in pod["containers"] + pod.get("initContainers", [])}
+
+
+def stage_commit(task, doc):
+    """Prefer the shipped byte digest when the workload uses an S3 code bundle."""
+    pod = doc["spec"]["template"]["spec"]
+    bundles = sorted({e.get("value", "") for c in pod["containers"] + pod.get("initContainers", [])
+                      for e in c.get("env", []) if e.get("name") == "NRP_CODE_SHA256"})
+    if bundles and all(re.fullmatch(r"[0-9a-f]{64}", x) for x in bundles):
+        return "+".join(bundles)
+    return (task.get("code") or {}).get("sha") or (task.get("code") or {}).get("commit")
+
+
+def sizing_identity(task, stage, doc):
+    settings = stage.get("sizing") or {}
+    images, commit = stage_images(doc), stage_commit(task, doc)
+    manifest_pod = doc["spec"]["template"]["spec"]
+    has_bundle = any(e.get("name") in ("NRP_CODE_URI", "NRP_CODE_SHA256")
+                     for c in manifest_pod["containers"] + manifest_pod.get("initContainers", []) for e in c.get("env", []))
+    tier, count = settings.get("input_tier"), settings.get("process_count")
+    if (not images or any(not re.fullmatch(r"sha256:[0-9a-f]{64}", x) for x in images.values())
+            or not isinstance(tier, str) or not tier.strip() or type(count) is not int or count < 1
+            or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}(?:\+[0-9a-f]{64})*", commit)
+            or (has_bundle and any(len(x) != 64 for x in commit.split("+")))):
+        raise SizingHold("sizing identity requires pinned images, fixed code, input tier and process count")
+    return {"stage": stage["id"], "commit": commit, "images": images, "input_tier": tier, "process_count": count}
+
+
+def oom_floor(task, stage, container, identity, samples, single=False):
+    """Unattributed historical OOMs conservatively apply to every container."""
+    floor = max(stage.get("oom_limits_gi") or [0]) * 2**30
+    latest = (stage.get("oom_sizing") or {}).get(container, {})
+    for attempt in [*task.get("attempts", []), task.get("failure") or {}]:
+        if attempt.get("stage") == stage["id"] and str(attempt.get("sig", "")).startswith("oom@"):
+            floor = max(floor, mem_bytes(attempt["sig"].split("@", 1)[1]) or 0)
+    floor = max(floor, latest.get("limit_bytes", 0))
+    if (single and floor and latest.get("limit_bytes") == floor
+            and latest.get("identity") and latest["identity"].get("stage") == identity["stage"]
+            and any(latest["identity"].get(k) != identity[k] for k in ("commit", "images"))
+            and all(0 < (mem_bytes(s.get("memory_limit_bytes")) or 0) < floor for s in samples)):
+        return 0
+    return floor
+
+
+def phase_verdict(sample, gpu):
+    durations = sample.get("phases_seconds") or {}
+    runtime = sample.get("runtime_seconds")
+    if not positive_number(runtime) or not isinstance(durations, dict):
+        raise SizingHold("phase durations and runtime are required")
+    if not {"download", "compute", "upload"} <= durations.keys():
+        raise SizingHold("download, compute and upload durations are required (zero when absent)")
+    if any(type(x) not in (int, float) or not 0 <= x <= runtime for x in durations.values()):
+        raise SizingHold("invalid phase duration")
+    for phase in ("download", "upload") if gpu else ("low_memory",):
+        if durations.get(phase, 0) > max(300, .1 * runtime):
+            raise SizingHold(f"{phase} phase is too long; prestage on CPU or shorten that phase")
+    if gpu and (not positive_number(sample.get("gpu_percent")) or not 100 >= sample["gpu_percent"] >= 40):
+        raise SizingHold("measured GPU utilization must meet the 40% floor")
+
+
+def read_sizing_record(task, stage, doc):
+    from . import config, s3
+    from .task import registry
+    import subprocess
+    sizing = stage.get("sizing") or {}
+    uri = sizing.get("record")
+    canary = next((s for s in task["stages"] if s["id"] == sizing.get("canary")), None)
+    if (not s3.s3_split(uri) or not canary or canary["id"] == stage["id"] or not canary.get("sizing_canary")
+            or canary["state"] != "done"):
+        raise SizingHold("a completed measuring Job with a sizing record is required before fan-out")
+    canary_doc = registry.manifest_doc(canary["manifest"])
+    cap = min(3, config.util_policy().get("smoke_max_jobs", 3))
+    if not 1 <= max(canary_doc["spec"].get(k, 1) for k in ("completions", "parallelism")) <= cap:
+        raise SizingHold("measuring Job exceeds smoke_max_jobs")
+    identity = sizing_identity(task, stage, doc)
+    if stage_images(canary_doc) != identity["images"] or stage_commit(task, canary_doc) != identity["commit"]:
+        raise SizingHold("measuring Job code/image differs from production")
+    record = read_s3_json(uri)
+    if record is None:
+        raise SizingHold("sizing record is missing or unreadable")
+    if not isinstance(record, dict) or record.get("version") != 1 or record.get("identity") != identity:
+        raise SizingHold("sizing record does not match stage, code, images, input tier and process count")
+    return record
+
+
+def read_s3_json(uri):
+    from .task import registry
+    import subprocess
+    try:
+        result = subprocess.run([*registry.aws_cmd(), "s3", "cp", uri, "-"], capture_output=True,
+                                text=True, timeout=20, check=True)
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def build_sizing_record(task, stage, doc, markers):
+    """Assemble the record from the measuring Job's own success markers; the agent never writes samples."""
+    rows = []
+    for marker in markers:
+        found = (marker or {}).get("nrp_sizing") if isinstance(marker, dict) else None
+        rows.extend(found if isinstance(found, list) else [found] if isinstance(found, dict) else [])
+    if not rows:
+        raise SizingHold("the measuring Job's markers carry no NRP_SIZING rows")
+    return {"version": 1, "identity": sizing_identity(task, stage, doc), "samples": rows}
+
+
+def cmd_sizing_record(args):
+    """Write the sizing record for a production stage from its canary's markers (the only supported writer)."""
+    import subprocess
+    from . import state
+    from .task import registry
+    task = state.task_load(args.name)
+    stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
+    if not stage or not stage.get("sizing"):
+        print(f"Stage {args.stage} has no sizing block")
+        return 1
+    canary = next((x for x in task["stages"] if x["id"] == stage["sizing"]["canary"]), None)
+    if not canary or canary["state"] != "done":
+        print("HELD: the measuring Job has not finished")
+        return 1
+    markers = [read_s3_json(uri) for uri in canary.get("done_s3", [])]
+    try:
+        record = build_sizing_record(task, stage, registry.manifest_doc(stage["manifest"]), markers)
+    except SizingHold as exc:
+        print(f"HELD: {exc}")
+        return 1
+    if args.dry_run:
+        print(json.dumps(record, indent=1))
+        return 0
+    r = subprocess.run([*registry.aws_cmd(), "s3", "cp", "-", stage["sizing"]["record"]], input=json.dumps(record),
+                       capture_output=True, text=True, timeout=60)
+    print("wrote " + stage["sizing"]["record"] if r.returncode == 0 else "FAILED: " + r.stderr[:200])
+    return r.returncode
+
+
+def cmd_sizing_identity(args):
+    from . import state
+    from .task.registry import manifest_doc
+    task = state.task_load(args.name)
+    stage = next((x for x in (task or {}).get("stages", []) if x["id"] == args.stage), None)
+    if not stage or not stage.get("manifest"):
+        print(f"No manifest for stage {args.stage}")
+        return 1
+    try:
+        print(json.dumps(sizing_identity(task, stage, manifest_doc(stage["manifest"])), indent=1))
+    except (OSError, SizingHold) as exc:
+        print(f"HELD: {exc}")
+        return 1
+    return 0
+
+
+def apply_sizing_record(task, stage, doc, record, fleet_size):
+    """Size each measured workload container, keeping explicitly provisioned init scratch."""
+    import hashlib
+    from . import cluster, config
+    pod = doc["spec"]["template"]["spec"]
+    count = max(doc["spec"].get("completions", 1), doc["spec"].get("parallelism", 1))
+    digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    if stage.get("sizing_stale") == digest:
+        raise SizingHold("fleet measurements made the record stale; run a fresh measuring Job")
+    floor = max(.4, config.util_policy().get("lab_floor") or 0)
+    for container in pod["containers"] + pod.get("initContainers", []):
+        res = container.setdefault("resources", {})
+        amounts = [mem_bytes(res.get(k, {}).get("ephemeral-storage")) for k in ("requests", "limits")]
+        if (not all(positive_number(value) for value in amounts) or amounts[0] > amounts[1]
+                or amounts[1] > amounts[0] * 1.2):
+            raise SizingHold(f"{container['name']}: ephemeral-storage request/limit are required within 20%")
+        if fleet_size + count - 1 >= EQUAL_RESOURCES_AT:
+            res["requests"]["ephemeral-storage"] = res["limits"]["ephemeral-storage"]
+    measurements = record.get("samples")
+    if not isinstance(measurements, list) or any(not isinstance(s, dict) for s in measurements):
+        raise SizingHold("sizing record has no measurements")
+    inputs = {s.get("input") for s in measurements if isinstance(s.get("input"), str) and s["input"]}
+    if len(inputs) != 3:
+        raise SizingHold("record must cover three inputs (two heaviest, one typical)")
+    sizes, means = {}, {}
+    for container in pod["containers"]:
+        samples = [s for s in measurements if s.get("container") == container["name"]]
+        if (len(samples) != len(inputs) or {s.get("input") for s in samples} != inputs
+                or sum(s.get("input_role") == "heavy" for s in samples) != 2
+                or sum(s.get("input_role") == "typical" for s in samples) != 1):
+            raise SizingHold(f"{container['name']}: measurements must cover two heavy inputs and one typical input")
+        gpu = bool(cluster.pod_gpu_request({"spec": {"containers": [container]}}))
+        for sample in samples:
+            if (sample.get("version") != 1 or sample.get("exit_code") != 0
+                    or not all(positive_number(sample.get(k)) for k in
+                               ("peak_anon_shmem_bytes", "lowest_10m_anon_shmem_bytes", "mean_cpu_cores"))
+                    or sample["lowest_10m_anon_shmem_bytes"] > sample["peak_anon_shmem_bytes"]):
+                raise SizingHold("successful cgroup v2 measurements and a full post-ramp ten-minute window are required")
+            phase_verdict(sample, gpu)
+        lowest = min(s["lowest_10m_anon_shmem_bytes"] for s in samples)
+        peak = max(s["peak_anon_shmem_bytes"] for s in samples)
+        high_cpu = max(s["mean_cpu_cores"] for s in samples)
+        om = oom_floor(task, stage, container["name"], record["identity"], samples, len(pod["containers"]) == 1)
+        resources, verdict = measured_resources(peak, lowest, high_cpu, fleet_size + count - 1, om)
+        if verdict == "pass" and (lowest < floor * mem_bytes(resources["requests"]["memory"])
+                                  or min(s["mean_cpu_cores"] for s in samples) < floor * cpu_quantity(resources["requests"]["cpu"])):
+            verdict = "lab-infeasible"
+        if verdict != "pass":
+            raise SizingHold(f"{container['name']}: {verdict}; redesign before fan-out")
+        for kind, values in resources.items():
+            container["resources"][kind].update(values)
+        sizes[container["name"]] = resources
+        means[container["name"]] = lowest
+    return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means, "verdict": "pass"}
+
+
+def pod_exempt(pod):
+    """Thresholds use aggregate app requests and each init container's maximum."""
+    from . import cluster
+    if cluster.pod_gpu_request({"spec": pod}):
+        return False
+    def totals(containers):
+        return (sum(cpu_quantity(c["resources"]["requests"]["cpu"]) for c in containers),
+                sum(mem_bytes(c["resources"]["requests"]["memory"]) for c in containers))
+    try:
+        amounts = [totals(pod["containers"])] + [totals([c]) for c in pod.get("initContainers", [])]
+        return all(cpu <= 1 and mem <= 2_000_000_000 for cpu, mem in amounts)
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def account_ledger(namespace, fresh=False):
+    from . import cluster, state
+    import subprocess
+    def retrieve():
+        try:
+            return json.loads(subprocess.run(["nrp-util-check", "-n", namespace, "--sizing-ledger"], check=True,
+                                             capture_output=True, text=True, timeout=90).stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    if not state.USER_ANN:
+        return None
+    return retrieve() if fresh else cluster._cached(("sizing-ledger", namespace), retrieve)
+
+
+def ledger_hold(ledger, fanout, exempt, max_jobs):
+    if ledger is None:
+        return "account sizing data is unavailable" if fanout else ""
+    if ledger["jobs"] >= max_jobs:
+        return f"account already has {max_jobs} unfinished Jobs"
+    if len(ledger["nrp"]) >= 2:
+        return "account has at least two NRP band offenders"
+    if ledger["starting"] >= 3 and not exempt:
+        return "account already has three non-exempt pods starting"
+    if fanout and ledger["missing"]:
+        return "account sizing or ownership data is missing"
+    if fanout and len(ledger["lab"]) > max(.1 * ledger["running"], 5):
+        return "account exceeds the lab-only offender cap"
+    return ""
+
+
+FIRST_WAVE = 10
+RAMP_SLOTS = 3
+WAVE_STEP_S = 60
+WAVE_RAMP_S = 900
+
+
+def gate_applies(task):
+    """The record gate covers tasks registered at or after `sizing_gate_since` (epoch seconds, config.json; unset = all).
+    Work registered before the rollout keeps running under the ledger caps only."""
+    since = config_gate_since()
+    return since is None or (task.get("created") or 0) >= since
+
+
+def config_gate_since():
+    from . import state
+    value = state.OWNER.get("sizing_gate_since")
+    return value if positive_number(value) else None
+
+
+def first_wave(requested, exempt, starting):
+    """Pods in the first Job spec: at most ten, and at most three non-exempt pods ramping at once account-wide."""
+    return max(1, min(requested, FIRST_WAVE, FIRST_WAVE if exempt else RAMP_SLOTS - starting))
+
+
+def next_wave(wave, ledger, exempt, now):
+    """The parallelism to patch in now, or None. Waves are staggered, and wait for a clean account
+    (a first-wave fan-out must be past ramp-up and measured before the rest opens)."""
+    if ledger is None or ledger["missing"] or len(ledger["nrp"]) >= 2:
+        return None
+    if now - wave.get("stepped", 0) < WAVE_STEP_S:
+        return None
+    current, requested = wave["current"], wave["requested"]
+    if current >= requested:
+        return None
+    slots = FIRST_WAVE if exempt else RAMP_SLOTS - ledger["starting"]
+    if slots <= 0:
+        return None
+    if current >= FIRST_WAVE and not wave.get("rest"):
+        # the first wave must be past ramp-up and measured, with a clean account, before the rest opens
+        if (ledger["starting"] or ledger["nrp"] or len(ledger["lab"]) > max(.1 * ledger["running"], 5)
+                or now - wave.get("stepped", 0) < WAVE_RAMP_S):
+            return None
+    cap = requested if current >= FIRST_WAVE else min(requested, FIRST_WAVE)
+    return min(cap, current + slots)
+
+
+def prepare_submission(task, stage, doc, ledger):
+    """Check the record, then compute the pod and account restrictions before apply.
+    Returns {"sizing": applied record decision or None, "wave": wave state or None}."""
+    from . import config
+    fanout = is_fanout(stage, doc) and not stage.get("sizing_canary")
+    decision = None
+    if fanout and gate_applies(task):
+        record = read_sizing_record(task, stage, doc)
+        if ledger is None:
+            raise SizingHold("account sizing data is unavailable")
+        decision = apply_sizing_record(task, stage, doc, record, max(ledger["jobs"], ledger["pods"]) + 1)
+    exempt = pod_exempt(doc["spec"]["template"]["spec"])
+    why = ledger_hold(ledger, fanout, exempt, config.max_jobs())
+    if why:
+        raise SizingHold(why)
+    wave = None
+    if ledger is not None:
+        spec = doc["spec"]
+        requested = spec.get("parallelism", 1)
+        # Canary and fan-out Jobs open in a first wave; the monitor raises parallelism later (advance_waves).
+        if fanout or stage.get("sizing_canary"):
+            spec["parallelism"] = first_wave(requested, exempt, ledger["starting"])
+            if spec["parallelism"] < requested:
+                wave = {"requested": requested, "current": spec["parallelism"], "stepped": 0, "exempt": exempt}
+        elif not exempt and requested > RAMP_SLOTS - ledger["starting"]:
+            raise SizingHold("waiting for non-exempt ramp-up capacity")
+    return {"sizing": decision, "wave": wave}
+
+
+def advance_waves(args, _):
+    """Each pass: open the next staggered sub-wave of a running fan-out whose first wave has been admitted.
+    Prevention only; it raises parallelism and never deletes or restarts anything."""
+    import time
+    from . import cluster, state
+    if args.dry_run:
+        return
+    ledger = None
+    for name in state.task_names():
+        task = state.task_load(name)
+        if not task or task.get("status") in ("done", "cancelled"):
+            continue
+        for stage in task["stages"]:
+            wave = stage.get("wave")
+            if not wave or stage.get("state") != "running" or wave["current"] >= wave["requested"]:
+                continue
+            ledger = ledger or account_ledger(task["namespace"], fresh=True)
+            now = state.now()
+            nxt = next_wave(wave, ledger, wave["exempt"], now)
+            if nxt is None:
+                continue
+            r = cluster.kubectl("-n", task["namespace"], "patch", "job", stage["job"], "--type=merge",
+                                "-p", json.dumps({"spec": {"parallelism": nxt}}))
+            if r.returncode:
+                state.log(f"{name}/{stage['id']}: wave patch failed: {(r.stderr or r.stdout).strip()[:150]}")
+                continue
+            def record(cur, sid=stage["id"], nxt=nxt, now=now):
+                live = state.tstage(cur, sid)
+                if live.get("wave"):
+                    live["wave"].update(current=nxt, stepped=now, rest=live["wave"].get("rest") or nxt > FIRST_WAVE)
+                state.tev(cur, f"stage {sid}: wave opened to parallelism {nxt} of {wave['requested']}")
+            state.task_txn(name, record)
+            ledger = None   # starting pods changed
+
+
+def cmd_sizing_gate(args):
+    from . import state
+    from .task.registry import manifest_doc
+    task = state.task_load(args.name)
+    if not task:
+        print(f"Unknown task {args.name}")
+        return 1
+    stage = next((s for s in task["stages"] if s["id"] == args.stage), None)
+    if not stage or not stage.get("manifest"):
+        print(f"No manifest for stage {args.stage}")
+        return 1
+    try:
+        result = prepare_submission(task, stage, manifest_doc(stage["manifest"]), account_ledger(task["namespace"]))
+    except (OSError, SizingHold) as exc:
+        print(f"HELD: {exc}")
+        return 1
+    if result["sizing"] or result["wave"]:
+        print("PASS: " + json.dumps(result))
+    else:
+        print("PASS: no fan-out record required" + ("" if gate_applies(task) else " (task predates sizing_gate_since)"))
+    return 0

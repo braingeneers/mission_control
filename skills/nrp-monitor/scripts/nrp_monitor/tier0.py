@@ -34,6 +34,11 @@ def tier0_oom(t, s, f):
         return None
     res = c.setdefault("resources", {})
     lim = _m_sizing.mem_bytes((res.get("limits") or {}).get("memory") or (res.get("requests") or {}).get("memory") or "")
+    applied = s.get("sizing_applied") or {}
+    tested = applied.get("resources", {}).get(c["name"], {})
+    if tested:
+        # Recorded sizes were applied to the submitted copy, not the source YAML.
+        lim = _m_sizing.mem_bytes(tested["limits"]["memory"])
     true_peak = _m_sizing.container_memory_peak(t, s, c["name"], single=len(cs_) == 1)
     peak = _m_sizing.thanos_peak_mem(t["namespace"], s["job"], c["name"], s.get("submitted") or _m_state.now() - 3600)
     if peak is None:
@@ -50,6 +55,19 @@ def tier0_oom(t, s, f):
     new_b = _m_sizing.mem_bytes(new_text)
     old_req = _m_sizing.mem_bytes((res.get("requests") or {}).get("memory") or "") or lim
     req_b = new_b if old_req >= lim else min(new_b, max(old_req, new_b / (1 + tol)))        # limit stays within the shared tolerance of the request
+    if new_b > cap:
+        return None
+    if tested:
+        from . import sizing_health
+        ledger = _m_sizing.account_ledger(t["namespace"])
+        if sizing_health.breaker_active() or ledger is None or ledger["missing"]:
+            return None
+        equal = max(ledger["jobs"], ledger["pods"]) + 1 >= _m_sizing.EQUAL_RESOURCES_AT
+        req_b = new_b if equal else new_b / (1 + tol)
+        mean = applied.get("means", {}).get(c["name"])
+        if not _m_sizing.positive_number(mean) or mean < .2 * _m_sizing.mem_bytes(_m_sizing.mem_text(req_b)):
+            _m_state.log(f"{s['job']}: OOM raise would be spiky or RSS evidence is unavailable")
+            return None
     res.setdefault("limits", {})["memory"] = new_text
     res.setdefault("requests", {})["memory"] = _m_sizing.mem_text(req_b)
     return doc, "OOM at %s (observed peak %.1fGi) -> memory %s (base x%g, Tier 0 rule)" % (

@@ -3,6 +3,8 @@
 Sizing evidence belongs to sizing.py; task state transitions stay in task/model.py.
 All destructive action guards retain fresh single-Job reads.
 """
+import contextlib
+import fcntl
 import re
 import tempfile
 from pathlib import Path
@@ -38,8 +40,23 @@ def save_task_logs(t, s, reason):
     return str(p), logtxt
 
 
+@contextlib.contextmanager
+def submit_slot():
+    """Serialize the check and submit across local CLI and scheduler processes."""
+    from . import state
+    state.STATE.mkdir(parents=True, exist_ok=True)
+    with (state.STATE / "submit.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def do_submit(n, sid, reason, by):
     """Submit a stage's manifest. A failed stage = a retry (budgets enforced here, whoever asks). Returns (ok, message)."""
+    with submit_slot():
+        return _do_submit(n, sid, reason, by)
+
+
+def _do_submit(n, sid, reason, by):
     from .task import model as _m_model  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -86,8 +103,14 @@ def do_submit(n, sid, reason, by):
         _m_state.task_txn(n, hold)
         return True, ("HELD: NRP RED ALERT, NRP is refusing new pods on the account. The monitor sends this submit when its dry-run "
                       "accepts again. Do not retry yourself; resize or delete low pods instead.")
-    from . import sizing as _m_sizing
-    zero = _m_sizing.zero_node_reason(_m_task_registry.manifest_doc(s["manifest"]))
+    doc = _m_task_registry.manifest_doc(s["manifest"])
+    ledger = _m_sizing.account_ledger(ns, fresh=True)
+    try:
+        prepared = _m_sizing.prepare_submission(t, s, doc, ledger)
+        sizing, wave = prepared["sizing"], prepared["wave"]
+    except _m_sizing.SizingHold as exc:
+        return False, "SIZING HOLD: " + str(exc)
+    zero = _m_sizing.zero_node_reason(doc)
     if zero:
         _m_ladder.task_fail(n, sid, "unschedulable", "zero-nodes", zero)
         _m_ladder.to_coordinator(n, zero, deputy=False)
@@ -100,7 +123,6 @@ def do_submit(n, sid, reason, by):
         if d.returncode and "NotFound" not in d.stderr:
             return False, "could not delete old Job %s: %s" % (s["job"], d.stderr.strip()[:150])
     # Shared exclusions live only in the submitted copy: expiry must restore capacity.
-    doc = _m_task_registry.manifest_doc(s["manifest"])
     for node in _m_cluster.bad_nodes():
         _m_tier0.exclude_node(doc, node)
     with tempfile.TemporaryDirectory(prefix="nrp-submit-") as td:
@@ -133,9 +155,18 @@ def do_submit(n, sid, reason, by):
             s2["attempt"] = s2.get("attempt", 1) + 1
             t["failure"] = None
         s2.update(state="running", submitted=_m_state.now())
+        if sizing:
+            if (s2.get("sizing_applied") or {}).get("record") != sizing["record"]:
+                s2.pop("sizing_fleet", None)
+            s2.update(sizing_applied=sizing, coordinator_sized=_m_state.now())
+        s2.pop("sizing_hold", None)
+        s2.pop("wave", None)
+        if wave:
+            wave["stepped"] = _m_state.now()
+            s2["wave"] = wave
         s2.pop("pod_started", None)
         s2["dl"] = {"resubmits": (s2.get("dl") or {}).get("resubmits", 0)}      # a new Job gets fresh deadline tracking (Tier 0, deadline_watch)
-        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped"):
+        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "sizing_windows"):
             s2.pop(key, None)
         s2.pop("util_deleted", None)
         if (t.get("util_event") or {}).get("stage") == sid:
@@ -145,6 +176,9 @@ def do_submit(n, sid, reason, by):
                             "submitted %s (attempt %d) by %s: %s" % (s2["job"], s2["attempt"], by, reason[:200]))
     _m_state.task_txn(n, ok)
     _m_task_registry.agent_manifest_checkpoint(n)
+    if sizing:
+        from . import sizing_health
+        sizing_health.event("fanout-record", pods=doc["spec"].get("completions", doc["spec"].get("parallelism", 1)))
     return True, "SUBMITTED %s attempt %d (retries used %d of %d)" % (s["job"], _m_state.tstage(_m_state.task_load(n), sid)["attempt"],
                                                                        len(_m_state.task_load(n)["attempts"]), t["max_retries"])
 
@@ -184,22 +218,30 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
             if value is not None:
                 for kind in ("requests", "limits"):
                     c.setdefault("resources", {}).setdefault(kind, {})[key] = str(value)
+    from . import sizing_health
+    if sizing_health.breaker_active() and not coordinator_sized:
+        return False, "sizing circuit breaker is observe-only"
+    live = _m_task_registry.manifest_doc(s["manifest"])
+    noop = resource_values(live) == resource_values(doc)
+    replacement = f"{n}/{s['id']}/{s.get('attempt', 1) + 2}"
     r = delete_stage_job(t, s, "utilization restart")
     if r.returncode and "NotFound" not in r.stderr:
         return False, "could not delete old Job: " + r.stderr[:150]
     _m_task_registry.manifest_write(s["manifest"], doc)
     def reset(cur):
         stage = _m_state.tstage(cur, s["id"])
-        stage.update(state="pending", attempt=stage.get("attempt", 1) + 1)
+        stage.update(state="pending", attempt=stage.get("attempt", 1) + 1, sizing_replacement=replacement)
         if coordinator_sized:
             stage["coordinator_sized"] = _m_state.now()
-        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "submitted"):
+        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "sizing_windows", "submitted"):
             stage.pop(key, None)
         cur.pop("util_event", None)
         cur["webhook_outbox"] = []
         _m_model.transition(cur, "release")
         _m_state.tev(cur, "utilization restart stage %s cpu=%s memory=%s (no retry)" % (s["id"], cpu, mem))
     _m_state.task_txn(n, reset)
+    sizing_health.event("restart", replacement=replacement, noop=noop)
+    sizing_health.check_breaker()
     _m_notify.digest("util-restart", "stage %s cpu=%s memory=%s" % (s["id"], cpu, mem), n)
     return True, "restart queued for next pass"
 

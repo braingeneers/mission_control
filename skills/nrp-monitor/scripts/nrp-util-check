@@ -394,9 +394,86 @@ def policy_text():
     return "\n".join(lines)
 
 
+def account_snapshot(namespace):
+    """Classify pods using exact account identity, including identity inherited from the Job."""
+    import math
+    if not USER:
+        raise RuntimeError("nrp_user_annotation not set")
+    objects = json.loads(q(["kubectl", "-n", namespace, "get", "jobs,pods", "-o", "json"]))["items"]
+    def username(meta):
+        return meta.get("annotations", {}).get("nrp.ai/username") or meta.get("labels", {}).get("nrp.ai/username")
+    jobs = {j["metadata"]["uid"]: j for j in objects if j["kind"] == "Job"}
+    mine = {uid for uid, j in jobs.items() if username(j["metadata"]) == USER}
+    active, running, unknown_workflows = {}, [], 0
+    for pod in objects:
+        if pod["kind"] != "Pod":
+            continue
+        meta, status = pod["metadata"], pod["status"]
+        if meta.get("deletionTimestamp") or status.get("phase") not in ("Running", "Pending"):
+            continue
+        owner = next((o for o in meta.get("ownerReferences", []) if o["kind"] == "Job"), {})
+        account = username(meta)
+        if not account and owner.get("uid") in jobs:
+            account = username(jobs[owner["uid"]]["metadata"])
+        if account != USER:
+            if not account and (meta["name"].startswith(("workflows-", "nf-")) or owner.get("name", "").startswith(("workflows-", "nf-"))):
+                unknown_workflows += 1
+            continue
+        active[meta["name"]] = (pod, owner.get("uid"))
+        if status.get("phase") == "Running":
+            running.append(meta["name"])
+    snapshot = {"running": len(running), "pods": len(active), "jobs": 0, "starting": 0,
+                "nrp": [], "lab": [], "missing": unknown_workflows, "measured": 0}
+    for uid in mine | {owner for _, owner in active.values() if owner in jobs}:
+        j = jobs[uid]
+        if not any(c["type"] in ("Complete", "Failed") and c.get("status") == "True"
+                   for c in j.get("status", {}).get("conditions", [])):
+            snapshot["jobs"] += 1
+    now = datetime.now(timezone.utc)
+    for name, (pod, _) in active.items():
+        requests = [c.get("resources", {}).get("requests", {}) for c in pod["spec"]["containers"]]
+        if any(not r.get("cpu") or not r.get("memory") for r in requests):
+            snapshot["missing"] += 1
+            continue
+        cpu = sum(float(r["cpu"][:-1]) / 1000 if r["cpu"].endswith("m") else float(r["cpu"]) for r in requests)
+        def bytes_(q):
+            match = re.fullmatch(r"([0-9.]+)([KMGTPE]i?|k)?", q)
+            magnitude, suffix = match.groups()
+            return float(magnitude) * ((1024 if suffix.endswith("i") else 1000) ** ("KMGTPE".index(suffix[0].upper()) + 1) if suffix else 1)
+        memory = sum(bytes_(r["memory"]) for r in requests)
+        began = pod["status"].get("startTime")
+        age = (now - datetime.fromisoformat(began.replace("Z", "+00:00"))).total_seconds() if began else 0
+        if name not in running or age < 900:
+            if not (cpu <= 1 and memory <= 2_000_000_000):
+                snapshot["starting"] += 1
+    for i in range(0, len(running), 150):
+        for name, m in metrics(namespace, running[i:i + 150], 10).items():
+            pod = active[name][0]
+            began = pod["status"].get("startTime")
+            age = (now - datetime.fromisoformat(began.replace("Z", "+00:00"))).total_seconds() if began else 0
+            if age < 900:
+                continue
+            rc, rm, rg = (m["req"].get(k, 0) for k in ("cpu", "memory", "nvidia_com_gpu"))
+            if (not rc or not rm or any(k not in m or not math.isfinite(m[k]) for k in ("cpu", "rss", "mem"))
+                    or (rg and len({index for index, _, gpu in m["gpus"] if math.isfinite(gpu)}) < rg)):
+                snapshot["missing"] += 1
+                continue
+            snapshot["measured"] += 1
+            exempt = rc <= 1 and rm <= 2_000_000_000
+            nrp = ((not exempt and (not .2 <= m["cpu"] / rc <= 2 or not .2 <= m["rss"] / rm <= 1.5))
+                   or any(gpu < 100 * NRP_GPU for _, _, gpu in m["gpus"]))
+            lab = min(m["rss"] / rm, m["cpu"] / rc) < max(.4, POLICY.get("lab_floor") or 0)
+            if nrp:
+                snapshot["nrp"].append({"pod": name, "created": pod["metadata"]["creationTimestamp"]})
+            elif lab:
+                snapshot["lab"].append(name)
+    return snapshot
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", default="braingeneers")
+    ap.add_argument("--sizing-ledger", action="store_true", help="print account sizing observations as JSON")
     ap.add_argument("--min-age", type=int, default=300)
     ap.add_argument("--frac", type=float, default=POLICY.get("lab_floor"),
                     help="lab floor for CPU, memory and GPU (default: lab_floor of a local override; none = off)")
@@ -410,6 +487,9 @@ def main():
     a = ap.parse_args()
     for w in POLICY_WARNINGS:
         print(w, file=sys.stderr)
+    if a.sizing_ledger:
+        print(json.dumps(account_snapshot(a.n)))
+        return 0
     if a.policy:
         print(policy_text())
         return 0

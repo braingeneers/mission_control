@@ -76,7 +76,7 @@ def test_probe_denial_holds_every_submit_wakes_owner_once_reports_unknown(monito
         wakes = x.wakes('alpha')
         assert len(wakes) == 1                                      # work-17-abc belongs to alpha (its stage's Job)
         assert 'stray-xyz' in wakes[0]['summary'] and 'not mine' in wakes[0]['summary']
-        assert 'working-set peak' in wakes[0]['summary'] and 'no exceptions' in wakes[0]['summary']
+        assert 'program-memory sizing record' in wakes[0]['summary'] and 'no exceptions' in wakes[0]['summary']
         assert x.wakes('beta') == []                                # beta owns no low pod
         assert x.push.call_count == 1
         msg, key = x.push.call_args[0]

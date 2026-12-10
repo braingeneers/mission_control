@@ -90,6 +90,16 @@ def task_fail(n, sid, cls, sig, detail, logs=None, extra=None):
         else:
             extra_resources = None
         t["failure"] = dict({"stage": sid, "job": s["job"], "cls": cls, "sig": sig, "detail": detail[:400], "logs": logs, "ts": _m_state.now(), "resource_values": extra_resources}, **(extra or {}))
+        if str(sig).startswith("oom@") and s.get("sizing_applied"):
+            from . import sizing
+            applied = s["sizing_applied"]
+            limit = sizing.mem_bytes(str(sig).split("@", 1)[1])
+            if limit:
+                for name, values in applied["resources"].items():
+                    if sizing.mem_bytes(values["limits"]["memory"]) == limit:
+                        old = s.setdefault("oom_sizing", {}).get(name, {})
+                        if limit >= old.get("limit_bytes", 0):
+                            s["oom_sizing"][name] = {"limit_bytes": limit, "identity": applied["identity"]}
         t["failure"]["fingerprint"] = _m_decisions.fingerprint(t, t["failure"])
         _m_state.tev(t, "stage %s FAILED [%s] %s" % (sid, cls, detail[:200]))     # no wake here: a failure goes up the ladder first (Tier 0/1/2 handle it)
     return _m_state.task_txn(n, f)
@@ -273,6 +283,12 @@ def observe_task(n, jobs):
         if s["state"] != "running":
             continue
         sid, info = s["id"], jobs.get(s["job"])
+        from . import sizing_health
+        if s.get("sizing_applied") and info and info["state"] != "pending":
+            try:
+                sizing_health.collect_fleet(t, s, include_failed=info["state"] == "FAILED")
+            except Exception as exc:
+                _m_state.log(f"{n}/{sid}: cannot collect pod sizing observations: {exc}")
         if info and info["state"] in ("running", "pending"):
             if not s.get("pod_started"):
                 ps0 = _m_task_pass_.pod_started(ns, s["job"])
@@ -311,10 +327,13 @@ def observe_task(n, jobs):
             _m_cluster.kubectl("-n", ns, "delete", "job", s["job"], "--wait=false")
             _m_state.task_txn(n, lambda t: (_m_state.tstage(t, sid).update(state="done", done_ts=_m_state.now()), _m_stage_jobs.propagate_resources(t, _m_state.tstage(t, sid)), _m_state.tev(t, "stage %s done, Job deleted" % sid)))
             _m_notify.digest("done", "stage %s (%s) succeeded; outputs %s" % (sid, s["job"], ", ".join(s["done_s3"])[:200]), n)
+            sizing_health.event("completed", pods=info.get("succeeded") or 1)
             _m_state.PASS["stage_done"] = _m_state.PASS.get("stage_done", 0) + 1
         elif info["state"] == "FAILED":
             p, logtxt = _m_stage_jobs.save_task_logs(t, s, "Job failed")
             cls, sig, detail = _m_task_pass_.classify(t, s, logtxt)
+            if str(sig).startswith("oom@"):
+                sizing_health.event("oom", new_limit=bool(s.get("sizing_replacement")))
             task_fail(n, sid, cls, sig, detail, p)
 
 
