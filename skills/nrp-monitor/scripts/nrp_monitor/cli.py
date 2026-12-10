@@ -160,7 +160,9 @@ def run_pass(a):
         _m_state.log("process_red_alert error: %s: %s" % (type(e).__name__, str(e)[:150]))
     rest = (_m_task_pass_.process_tasks, _m_task_cleanup.prune_clones, _m_plan_wakes.process_continuations, _m_wake.process_task_webhooks) if a.tasks_only else (_m_legacy.check_pods, _m_task_pass_.process_tasks, _m_task_cleanup.prune_clones, _m_plan_wakes.process_continuations, _m_wake.process_task_webhooks, _m_legacy.check_jobs,
                                                                          _m_util.check_orphans)
-    for fn in (_m_cluster.check_namespace_configmaps, *rest):
+    from . import sizing, sizing_health
+    for fn in (_m_cluster.check_namespace_configmaps, sizing_health.observe_account, sizing.advance_waves,
+               lambda a_, st_: None if a_.dry_run else _m_util.due_nrp_stops(), *rest):
         try:
             fn(a, st)
         except Exception as e:

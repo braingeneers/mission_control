@@ -195,6 +195,8 @@ def render_digest(hours):
     lines = ["# nrp-monitor digest, last %dh (%s)" % (hours, _m_state.iso()),
              "Sent by the monitor script, not by one chat: each task/chain below names the chat that owns it (origin) when recorded."]
     lines.extend(_m_cluster.bad_node_lines())
+    from . import sizing_health
+    lines.extend(sizing_health.weekly_summary())
     from . import agents as _m_agents  # Local import breaks orchestration cycle; patches stay on the defining module.
     blocked = _m_agents.blocked_text()
     if blocked:                                # session-start status shows this only in the main chat; the digest keeps it for all
