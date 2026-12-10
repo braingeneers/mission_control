@@ -100,6 +100,9 @@ def task_fail(n, sid, cls, sig, detail, logs=None, extra=None):
                         old = s.setdefault("oom_sizing", {}).get(name, {})
                         if limit >= old.get("limit_bytes", 0):
                             s["oom_sizing"][name] = {"limit_bytes": limit, "identity": applied["identity"]}
+                        # The record under-predicted: one raised retry is allowed, then it is stale and the next submit re-measures.
+                        if s.get("sizing_stale") != applied["record"]:
+                            s["sizing_oom_pending"] = applied["record"]
         t["failure"]["fingerprint"] = _m_decisions.fingerprint(t, t["failure"])
         _m_state.tev(t, "stage %s FAILED [%s] %s" % (sid, cls, detail[:200]))     # no wake here: a failure goes up the ladder first (Tier 0/1/2 handle it)
     return _m_state.task_txn(n, f)

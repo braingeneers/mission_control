@@ -433,7 +433,7 @@ def account_snapshot(namespace):
         if status.get("phase") == "Running":
             running.append(meta["name"])
     snapshot = {"running": len(running), "pods": len(active), "jobs": 0, "starting": 0,
-                "nrp": [], "lab": [], "missing": unknown_workflows, "measured": 0}
+                "nrp": [], "lab": [], "missing": unknown_workflows, "measured": 0, "ramping": []}
     for uid in mine | {owner for _, owner in active.values() if owner in jobs}:
         j = jobs[uid]
         if not any(c["type"] in ("Complete", "Failed") and c.get("status") == "True"
@@ -453,9 +453,12 @@ def account_snapshot(namespace):
             continue
         began = pod["status"].get("startTime")
         age = (now - datetime.fromisoformat(began.replace("Z", "+00:00"))).total_seconds() if began else 0
-        if name not in running or age < 900:
-            if not (cpu <= 1 and memory <= 2_000_000_000):
-                snapshot["starting"] += 1
+        # NRP's rules only look at Running pods, so only a Running non-exempt pod can be "ramping"; the monitor applies each
+        # stage's own ramp window (default 15 minutes) to these ages.
+        if name in running and age < 900 and not (cpu <= 1 and memory <= 2_000_000_000):
+            owner = next((o["name"] for o in pod["metadata"].get("ownerReferences", []) if o["kind"] == "Job"), None)
+            snapshot["ramping"].append({"pod": name, "job": owner, "age": age})
+            snapshot["starting"] += 1
     for i in range(0, len(running), 150):
         for name, m in metrics(namespace, running[i:i + 150], 10).items():
             pod = active[name][0]

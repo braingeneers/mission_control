@@ -61,6 +61,23 @@ def gpu_sample():
         return None
 
 
+def time_to_band(series, peak, mean_cpu):
+    """Seconds from start until memory and CPU are both inside NRP's lower band (20% of the request the formula will give).
+    series = [(seconds, anon+shmem bytes, cpu usage_usec)]. None when no sample reached the band."""
+    if not series or not peak:
+        return None
+    memory_band = .2 * max(1.15 * peak, peak + 300 * 2**20) / 1.2
+    cpu_band = .2 * max(mean_cpu or 0, .1)
+    memory_at = next((t for t, memory, _ in series if memory >= memory_band), None)
+    cpu_at = None
+    for i, (t0, _, c0) in enumerate(series):
+        later = next(((t1, c1) for t1, _, c1 in series[i + 1:] if t1 - t0 >= 10), None)
+        if later and (later[1] - c0) / (later[0] - t0) / 1e6 >= cpu_band:
+            cpu_at = later[0]
+            break
+    return max(memory_at, cpu_at) if memory_at is not None and cpu_at is not None else None
+
+
 def sample_workload(command, args):
     """Sample cumulative CPU and memory in the workload's cgroup every 2.5 s."""
     start = time.monotonic()
@@ -69,6 +86,7 @@ def sample_workload(command, args):
     memory_limit = refault = None
     memory_events = {}
     windows = deque()
+    series = []
     covered = byte_seconds = 0.0
     gpu_total = gpu_count = 0
     try:
@@ -93,6 +111,7 @@ def sample_workload(command, args):
                 last_cpu = stat_dict(root / "cpu.stat")["usage_usec"]
                 if first_cpu is None:
                     first_cpu = last_cpu
+                series.append((now - start, memory, last_cpu))
                 if previous is not None and now - previous[0] <= 5:
                     left = max(start + ramp, previous[0])
                     if now > left:
@@ -139,6 +158,8 @@ def sample_workload(command, args):
     if not isinstance(progress, dict):
         progress = {}
     items = progress.get("items")
+    mean_cpu = (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None
+    band_at = time_to_band(series, peak, mean_cpu)
     row = {
         "version": 1, "container": args.container, "input": args.input, "input_role": args.input_role,
         "exit_code": result, "peak_anon_shmem_bytes": peak, "lowest_10m_anon_shmem_bytes": lowest,
@@ -147,7 +168,7 @@ def sample_workload(command, args):
         "memory_events": {k: memory_events.get(k) for k in ("max", "oom", "oom_kill")},
         "mean_cpu_cores": (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None,
         "gpu_percent": gpu_total / gpu_count if gpu_count else None,
-        "runtime_seconds": runtime, "ramp_seconds": ramp,
+        "runtime_seconds": runtime, "ramp_seconds": ramp, "time_to_band_seconds": band_at,
         "items_per_min": 60 * items / runtime if type(items) in (int, float) else None,
         "phases_seconds": progress.get("phases_seconds"),
     }

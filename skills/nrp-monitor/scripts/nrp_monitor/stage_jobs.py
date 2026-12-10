@@ -159,6 +159,8 @@ def _do_submit(n, sid, reason, by):
             if (s2.get("sizing_applied") or {}).get("record") != sizing["record"]:
                 s2.pop("sizing_fleet", None)
             s2.update(sizing_applied=sizing, coordinator_sized=_m_state.now())
+            if s2.get("sizing_oom_pending") == sizing["record"]:          # the one raised retry after an OOM: stale from now on
+                s2["sizing_stale"] = s2.pop("sizing_oom_pending")
         s2.pop("sizing_hold", None)
         s2.pop("wave", None)
         if wave:
@@ -176,9 +178,12 @@ def _do_submit(n, sid, reason, by):
                             "submitted %s (attempt %d) by %s: %s" % (s2["job"], s2["attempt"], by, reason[:200]))
     _m_state.task_txn(n, ok)
     _m_task_registry.agent_manifest_checkpoint(n)
+    from . import sizing_health
+    pods = doc["spec"].get("completions", doc["spec"].get("parallelism", 1))
     if sizing:
-        from . import sizing_health
-        sizing_health.event("fanout-record", pods=doc["spec"].get("completions", doc["spec"].get("parallelism", 1)))
+        sizing_health.event("fanout-record", pods=pods)
+    elif _m_sizing.is_fanout(s, doc) and not s.get("sizing_canary"):
+        sizing_health.event("fanout-legacy", pods=pods)
     return True, "SUBMITTED %s attempt %d (retries used %d of %d)" % (s["job"], _m_state.tstage(_m_state.task_load(n), sid)["attempt"],
                                                                        len(_m_state.task_load(n)["attempts"]), t["max_retries"])
 

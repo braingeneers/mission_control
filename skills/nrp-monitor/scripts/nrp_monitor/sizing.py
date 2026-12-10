@@ -1,5 +1,6 @@
 """NRP monitor sizing (mechanical extraction; R3a)."""
 import json
+import math
 import re
 
 from . import cluster as _m_cluster, state as _m_state
@@ -303,7 +304,8 @@ def sizing_identity(task, stage, doc):
 
 
 def oom_floor(task, stage, container, identity, samples, single=False):
-    """Unattributed historical OOMs conservatively apply to every container."""
+    """Minimum limit from recorded OOMs: strictly above the limit that was killed (OOM'd limit x the Tier 0 factor).
+    Unattributed historical OOMs conservatively apply to every container."""
     floor = max(stage.get("oom_limits_gi") or [0]) * 2**30
     latest = (stage.get("oom_sizing") or {}).get(container, {})
     for attempt in [*task.get("attempts", []), task.get("failure") or {}]:
@@ -315,7 +317,11 @@ def oom_floor(task, stage, container, identity, samples, single=False):
             and any(latest["identity"].get(k) != identity[k] for k in ("commit", "images"))
             and all(0 < (mem_bytes(s.get("memory_limit_bytes")) or 0) < floor for s in samples)):
         return 0
-    return floor
+    if not floor:
+        return 0
+    from . import state
+    # The OOM'd limit itself already failed: the floor is the Tier 0 raise of it, so a re-sized retry cannot repeat the kill.
+    return math.ceil(floor * state.OOM_FACTOR)
 
 
 def phase_verdict(sample, gpu):
@@ -433,8 +439,8 @@ def apply_sizing_record(task, stage, doc, record, fleet_size):
     pod = doc["spec"]["template"]["spec"]
     count = max(doc["spec"].get("completions", 1), doc["spec"].get("parallelism", 1))
     digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
-    if stage.get("sizing_stale") == digest:
-        raise SizingHold("fleet measurements made the record stale; run a fresh measuring Job")
+    if stage.get("sizing_stale") == digest and stage.get("sizing_oom_pending") != digest:
+        raise SizingHold("the record is stale (fleet measurements or an OOM); run a fresh measuring Job")
     floor = max(.4, config.util_policy().get("lab_floor") or 0)
     for container in pod["containers"] + pod.get("initContainers", []):
         res = container.setdefault("resources", {})
@@ -450,7 +456,7 @@ def apply_sizing_record(task, stage, doc, record, fleet_size):
     inputs = {s.get("input") for s in measurements if isinstance(s.get("input"), str) and s["input"]}
     if len(inputs) != 3:
         raise SizingHold("record must cover three inputs (two heaviest, one typical)")
-    sizes, means = {}, {}
+    sizes, means, ramp = {}, {}, RAMP_MIN_S
     for container in pod["containers"]:
         samples = [s for s in measurements if s.get("container") == container["name"]]
         if (len(samples) != len(inputs) or {s.get("input") for s in samples} != inputs
@@ -465,6 +471,11 @@ def apply_sizing_record(task, stage, doc, record, fleet_size):
                     or sample["lowest_10m_anon_shmem_bytes"] > sample["peak_anon_shmem_bytes"]):
                 raise SizingHold("successful cgroup v2 measurements and a full post-ramp ten-minute window are required")
             phase_verdict(sample, gpu)
+        reached = [s["time_to_band_seconds"] for s in samples if positive_number(s.get("time_to_band_seconds"))]
+        if reached and max(reached) > RAMP_MAX_S:
+            raise SizingHold(f"{container['name']}: it takes {max(reached):.0f} s to reach NRP's band, over the "
+                             f"{RAMP_MAX_S // 60}-minute ramp window; prestage, stream or redesign before fan-out")
+        ramp = max(ramp, ramp_window(max(reached) if len(reached) == len(samples) else None))
         lowest = min(s["lowest_10m_anon_shmem_bytes"] for s in samples)
         peak = max(s["peak_anon_shmem_bytes"] for s in samples)
         high_cpu = max(s["mean_cpu_cores"] for s in samples)
@@ -479,7 +490,8 @@ def apply_sizing_record(task, stage, doc, record, fleet_size):
             container["resources"][kind].update(values)
         sizes[container["name"]] = resources
         means[container["name"]] = lowest
-    return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means, "verdict": "pass"}
+    return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means, "verdict": "pass",
+            "ramp_seconds": ramp}
 
 
 def pod_exempt(pod):
@@ -502,10 +514,19 @@ def account_ledger(namespace, fresh=False):
     import subprocess
     def retrieve():
         try:
-            return json.loads(subprocess.run(["nrp-util-check", "-n", namespace, "--sizing-ledger"], check=True,
+            snap = json.loads(subprocess.run(["nrp-util-check", "-n", namespace, "--sizing-ledger"], check=True,
                                              capture_output=True, text=True, timeout=90).stdout)
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
+        # Only Running pods younger than their stage's ramp window are "starting" (NRP's rules ignore Pending pods).
+        windows = {}
+        for name in state.task_names():
+            task = state.task_load(name)
+            if task and task.get("namespace") == namespace:
+                windows.update({x["job"]: stage_ramp(x) for x in task.get("stages", []) if x.get("job") and x.get("sizing_applied")})
+        if "ramping" in snap:
+            snap["starting"] = sum(1 for p in snap["ramping"] if p["age"] < windows.get(p.get("job"), RAMP_MAX_S))
+        return snap
     if not state.USER_ANN:
         return None
     return retrieve() if fresh else cluster._cached(("sizing-ledger", namespace), retrieve)
@@ -533,14 +554,61 @@ def ledger_hold(ledger, fanout, exempt, max_jobs, ramped=None):
 FIRST_WAVE = 10
 RAMP_SLOTS = 3
 WAVE_STEP_S = 60
-WAVE_RAMP_S = 900
+WAVE_TIMEOUT_S = 1800
+NRP_CAP = 2
+RAMP_MIN_S = 300
+RAMP_MAX_S = 900
+GRANDFATHER_UNTIL = "2026-12-17"
+
+
+def ramp_window(time_to_band):
+    """Per-stage ramp window: the measured time to NRP's band, between 5 and 15 minutes; 15 without a measurement."""
+    if not positive_number(time_to_band):
+        return RAMP_MAX_S
+    return int(min(RAMP_MAX_S, max(RAMP_MIN_S, math.ceil(time_to_band))))
+
+
+def stage_ramp(stage, default=RAMP_MAX_S):
+    value = (stage.get("sizing_applied") or {}).get("ramp_seconds")
+    return value if positive_number(value) else default
+
+
+def grandfather_until():
+    """Epoch of the end of the exemption (config.json `sizing_grandfather_until`, YYYY-MM-DD, default 2026-12-17).
+    An unreadable value means the exemption is over."""
+    import calendar
+    import time
+    from . import state
+    text = str(state.OWNER.get("sizing_grandfather_until") or GRANDFATHER_UNTIL)
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%d"))
+    except ValueError:
+        return 0
 
 
 def gate_applies(task):
-    """The record gate covers tasks registered at or after `sizing_gate_since` (epoch seconds, config.json; unset = all).
-    Work registered before the rollout keeps running under the ledger caps only."""
+    """The record gate covers tasks registered at or after `sizing_gate_since` (epoch seconds, config.json; unset = all),
+    and every task once the grandfather date has passed. Work registered before the rollout keeps running under the ledger
+    caps only until then; running Jobs are never touched, only new submits need a record."""
+    from . import state
     since = config_gate_since()
-    return since is None or (task.get("created") or 0) >= since
+    if since is None or state.now() >= grandfather_until():
+        return True
+    return (task.get("created") or 0) >= since
+
+
+def grandfathered_tasks():
+    """Names of live tasks that still submit without a record only because of the exemption."""
+    from . import state
+    if state.now() >= grandfather_until() or config_gate_since() is None:
+        return []
+    out = []
+    for name in state.task_names():
+        task = state.task_load(name)
+        if task and task.get("status") not in ("done", "cancelled") and not gate_applies(task) \
+                and any(x.get("state") != "done" for x in task.get("stages", [])):
+            out.append(name)
+    return out
 
 
 def config_gate_since():
@@ -555,22 +623,27 @@ def first_wave(requested, exempt, starting):
 
 
 def next_wave(wave, ledger, exempt, now):
-    """The parallelism to patch in now, or None. Waves are staggered, and wait for a clean account
-    (a first-wave fan-out must be past ramp-up and measured before the rest opens)."""
-    if ledger is None or ledger["missing"] or len(ledger["nrp"]) >= 2:
+    """The parallelism to patch in now, or None. Waves are staggered, and wait for a clean account (a first-wave fan-out
+    must be past its ramp window and measured before the rest opens). A wave that has waited WAVE_TIMEOUT_S opens anyway
+    while the account's NRP offenders are under the cap; missing account data always blocks."""
+    if ledger is None or ledger["missing"] or len(ledger["nrp"]) >= NRP_CAP:
         return None
-    if now - wave.get("stepped", 0) < WAVE_STEP_S:
+    waited = now - wave.get("stepped", 0)
+    if waited < WAVE_STEP_S:
         return None
     current, requested = wave["current"], wave["requested"]
     if current >= requested:
         return None
+    timed_out = waited >= WAVE_TIMEOUT_S
     slots = FIRST_WAVE if exempt else RAMP_SLOTS - ledger["starting"]
     if slots <= 0:
-        return None
-    if current >= FIRST_WAVE and not wave.get("rest"):
+        if not timed_out:
+            return None
+        slots = RAMP_SLOTS
+    if current >= FIRST_WAVE and not wave.get("rest") and not timed_out:
         # the first wave must be past ramp-up and measured, with a clean account, before the rest opens
         if (ledger["starting"] or ledger["nrp"] or len(ledger["lab"]) > max(.1 * ledger["running"], 5)
-                or now - wave.get("stepped", 0) < WAVE_RAMP_S):
+                or waited < wave.get("ramp", RAMP_MAX_S)):
             return None
     cap = requested if current >= FIRST_WAVE else min(requested, FIRST_WAVE)
     return min(cap, current + slots)
@@ -602,7 +675,8 @@ def prepare_submission(task, stage, doc, ledger):
         requested = spec.get("parallelism", 1)
         spec["parallelism"] = first_wave(requested, exempt, ledger["starting"])
         if spec["parallelism"] < requested:
-            wave = {"requested": requested, "current": spec["parallelism"], "stepped": 0, "exempt": exempt}
+            wave = {"requested": requested, "current": spec["parallelism"], "stepped": 0, "exempt": exempt,
+                    "ramp": (decision or {}).get("ramp_seconds", RAMP_MAX_S)}
     return {"sizing": decision, "wave": wave}
 
 
@@ -613,7 +687,7 @@ def advance_waves(args, _):
     from . import cluster, state
     if args.dry_run:
         return
-    ledger = None
+    ledgers = {}
     for name in state.task_names():
         task = state.task_load(name)
         if not task or task.get("status") in ("done", "cancelled"):
@@ -622,7 +696,10 @@ def advance_waves(args, _):
             wave = stage.get("wave")
             if not wave or stage.get("state") != "running" or wave["current"] >= wave["requested"]:
                 continue
-            ledger = ledger or account_ledger(task["namespace"], fresh=True)
+            ns = task["namespace"]
+            if ns not in ledgers:
+                ledgers[ns] = account_ledger(ns, fresh=True)
+            ledger = ledgers[ns]
             now = state.now()
             nxt = next_wave(wave, ledger, wave["exempt"], now)
             if nxt is None:
@@ -638,7 +715,7 @@ def advance_waves(args, _):
                     live["wave"].update(current=nxt, stepped=now, rest=live["wave"].get("rest") or nxt > FIRST_WAVE)
                 state.tev(cur, f"stage {sid}: wave opened to parallelism {nxt} of {wave['requested']}")
             state.task_txn(name, record)
-            ledger = None   # starting pods changed
+            ledgers.pop(ns, None)       # starting pods in that namespace changed
 
 
 def cmd_sizing_gate(args):
