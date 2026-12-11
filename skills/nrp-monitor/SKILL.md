@@ -181,7 +181,7 @@ code or after a failed reship at `task add`, which otherwise fills the pins itse
 `nrp-task --help` and `nrp-task reship --help` work without `NRP_TASK`.
 After completion, `nrp-monitor task code-cleanup NAME --dry-run` shows tags for submitted commits and remote branch cleanup.
 To persist a stage-specific exclusion: `nrp-monitor task stage NAME STAGE --exclude-node NODE`
-(repeatable). To change a stage's success marker: `nrp-monitor task stage NAME STAGE --done-s3 s3://bucket/key`.
+(repeatable). To change a stage's success marker: `nrp-monitor task stage NAME STAGE --done-s3 s3://bucket/key`. Declare bytes on a registered task with `task stage NAME STAGE --input-bytes N|N1,N2,...` (or `--input-gb`), `--work-unit items|bytes`, or `task stage NAME --from-task TASK.json` for many stages (tasks.md, bytes section); a `--stage-json` draft with a registered stage's id overlays only its sizing fields on that stage.
 Automatic node exclusions are shared and expire 24 hours after the last fault.
 The optional Antigravity `agy` runner is triage-only; select it through setup, e.g.
 `--triage agy:gemini-4-hydrogen-low,claude:haiku`. Changing source does not change live config.

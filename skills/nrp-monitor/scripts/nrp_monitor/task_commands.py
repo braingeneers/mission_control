@@ -121,10 +121,20 @@ def cmd_task_code_cleanup(a):
 
 
 def cmd_task_stage(a):
-    """Update a registered stage's resumability, node exclusions or exact S3 done marker."""
+    """Update a registered stage's resumability, node exclusions or exact S3 done marker, or its batch-size declarations (input_bytes,
+    input_gb, sizing.work_unit: see stage_sizing.py), one stage or many from a TASK.json (--from-task)."""
     t = _m_state.task_load(a.name)
     if not t:
         sys.exit("no task %s" % a.name)
+    sizing_flags = [k for k in ("input_bytes", "input_gb", "work_unit", "from_task") if getattr(a, k, None)]
+    if sizing_flags:
+        from . import stage_sizing as _m_stage_sizing
+        if a.resumable or getattr(a, "exclude_node", None) or getattr(a, "done_s3", None) is not None:
+            sys.exit("give the sizing options (--input-bytes, --input-gb, --work-unit, --from-task) in their own command, apart from "
+                     "--resumable / --exclude-node / --done-s3")
+        return _m_stage_sizing.cmd_stage_sizing(a)
+    if not a.stage:
+        sys.exit("give a STAGE (or --from-task FILE for the sizing fields of many stages)")
     if not any(s["id"] == a.stage for s in t["stages"]):
         sys.exit("task %s has no stage %s (stages: %s)" % (a.name, a.stage, ", ".join(s["id"] for s in t["stages"])))
     nodes = getattr(a, "exclude_node", None) or []
@@ -136,7 +146,7 @@ def cmd_task_stage(a):
         if done_s3 in (_m_state.tstage(t, a.stage).get("after_s3") or []):
             sys.exit("done_s3 repeats one of the stage's after_s3 URIs (it would never be submitted)")
     if not a.resumable and not nodes and done_s3 is None:
-        sys.exit("nothing to change: pass --resumable, --exclude-node NODE or --done-s3 URI")
+        sys.exit("nothing to change: pass --resumable, --exclude-node NODE, --done-s3 URI, --input-bytes N, --input-gb X, --work-unit items|bytes or --from-task FILE")
     for node in nodes:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", node):
             sys.exit("invalid node name")

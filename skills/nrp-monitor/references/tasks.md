@@ -229,6 +229,26 @@ tolerance is `BYTES_TOLERANCE`); `items_per_pod` is then not needed. If the cana
 {"id": "canary-standard", "manifest": "canary-standard.yaml", "sizing_canary": true, "input_gb": [50, 50, 20]}
 ```
 
+Declaring bytes on an already-registered task (no hand edit of task.json): `nrp-monitor task stage NAME STAGE --input-bytes N` (or
+`--input-gb X`; one number for every pod, or a comma-separated list, one entry per pod index: `--input-bytes 49970060223,49999919164,49975754068`;
+for a measuring Job the list length must equal its pod count, values must be positive numbers, as at registration) and
+`task stage NAME STAGE --work-unit items|bytes` (on a production stage's `sizing` block; the measuring Job has none). For many stages at once:
+`task stage NAME --from-task TASK.json` copies only `input_bytes`/`input_gb` and `sizing.work_unit` from the stages of that file whose ids match
+(it never copies process count, input tier, canary, record, items_per_pod or anything else, which belong to registration and `sizing-declare`);
+an id the task does not have, or any invalid value, refuses the whole file and nothing is applied. Stages the file does not mention, or
+mentions without these fields, are untouched, and a value equal to the stored one is not a change. Each command is one task_txn with one task event
+(a bulk copy logs one event naming the stages). A running or done stage refuses changes to its own fields; the exception is a done measuring
+Job (canary), which may take `--input-bytes`/`--input-gb` because that is metadata about what it measured. A changed pending stage drops its
+stale `sizing_hold` text, and the gate re-evaluates every pending stage on each pass as before. All stages of a record must still agree on
+`work_unit`; the command prints a note while siblings differ. `--resumable`, `--exclude-node` and `--done-s3` are separate commands.
+
+Preview overlay: in `sizing-gate` / `sizing-identity --stage-json`, a draft stage whose id matches a registered stage is that stage with the
+draft's sizing fields laid over it: it keeps the registered state, record, `done_s3` and other fields, and only `input_bytes`/`input_gb`
+(a draft key replaces both registered keys) and `sizing.work_unit` / `sizing.items_per_pod` come from the draft; the draft's manifest is the one
+judged. A draft that names a different `sizing.canary`, `record`, `input_tier` or `process_count` than the registered stage is refused (use another
+id to preview different sizing). So a TASK.json with the same stage ids as the registered task previews bytes mode against the completed
+canary and its record, and no stage says "a completed measuring Job with a sizing record is required" any more. Drafts with new ids behave as before.
+
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs
 before registration; the script cannot infer the largest input. Do not register speculative full fan-outs behind profile stages.

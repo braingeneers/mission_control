@@ -840,6 +840,49 @@ def draft_stage(args, task):
     return stage, None
 
 
+OVERLAY_SIZING_KEYS = ("work_unit", "items_per_pod")          # the draft's sizing keys that overlay a registered stage
+OVERLAY_IDENTITY_KEYS = ("canary", "record", "input_tier", "process_count")   # the registered stage's value stands; a draft that differs is refused
+INPUT_KEYS = ("input_bytes", "input_gb")
+
+
+def overlay_draft(registered, draft):
+    """A draft whose id matches a registered stage is that stage with the draft's sizing fields laid over it: the registered state, record,
+    attempts and every other field stay, and only `input_bytes` / `input_gb` and `sizing.work_unit` / `sizing.items_per_pod` come from the
+    draft (the draft's manifest is still the one judged). Returns (stage, error): a draft that names a different canary, record, input tier
+    or process count than the registered stage is an error (the registered values would silently win)."""
+    import copy
+    merged = copy.deepcopy(registered)
+    merged["manifest"] = draft.get("manifest") or merged.get("manifest")
+    if any(k in draft for k in INPUT_KEYS):
+        for key in INPUT_KEYS:
+            merged.pop(key, None)
+            if key in draft:
+                merged[key] = draft[key]
+    if isinstance(draft.get("sizing"), dict) and isinstance(merged.get("sizing"), dict):
+        differs = [k for k in OVERLAY_IDENTITY_KEYS if k in draft["sizing"] and draft["sizing"][k] != merged["sizing"].get(k)]
+        if differs:
+            return None, (f"draft stage {draft['id']} has the id of a registered stage but a different sizing.{differs[0]} "
+                          f"({draft['sizing'][differs[0]]!r}, registered {merged['sizing'].get(differs[0])!r}); a draft with a registered id overlays "
+                          "only input_bytes / input_gb and sizing.work_unit / sizing.items_per_pod, so use another id to preview other sizing")
+        merged["sizing"].update({k: draft["sizing"][k] for k in OVERLAY_SIZING_KEYS if k in draft["sizing"]})
+    return merged, None
+
+
+def overlay_drafts(task, drafts):
+    """(drafts as the preview sees them, error): a draft with a registered stage's id becomes that stage with the draft's sizing fields."""
+    registered = {x["id"]: x for x in (task or {}).get("stages", [])}
+    out = []
+    for draft in drafts:
+        if draft["id"] in registered:
+            merged, err = overlay_draft(registered[draft["id"]], draft)
+            if err:
+                return None, err
+            out.append(merged)
+        else:
+            out.append(draft)
+    return out, None
+
+
 def with_drafts(task, drafts):
     """A copy of the task in which the drafts stand in for any registered stage of the same id (a draft joins its record group)."""
     import copy
@@ -868,6 +911,9 @@ def preview_target(args):
         return None, None, err
     if not task:
         task = {"name": args.name, "namespace": namespace, "status": "running", "created": state.now(), "stages": []}
+    drafts, err = overlay_drafts(task, drafts)
+    if err:
+        return None, None, err
     view = with_drafts(task, drafts)
     judged = [x for x in drafts if x["id"] == args.stage] if args.stage else drafts
     if not judged:
