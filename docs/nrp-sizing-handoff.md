@@ -221,3 +221,15 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
   After (spec C7, coordinator choice 2026-12-10): one OOM is stage-local (normal handling; stage events `sizing_oom_events`; one digest `sizing-remeasure` "needs re-measure"; siblings keep submitting while the failure is open, `sizing.stage_local_oom`). A second OOM among the record's stages (same stage again counts), or OOMs on more than 10% of them, holds the record's not-yet-started stages (`task["sizing_oom_holds"][digest]`, raised in `apply_sizing_record`; started stages untouched) and wakes the coordinator once via `ladder.check_record_oom` (stage, job, input bytes, peak vs limit). Ends with a re-measured record (new digest) or `task resume NAME --release-record-hold` (a plain resume keeps it; later OOMs count from the release, `sizing_oom_released`). Note: one OOM never trips it, so the 10% clause never fires before the second OOM; kept as stated (constants `OOM_HOLD_EVENTS`, `OOM_HOLD_FRACTION`). Open choice for Hunter: leave, or make it "3 OOMs or more than 10%".
   (c) `task resize` on a failed stage: "stage S is failed: resume the stage first (`task resume NAME`), then resize"; semantics unchanged.
   Tests: `tests/test_problem23.py` (19). Full suite 1172 passed (was 1153). Installed (commit 1e3969c), `nrp-monitor status` ok. No registered task's state was changed; the registered task's earlier `oom@4Gi` attempts/failure keep raising the floor to 5.2Gi for that stage until it is resumed or re-measured.
+
+## Coordinator status, 2026-12-10 ~21:30
+- **Installed:** 1e3969c (problems 1–23); full suite 1172 passed. Nothing pushed.
+- **Gated fan-outs:**
+  - hschweig-s21-production-v3 ran clean: 28/28 on the first attempt, 0 OOM, 0 restarts; peaks within 0.02% of the record.
+  - hschweig-nup-p3-waveforms: standard and large are through the gate (bytes mode, exempt-sized). There was one OOM, on prod-s007 from a heavy recording; the tester resized it to 2e9 B. The tail canary was still running.
+- **Open decisions for Hunter**, both recommended yes:
+  1. Merge and push the redesign branch, plus the house-rule commits in braindance_proj and bd-condense.
+  2. Refuse automatic memory shrinks while ramp_up is true or pods have no peak yet: the stop happens, then the coordinator is woken.
+- **Waiting on:** David Parks' reply to the Slack DM (channel D0BSHPJBYA1); the tail-tier verdict; the nup-p3 fan-out summary.
+- **Pending on David's answer:** the label and drift-alert wording for the bundled preflight (PR #1 is by an unknown author; treat it as unreviewed).
+- **Testers:** pulse-code-reviews (6396469a…) and PULSE-long-forecast (01428ec1…). Testers must never delete Jobs by hand; they were reminded twice. If it happens again, propose a hook that blocks `kubectl delete job`.
