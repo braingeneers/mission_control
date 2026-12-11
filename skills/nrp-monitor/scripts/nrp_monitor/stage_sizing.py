@@ -100,15 +100,28 @@ def describe(changes):
     return ", ".join(parts)
 
 
-def group_note(task, stage, changes):
-    """After a work_unit change: other stages of the same record that still declare another unit hold until they match."""
-    if "work_unit" not in changes:
-        return ""
-    record = (stage.get("sizing") or {}).get("record")
-    unlike = [x["id"] for x in task["stages"] if x is not stage and (x.get("sizing") or {}).get("record") == record
-              and (x["sizing"].get("work_unit", "items") != changes["work_unit"])]
-    return (f"; note: {len(unlike)} other stage(s) sharing this record still declare another work_unit "
-            f"({', '.join(unlike[:5])}{'...' if len(unlike) > 5 else ''}) and the gate holds until every stage of a record agrees") if unlike else ""
+def group_notes(task, changed):
+    """After work_unit changes, from the FINAL state of the task (every change already applied): one note per record whose stages still
+    declare different work_units, naming the stages that disagree with the unit just set. Records whose stages now all agree get no note.
+    `changed`: {stage id: changes} of this command."""
+    notes, seen = [], set()
+    for sid, changes in changed.items():
+        if "work_unit" not in changes:
+            continue
+        stage = next((x for x in task["stages"] if x["id"] == sid), None)
+        record = ((stage or {}).get("sizing") or {}).get("record")
+        if not record or record in seen:
+            continue
+        seen.add(record)
+        members = [x for x in task["stages"] if (x.get("sizing") or {}).get("record") == record]
+        units = {x["sizing"].get("work_unit", "items") for x in members}
+        if len(units) < 2:
+            continue
+        unit = changes["work_unit"]
+        unlike = [x["id"] for x in members if x["sizing"].get("work_unit", "items") != unit]
+        notes.append(f"{len(unlike)} other stage(s) sharing this record still declare another work_unit than {unit} "
+                     f"({', '.join(unlike[:5])}{'...' if len(unlike) > 5 else ''}) and the gate holds until every stage of a record agrees")
+    return notes
 
 
 def stage_ids_of(data):
@@ -204,7 +217,7 @@ def cmd_stage_sizing(a):
         for sid, changes in plans.items():
             stage = _m_state.tstage(t, sid)
             apply_changes(stage, changes)
-            notes.append(group_note(t, stage, changes))
+        notes.extend(group_notes(t, plans))                  # after every change is applied: the final state, not a half-applied one
         if len(plans) == 1:
             sid, changes = next(iter(plans.items()))
             _m_state.tev(t, f"stage {sid}: {describe(changes)} set {what}")
@@ -217,5 +230,5 @@ def cmd_stage_sizing(a):
         print("task %s: stage %s: %s" % (a.name, sid, describe(changes)))
     if len(plans) > 5:
         print("task %s: ... and %d more stage(s)" % (a.name, len(plans) - 5))
-    print("task %s: %d stage(s) changed; the sizing gate re-evaluates on the next pass%s" % (a.name, len(plans), next((n for n in notes if n), "")))
+    print("task %s: %d stage(s) changed; the sizing gate re-evaluates on the next pass%s" % (a.name, len(plans), "".join("; note: " + n for n in notes[:3])))
     return 0

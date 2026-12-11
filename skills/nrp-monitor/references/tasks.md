@@ -240,12 +240,13 @@ mentions without these fields, are untouched, and a value equal to the stored on
 (a bulk copy logs one event naming the stages). A running or done stage refuses changes to its own fields; the exception is a done measuring
 Job (canary), which may take `--input-bytes`/`--input-gb` because that is metadata about what it measured. A changed pending stage drops its
 stale `sizing_hold` text, and the gate re-evaluates every pending stage on each pass as before. All stages of a record must still agree on
-`work_unit`; the command prints a note while siblings differ. `--resumable`, `--exclude-node` and `--done-s3` are separate commands.
+`work_unit`; the command prints a note (computed after all changes are applied) while siblings still differ. `--resumable`, `--exclude-node` and `--done-s3` are separate commands.
 
 Preview overlay: in `sizing-gate` / `sizing-identity --stage-json`, a draft stage whose id matches a registered stage is that stage with the
 draft's sizing fields laid over it: it keeps the registered state, record, `done_s3` and other fields, and only `input_bytes`/`input_gb`
-(a draft key replaces both registered keys) and `sizing.work_unit` / `sizing.items_per_pod` come from the draft; the draft's manifest is the one
-judged. A draft that names a different `sizing.canary`, `record`, `input_tier` or `process_count` than the registered stage is refused (use another
+(a draft key replaces both registered keys) and `sizing.work_unit` / `sizing.items_per_pod` come from the draft. The manifest stays the registered
+stage's (the monitor's pinned copy) unless the draft's manifest parses to the same content; a one-line note on stderr says how many stages kept theirs, so a draft that
+points at an unpinned repo manifest is not held for "pinned images". A draft that names a different `sizing.canary`, `record`, `input_tier` or `process_count` than the registered stage is refused (use another
 id to preview different sizing). So a TASK.json with the same stage ids as the registered task previews bytes mode against the completed
 canary and its record, and no stage says "a completed measuring Job with a sizing record is required" any more. Drafts with new ids behave as before.
 

@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -387,10 +388,47 @@ def render_canary_indexes(doc):
     return True
 
 
-def stage_doc(stage):
+PREVIEW = None          # {"docs": {path: parsed manifest}, "s3": {uri: json}} while a preview command runs, else None
+
+
+class preview_cache:
+    """A preview (sizing-gate / sizing-identity) judges many stages of one record against files that cannot change while it runs, so each
+    manifest is parsed once, each S3 record is read once, and no later stage repeats either. Outside a preview nothing is cached (the monitor's
+    long-lived passes always read the current file). Nests: an inner use shares the outer one's cache."""
+    def __enter__(self):
+        global PREVIEW
+        self.outer = PREVIEW
+        PREVIEW = PREVIEW if PREVIEW is not None else {"docs": {}, "s3": {}}
+        return PREVIEW
+
+    def __exit__(self, *exc):
+        global PREVIEW
+        PREVIEW = self.outer
+
+
+def manifest_cached(path):
+    """The parsed manifest at `path`. In a preview the same object is shared (read-only: copy before editing); otherwise a fresh parse."""
     from .task import registry
+    if PREVIEW is None:
+        return registry.manifest_doc(path)
+    docs = PREVIEW["docs"]
+    if path not in docs:
+        docs[path] = registry.manifest_doc(path)
+    return docs[path]
+
+
+def s3_json_cached(uri):
+    """read_s3_json(uri), once per uri while a preview runs."""
+    if PREVIEW is None:
+        return read_s3_json(uri)
+    if uri not in PREVIEW["s3"]:
+        PREVIEW["s3"][uri] = read_s3_json(uri)
+    return PREVIEW["s3"][uri]
+
+
+def stage_doc(stage):
     try:
-        return registry.manifest_doc(stage["manifest"])
+        return manifest_cached(stage["manifest"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -543,7 +581,7 @@ def check_canary(task, stage, doc, identity=None):
     if (not canary or (same_task and canary["id"] == stage["id"]) or not canary.get("sizing_canary")
             or canary.get("state") != "done"):
         raise SizingHold("a completed measuring Job with a sizing record is required before fan-out")
-    canary_doc = registry.manifest_doc(canary["manifest"])
+    canary_doc = manifest_cached(canary["manifest"])
     cap = min(3, config.util_policy().get("smoke_max_jobs", 3))
     if not 1 <= max(canary_doc["spec"].get(k, 1) for k in ("completions", "parallelism")) <= cap:
         raise SizingHold("measuring Job exceeds smoke_max_jobs")
@@ -568,7 +606,7 @@ def read_sizing_record(task, stage, doc):
     if not s3.s3_split(uri):
         raise SizingHold("a completed measuring Job with a sizing record is required before fan-out")
     _, _, identity = check_canary(task, stage, doc)
-    record = read_s3_json(uri)
+    record = s3_json_cached(uri)
     if record is None:
         raise SizingHold("sizing record is missing or unreadable")
     if not isinstance(record, dict) or record.get("version") != 1 or record.get("identity") != identity:
@@ -848,11 +886,21 @@ INPUT_KEYS = ("input_bytes", "input_gb")
 def overlay_draft(registered, draft):
     """A draft whose id matches a registered stage is that stage with the draft's sizing fields laid over it: the registered state, record,
     attempts and every other field stay, and only `input_bytes` / `input_gb` and `sizing.work_unit` / `sizing.items_per_pod` come from the
-    draft (the draft's manifest is still the one judged). Returns (stage, error): a draft that names a different canary, record, input tier
-    or process count than the registered stage is an error (the registered values would silently win)."""
+    draft; the manifest is the registered stage's (the monitor's pinned copy) unless the draft's manifest parses to the same content, so a draft
+    that points at an unpinned repo manifest is still judged on what the monitor will submit. Returns (stage, error): a draft that names a
+    different canary, record, input tier or process count than the registered stage is an error (the registered values would silently win).
+    `merged["manifest_kept"]` is set to the draft's manifest path when the registered one was kept over a different draft manifest."""
     import copy
     merged = copy.deepcopy(registered)
-    merged["manifest"] = draft.get("manifest") or merged.get("manifest")
+    if draft.get("manifest") and draft["manifest"] != merged.get("manifest"):
+        try:
+            same = manifest_cached(draft["manifest"]) == manifest_cached(merged["manifest"])
+        except (OSError, ValueError, KeyError, TypeError):
+            same = True                      # the registered manifest cannot be read: the draft's is all there is
+        if same:
+            merged["manifest"] = draft["manifest"]
+        else:
+            merged["manifest_kept"] = draft["manifest"]
     if any(k in draft for k in INPUT_KEYS):
         for key in INPUT_KEYS:
             merged.pop(key, None)
@@ -914,6 +962,11 @@ def preview_target(args):
     drafts, err = overlay_drafts(task, drafts)
     if err:
         return None, None, err
+    kept = [x["id"] for x in drafts if x.pop("manifest_kept", None)]
+    if kept:                                                  # stderr: `sizing-identity` prints JSON on stdout
+        print(f"note: kept the registered (pinned) manifest of {len(kept)} stage(s) whose --stage-json draft names another manifest "
+              f"({', '.join(kept[:5])}{'...' if len(kept) > 5 else ''}); the draft supplies only input_bytes / input_gb and sizing.work_unit / "
+              "sizing.items_per_pod", file=sys.stderr)
     view = with_drafts(task, drafts)
     judged = [x for x in drafts if x["id"] == args.stage] if args.stage else drafts
     if not judged:
@@ -953,11 +1006,18 @@ def cmd_sizing_record(args):
 
 
 def registry_doc(stage):
-    from .task import registry
-    return registry.manifest_doc(stage["manifest"])
+    """A private copy of the stage's parsed manifest: callers (prepare_submission) edit it."""
+    import copy
+    doc = manifest_cached(stage["manifest"])
+    return doc if PREVIEW is None else copy.deepcopy(doc)
 
 
 def cmd_sizing_identity(args):
+    with preview_cache():
+        return sizing_identity_preview(args)
+
+
+def sizing_identity_preview(args):
     view, stages, err = preview_target(args)
     if err:
         print(err)
@@ -1486,7 +1546,7 @@ def record_time_to_band(stage, cache=None):
     if cache is not None and uri in cache:
         record = cache[uri]
     else:
-        record = read_s3_json(uri)
+        record = s3_json_cached(uri)
         if cache is not None:
             cache[uri] = record
     samples = record.get("samples") if isinstance(record, dict) else None
@@ -1550,6 +1610,11 @@ def gate_core(view, stage, ledger):
 
 
 def cmd_sizing_gate(args):
+    with preview_cache():
+        return sizing_gate_preview(args)
+
+
+def sizing_gate_preview(args):
     view, stages, err = preview_target(args)
     if err:
         print(err)
