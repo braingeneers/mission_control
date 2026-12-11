@@ -9,6 +9,7 @@ from test_isolation import wake_env
 # Collection imports monitor modules too. Do not wait for a fixture to isolate HOME.
 _COLLECTION_HOME = tempfile.TemporaryDirectory(prefix='nrp-tests-home-')
 os.environ.update(wake_env(_COLLECTION_HOME.name))
+os.environ.setdefault('NRP_MONITOR_S3_RECHECK_GAP_S', '0')   # the 20 s pause before an outputs failure is not worth waiting for in tests
 # A test that forgets to mock cluster or storage commands must fail locally.
 _DENY_DIR = Path(_COLLECTION_HOME.name) / "deny-services"
 _DENY_DIR.mkdir()

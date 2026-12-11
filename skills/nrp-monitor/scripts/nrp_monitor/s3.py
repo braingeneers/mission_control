@@ -5,7 +5,11 @@ import re
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from . import state as _m_state
+
+
+S3_HEAD_WORKERS = 8
 
 
 def s3_split(uri):
@@ -101,7 +105,12 @@ def s3_check_many(uris, c=None):
     """{uri: True|False|None}: the external head-object for each; every URI it could not answer (not a 404) goes through ONE in-cluster Job
     (unless NRP_MONITOR_S3_INCLUSTER=off). None is never success."""
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
-    out = {u: s3_exists(u, c) for u in dict.fromkeys(uris)}
+    uniq = list(dict.fromkeys(uris))
+    if len(uniq) > 1:                                                   # one aws CLI start per HEAD (~1 s): ask in parallel, not in a row
+        with ThreadPoolExecutor(max_workers=min(S3_HEAD_WORKERS, len(uniq))) as pool:
+            out = dict(zip(uniq, pool.map(lambda u: s3_exists(u, c), uniq)))
+    else:
+        out = {u: s3_exists(u, c) for u in uniq}
     todo = [u for u, v in out.items() if v is None and s3_split(u)]
     if todo and s3_incluster_on():
         _m_state.log("s3 external check failed for %d URI(s); falling back to one in-cluster Job" % len(todo))
@@ -116,7 +125,7 @@ def s3_prepass(a):
     Only here is the in-cluster fallback used, so a pass makes at most one S3-check Job however many URIs failed."""
     from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
-    _m_state.S3_PASS = {}
+    _m_state.S3_PASS, _m_state.S3_PASS_AT = {}, {}
     if a.dry_run or not s3_incluster_on():
         return
     want, conf = [], {}
@@ -140,25 +149,31 @@ def s3_prepass(a):
     for u, v in s3_check_many([u for u in dict.fromkeys(want) if s3_split(u)], None).items():
         if v is not None:
             _m_state.S3_PASS[u] = v
+            _m_state.S3_PASS_AT[u] = time.time()
 
 
-def s3_exists(uri, c):
-    """EXACT object check: True (this key exists) / False (404 Not Found) / None (could not tell). Fail-closed.
-    Uses `aws s3api head-object`, never `aws s3 ls`: `ls s3://b/k` is a PREFIX match, so `.../DONE` was satisfied by `.../DONE.1`
-    (and `DONE.1` by `DONE.10`), the monitor declared an Indexed Job finished while shards were still running and deleted its pods
-    (finch-feature-followup, 2026-11-06). None = 403/5xx/network/timeout/odd output/a URI that is not one object; callers retry and
-    escalate after repeated passes, they never treat None as success. `c` may be {} (aws_profile, s3_endpoint)."""
+def s3_endpoint(c=None):
+    """The endpoint an external HEAD uses: NRP_MONITOR_S3_ENDPOINT, else the task's s3_endpoint, else the lab default."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    return os.environ.get("NRP_MONITOR_S3_ENDPOINT") or (c or {}).get("s3_endpoint") or _m_state.DEFAULT_S3
+
+
+def s3_head(uri, c=None):
+    """ONE exact `aws s3api head-object`, never answered from the pass cache. Returns {"ok": True|False|None, "endpoint", "profile",
+    "bucket", "key", "result"}: ok True = the key exists, False = a definite 404 Not Found, None = could not tell (403, 5xx, network,
+    timeout, expired token, odd output, a URI that is not one object). `result` is the plain-words HEAD outcome for events and logs."""
     from . import config as _m_config  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     c = c or {}
     bk = s3_split(uri)
+    ep = s3_endpoint(c)
+    out = {"ok": None, "endpoint": ep or "(aws default)", "profile": c.get("aws_profile") or "(default)",
+           "bucket": bk[0] if bk else "", "key": bk[1] if bk else uri, "result": ""}
     if bk is None:
-        _m_state.log("s3 head %s: not a single-object s3://bucket/key URI" % uri)
-        return None
-    if _m_state.S3_PASS is not None and uri in _m_state.S3_PASS:                              # answered earlier in this pass (s3_prepass)
-        return _m_state.S3_PASS[uri]
+        out["result"] = "not a single-object s3://bucket/key URI"
+        _m_state.log("s3 head %s: %s" % (uri, out["result"]))
+        return out
     cmd = ["aws"]
-    ep = os.environ.get("NRP_MONITOR_S3_ENDPOINT") or c.get("s3_endpoint") or _m_state.DEFAULT_S3
     if ep:
         cmd += ["--endpoint-url", ep]
     if c.get("aws_profile"):
@@ -167,21 +182,75 @@ def s3_exists(uri, c):
         r = subprocess.run(cmd + ["s3api", "head-object", "--bucket", bk[0], "--key", bk[1], "--output", "json"],
                            capture_output=True, text=True, timeout=120, env=_m_config.aws_env())
     except Exception as e:
+        out["result"] = "no answer: %s: %s" % (type(e).__name__, str(e)[:100])
         _m_state.log("s3 head %s: %s" % (uri, str(e)[:100]))
-        return None
+        return out
     if r.returncode == 0:
         try:
             if isinstance(json.loads(r.stdout), dict):
-                return True
+                out.update(ok=True, result="200 OK (key exists)")
+                return out
         except ValueError:
             pass
+        out["result"] = "rc=0 but unreadable output"
         _m_state.log("s3 head %s rc=0 but unreadable output" % uri)
-        return None
+        return out
     err = r.stderr or ""
     if "(404)" in err and "HeadObject" in err:                            # HEAD has no body: "An error occurred (404) when calling the HeadObject operation: Not Found"
-        return False
-    _m_state.log("s3 head %s rc=%s %s" % (uri, r.returncode, err.strip()[-100:]))   # 403, 5xx, could not connect, expired token...
-    return None
+        out.update(ok=False, result="404 Not Found (rc=%s)" % r.returncode)
+        return out
+    out["result"] = "rc=%s %s" % (r.returncode, err.strip()[-100:])      # 403, 5xx, could not connect, expired token...
+    _m_state.log("s3 head %s rc=%s %s" % (uri, r.returncode, err.strip()[-100:]))
+    return out
+
+
+def s3_exists(uri, c, wait_only=False):
+    """EXACT object check: True (this key exists) / False (404 Not Found) / None (could not tell). Fail-closed.
+    Uses `aws s3api head-object`, never `aws s3 ls`: `ls s3://b/k` is a PREFIX match, so `.../DONE` was satisfied by `.../DONE.1`
+    (and `DONE.1` by `DONE.10`), the monitor declared an Indexed Job finished while shards were still running and deleted its pods
+    (finch-feature-followup, 2026-11-06). None = 403/5xx/network/timeout/odd output/a URI that is not one object; callers retry and
+    escalate after repeated passes, they never treat None as success. `c` may be {} (aws_profile, s3_endpoint).
+    The pass cache (S3_PASS) answers True for the whole pass (a marker does not un-exist) but a cached MISSING answer only for
+    S3_NEG_TTL_S: passes run for minutes (731 s on 2026-12-10) and the marker is often written during one. Problem 18: a marker
+    missing at the start of a pass was reported missing at its end, 6.5 min after it was written.
+    wait_only=True (a gate that only decides "wait or go", never fails anything) accepts the pass answer whatever its age: the gate is
+    asked again next pass, and a stale "missing" costs one more wait, never a wrong failure."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    if s3_split(uri) is None:
+        return s3_head(uri, c)["ok"]                                                         # logs the bad URI
+    if _m_state.S3_PASS is not None and uri in _m_state.S3_PASS:                              # answered earlier in this pass (s3_prepass)
+        v = _m_state.S3_PASS[uri]
+        if v is not False or wait_only:
+            return v
+        at = (_m_state.S3_PASS_AT or {}).get(uri)
+        if at is not None and time.time() - at < _m_state.S3_NEG_TTL_S:                       # fresh enough to trust a 404; older: ask again
+            return False
+    return s3_head(uri, c)["ok"]
+
+
+def s3_outputs_check(uris, c=None):
+    """The check before a stage whose Job succeeded may be called an outputs failure. Returns (verdict, text, uri): verdict "present" (every
+    marker exists), "missing" (a marker is DEFINITELY absent: exact HEADs that bypass every cache all answered 404, the first now and
+    S3_RECHECK_N more S3_RECHECK_GAP_S apart), or "unknown" (some HEAD could not tell: 403/5xx/network/timeout; that is an infra
+    retry for the caller, never an outputs failure). `text` names the endpoint, bucket/key and the exact HEAD result; `uri` is the marker it stopped at."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    for u in uris:
+        h = s3_head(u, c)
+        tries = 1
+        while h["ok"] is False and tries <= _m_state.S3_RECHECK_N:                           # a 404: ask again, the cached/early answer may be stale
+            time.sleep(_m_state.S3_RECHECK_GAP_S)
+            h = s3_head(u, c)
+            tries += 1
+        where = "endpoint %s, profile %s, bucket %s, key %s" % (h["endpoint"], h["profile"], h["bucket"], h["key"])
+        if h["ok"] is True:
+            if tries > 1:
+                _m_state.log("s3 outputs check %s: missing at first, exists on HEAD %d (%s): the early answer was stale" % (u, tries, where))
+            continue
+        if h["ok"] is None:
+            return "unknown", "exact HEAD could not tell after %d attempt(s): %s (%s)" % (tries, h["result"], where), u
+        return "missing", "exact HEAD answered 404 Not Found on all %d attempts over %ds (%s)" % (
+            tries, _m_state.S3_RECHECK_GAP_S * (tries - 1), where), u
+    return "present", "", None
 
 
 def save_logs(c, s, reason):

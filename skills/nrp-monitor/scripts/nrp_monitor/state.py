@@ -355,6 +355,11 @@ def parse_ts(s):
 
 
 S3_PASS = None            # {uri: True|False} resolved earlier in THIS pass (s3_prepass); None outside a pass
+PASS_TASK_S = {}          # {task: seconds its process_task took} in THIS pass, for the one-line pass timing summary
+S3_PASS_AT = None         # {uri: time} each S3_PASS answer was taken; a cached False is trusted only for S3_NEG_TTL_S
+S3_NEG_TTL_S = 60         # a cached "missing" older than this is re-asked (passes run for minutes; markers appear meanwhile)
+S3_RECHECK_N = 3                                          # before an outputs failure: this many more exact HEADs ...
+S3_RECHECK_GAP_S = int(os.environ.get("NRP_MONITOR_S3_RECHECK_GAP_S", "20"))   # ... this many seconds apart (tests set 0)
 
 S3_JOB_IMAGE = "amazon/aws-cli:2.22.35"
 

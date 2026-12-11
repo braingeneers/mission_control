@@ -5,7 +5,10 @@
 - Submit stages whose `after` and `after_s3` conditions hold, while fewer than `max_concurrent_jobs` of the user's Jobs are
   unfinished (400 in the shared policy; a local override may lower it; utilization.md).
 - Mark a stage done only when every `done_s3` object exists (exact `head-object`); an Indexed Job counts as succeeded
-  only when all its completions are done.
+  only when all its completions are done. A Job that succeeded is called an `outputs` failure only after exact HEADs that
+  bypass the pass cache answered 404 four times, 20 s apart; any other answer (403, 5xx, timeout) is an infra retry. The
+  failure names the endpoint, bucket/key and HEAD result.
+- Every pass writes one `pass-ok` line to monitor.log: total seconds, task count, the 3 slowest steps and the 3 slowest tasks.
 - Save the last log lines and `kubectl describe` of each Job, then delete finished Jobs by name (only its own).
 - Check utilization (see utilization.md).
 - When a task finishes: record it, start the continuation (`on_done`, `followup`) if declared, otherwise list it in the
@@ -93,6 +96,14 @@ manifest untouched and hands the failure to the ladder below. Tier 0 resubmits a
   (for example a GPU allow-list) when the message blames affinity/selector. Read-only: nothing is resubmitted or extended.
 - **Finished Jobs** are deleted only after every `done_s3` marker is verified by an exact `head-object`; a succeeded Job whose marker is
   missing is kept (class `outputs`) for diagnosis.
+- **S3 exact-HEAD recheck** (problem 18, 2026-12-10): a stage whose Job succeeded is never failed on the pass cache. A marker not already
+  known to exist gets an exact `head-object` that bypasses the cache (a cached "missing" is trusted only 60 s, `S3_NEG_TTL_S`), then
+  3 more 20 s apart (`S3_RECHECK_N`, `S3_RECHECK_GAP_S`). Only a definite 404 on every attempt is class `outputs`; 403, 5xx, timeout or
+  network is an infra retry. The failure event and saved log name the endpoint, profile, bucket/key and the exact HEAD result.
+- **Per-pass timing line**: each pass writes one `pass-ok <total>s tasks=<n>; slowest steps: <3 steps with seconds>; slowest tasks: <3 tasks
+  with seconds>` line to monitor.log (the steps are the pass-loop stages: `s3_prepass`, `process_red_alert`, `process_tasks`, ...).
+  Use it first when a pass outlasts the 300 s launchd interval. Prepass HEADs run in parallel threads and a fresh sizing-ledger read is
+  reused for 30 s inside a pass.
 
 ## Escalation ladder
 

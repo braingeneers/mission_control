@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 # ---- task pass ---------------------------------------------------------------------------------------------------
 
@@ -155,7 +156,7 @@ def classify(t, s, logtxt):
 def s3_gate(s):
     """URIs in the stage's `after_s3` that do not (yet) exist. An unreadable answer counts as missing: the stage just waits."""
     from .. import s3 as _m_s3  # Local import breaks orchestration cycle; patches stay on the defining module.
-    return [u for u in s.get("after_s3", []) if _m_s3.s3_exists(u, {}) is not True]
+    return [u for u in s.get("after_s3", []) if _m_s3.s3_exists(u, {}, wait_only=True) is not True]
 
 
 def note_waiting(n, sid, missing):
@@ -371,7 +372,11 @@ def process_tasks(a, st):
     _m_state.PASS["tasks"] = len(names)
     with _m_cluster.pass_snapshot():
         for n in names:
-            process_task(n, a)
+            t_task = time.monotonic()
+            try:
+                process_task(n, a)
+            finally:
+                _m_state.PASS_TASK_S[n] = time.monotonic() - t_task
     try:
         _m_ladder.check_coordinator_waits(a)
     except Exception as e:

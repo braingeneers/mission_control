@@ -5,6 +5,7 @@ import shlex
 import re
 import shutil
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -172,6 +173,7 @@ def cmd_run(a):
         return cmd_run_pass(a)
     finally:
         _m_state.S3_PASS = None
+        _m_state.S3_PASS_AT = None
 
 
 def cmd_run_pass(a):
@@ -188,37 +190,53 @@ def run_pass(a):
         return 0                                                              # another pass is running
     st = _m_state.load()
     _m_state.PASS.clear()
+    _m_state.PASS_TASK_S.clear()
     t0 = _m_state.now()
-    try:
-        _m_s3.s3_prepass(a)                                                         # success markers/gates checked once; in-cluster fallback if S3 is unreachable from here
-    except Exception as e:
-        _m_state.log("s3_prepass error: %s: %s" % (type(e).__name__, str(e)[:150]))
+    steps = []                                                                # (step name, seconds) in run order, for the one-line pass summary
+
+    def timed(name, fn, *args, typed=False):
+        t1 = time.monotonic()
+        try:
+            fn(*args)
+        except Exception as e:
+            _m_state.log("%s error: %s" % (name, ("%s: %s" % (type(e).__name__, str(e)[:150])) if typed else str(e)[:150]))
+        steps.append((name, time.monotonic() - t1))
 
     def beat(tag):
         if not a.dry_run:
             _m_state.write_heartbeat("%s %s" % (tag, " ".join("%s=%s" % kv for kv in sorted(_m_state.PASS.items())) or "idle"))
-    try:
-        _m_red_alert.process_red_alert(a, st)                                          # NRP's admission verdict first: it gates every submit below
-    except Exception as e:
-        _m_state.log("process_red_alert error: %s: %s" % (type(e).__name__, str(e)[:150]))
+    timed("s3_prepass", _m_s3.s3_prepass, a, typed=True)                                  # success markers/gates checked once; in-cluster fallback if S3 is unreachable from here
+    timed("process_red_alert", _m_red_alert.process_red_alert, a, st, typed=True)         # NRP's admission verdict first: it gates every submit below
     rest = (_m_task_pass_.process_tasks, _m_task_cleanup.prune_clones, _m_plan_wakes.process_continuations, _m_wake.process_task_webhooks) if a.tasks_only else (_m_legacy.check_pods, _m_task_pass_.process_tasks, _m_task_cleanup.prune_clones, _m_plan_wakes.process_continuations, _m_wake.process_task_webhooks, _m_legacy.check_jobs,
                                                                          _m_util.check_orphans)
     from . import sizing, sizing_health
     for fn in (_m_cluster.check_namespace_configmaps, sizing_health.observe_account, sizing.advance_waves,
                lambda a_, st_: None if a_.dry_run else _m_util.due_nrp_stops(), *rest):
-        try:
-            fn(a, st)
-        except Exception as e:
-            _m_state.log("%s error: %s" % (fn.__name__, str(e)[:150]))
+        name = "due_nrp_stops" if fn.__name__ == "<lambda>" else fn.__name__
+        timed(name, fn, a, st)
         beat("after-" + fn.__name__)
+    summary = pass_timing_line(steps, time.time() - t0)
     if not a.dry_run:
         save_merged(st)
         beat("pass-ok %ds" % (_m_state.now() - t0))
+        _m_state.log(summary)
         try:
             _m_notify.daily_digest(a)
         except Exception as e:
             _m_state.log("digest error: %s" % str(e)[:150])
+    else:
+        print(summary)
     return 0
+
+
+def pass_timing_line(steps, total, top=3):
+    """One monitor.log line per pass: the total, the pass counters and the slowest steps (then the slowest tasks inside process_tasks)."""
+    slow = sorted(steps, key=lambda x: -x[1])[:top]
+    line = "pass-ok %ds tasks=%s; slowest steps: %s" % (round(total), _m_state.PASS.get("tasks", 0), ", ".join("%s %.0fs" % (n, v) for n, v in slow))
+    tasks = sorted(_m_state.PASS_TASK_S.items(), key=lambda x: -x[1])[:top]
+    if tasks:
+        line += "; slowest tasks: " + ", ".join("%s %.0fs" % (n, v) for n, v in tasks)
+    return line
 
 
 def cmd_add(a):

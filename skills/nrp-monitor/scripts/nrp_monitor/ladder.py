@@ -321,17 +321,23 @@ def observe_task(n, jobs):
                 task_fail(n, sid, "infra", "vanished", "Job %s disappeared before it finished and its outputs are missing" % s["job"])
         elif info["state"] == "ok":
             p, _ = _m_stage_jobs.save_task_logs(t, s, "Job succeeded")
-            res = [_m_s3.s3_exists(u, {}) for u in s["done_s3"]]
-            if None in res:
-                n_err = s.get("s3_errors", 0) + 1
-                _m_state.task_txn(n, lambda t: _m_state.tstage(t, sid).update(s3_errors=n_err))
-                if n_err >= 5:
-                    task_fail(n, sid, "infra", "s3-check", "cannot check S3 outputs (aws s3api head-object failed 5 passes)", p)
-                continue
-            if False in res:
-                miss = s["done_s3"][res.index(False)]
-                task_fail(n, sid, "outputs", "outputs-missing:" + miss, "Job succeeded but %s does not exist" % miss, p)
-                continue
+            # Never decide on a cached or early answer: a marker that is not already known to exist gets exact HEADs that bypass the
+            # pass cache, re-asked 20 s apart while they answer 404. Only a definite 404 on all of them is an outputs failure; any other
+            # answer is an infra retry (problem 18).
+            absent = [u for u in s["done_s3"] if _m_s3.s3_exists(u, {}) is not True]
+            if absent:
+                verdict, why, miss = _m_s3.s3_outputs_check(absent, {})
+                if verdict == "unknown":
+                    n_err = s.get("s3_errors", 0) + 1
+                    _m_state.log("task %s: stage %s outputs check could not tell (%d/5): %s" % (n, sid, n_err, why[:300]))
+                    _m_state.task_txn(n, lambda t: (_m_state.tstage(t, sid).update(s3_errors=n_err), _m_state.tev(t, "stage %s outputs check could not tell (pass %d of 5, retried next pass): %s" % (sid, n_err, why[:240]))))
+                    if n_err >= 5:
+                        task_fail(n, sid, "infra", "s3-check", "cannot check S3 outputs (aws s3api head-object failed 5 passes): " + why[:200], p)
+                    continue
+                if verdict == "missing":
+                    _m_state.log("task %s: stage %s outputs missing: %s" % (n, sid, why))
+                    task_fail(n, sid, "outputs", "outputs-missing:" + miss, "Job succeeded but %s does not exist (%s)" % (miss, why), p)
+                    continue
             deleted = _m_cluster.delete_owned_job(ns, s["job"])
             if deleted.returncode:
                 _m_state.log(deleted.stderr.strip())

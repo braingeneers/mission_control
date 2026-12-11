@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import time
 from pathlib import Path
 
 from . import cluster as _m_cluster, state as _m_state
@@ -1033,7 +1034,22 @@ def account_ledger(namespace, fresh=False):
         return snap
     if not state.USER_ANN:
         return None
-    return retrieve() if fresh else cluster._cached(("sizing-ledger", namespace), retrieve)
+    if not fresh:
+        return cluster._cached(("sizing-ledger", namespace), retrieve)
+    if cluster.SNAPSHOT is None:                                                       # outside a pass: always a new read
+        return retrieve()
+    # A fresh read is ~3 s and a held stage asks again for every stage behind it. Inside a pass, reuse a read of at most
+    # LEDGER_REUSE_S that no create/delete/apply in this namespace has outdated (cluster.kubectl drops the key on any such call).
+    key = ("sizing-ledger-fresh", namespace)
+    hit = cluster.SNAPSHOT.get(key)
+    if hit and time.monotonic() - hit[0] < LEDGER_REUSE_S:
+        return hit[1]
+    snap = retrieve()
+    cluster.SNAPSHOT[key] = (time.monotonic(), snap)
+    return snap
+
+
+LEDGER_REUSE_S = 30
 
 
 def ledger_hold(ledger, fanout, exempt, max_jobs, ramped=None):
