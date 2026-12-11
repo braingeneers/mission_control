@@ -350,6 +350,9 @@ def observe_task(n, jobs):
                     _m_state.log("task %s/%s: partial canary note failed: %s: %s" % (n, sid, type(exc).__name__, str(exc)[:150]))
             p, logtxt = _m_stage_jobs.save_task_logs(t, s, "Job failed")
             cls, sig, detail = _m_task_pass_.classify(t, s, logtxt)
+            if str(sig).startswith(_m_state.NODE_FAULT_SIG):                # every mode: the node joins the account quarantine (watch tasks included)
+                from . import tier0 as _m_tier0
+                _m_tier0.quarantine_fault(t, s, sig)
             if str(sig).startswith("oom@"):
                 sizing_health.event("oom", new_limit=bool(s.get("sizing_replacement")))
             task_fail(n, sid, cls, sig, detail, p)

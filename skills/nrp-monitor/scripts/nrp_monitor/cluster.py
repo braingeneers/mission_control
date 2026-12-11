@@ -397,24 +397,48 @@ def thanos_query(expr):
         return []
 
 
-def bad_nodes():
+def bad_nodes(gpu=None):
+    """The live account-wide quarantine (bad-nodes.json). `gpu=False` (a CPU-only stage) leaves out entries of kind "gpu": a GPU-lost
+    fault says nothing about CPU pods. An entry without a kind (written before kinds existed) applies to every stage."""
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
-    return {n: r for n, r in _m_notify.read_json(_m_state.STATE / "bad-nodes.json", {}).items() if r.get("expires", 0) > _m_state.now()}
+    rows = {n: r for n, r in _m_notify.read_json(_m_state.STATE / "bad-nodes.json", {}).items() if r.get("expires", 0) > _m_state.now()}
+    return {n: r for n, r in rows.items() if r.get("kind") != "gpu"} if gpu is False else rows
 
 
-def record_bad_node(node, why, fault=None):
+def record_bad_node(node, why, fault=None, kind=None, task=None):
+    """Quarantine `node` for BAD_NODE_TTL_S after its last fault. `kind` is "gpu" (GPU lost / Xid / device plugin: CPU stages skip it) or
+    "node" (NotReady, taint eviction, sandbox failures: every stage); default from the text. At most BAD_NODES_MAX live entries (the
+    oldest fault is dropped for a new node). A new entry writes one digest line. True when the node was not quarantined before."""
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
+    kind = kind if kind in ("gpu", "node") else ("gpu" if _m_state.GPU_FAULT_RE.search(why or "") else "node")
+    now = _m_state.now()
     with _m_state.state_lock():
         nodes = _m_notify.read_json(_m_state.STATE / "bad-nodes.json", {})
         if fault and (nodes.get(node) or {}).get("fault") == fault:
-            return
-        nodes[node] = {"last_fault": _m_state.now(), "expires": _m_state.now() + 86400, "reason": why[:200], "fault": fault}
+            return False
+        old = nodes.get(node) or {}
+        new = old.get("expires", 0) <= now
+        if not new and old.get("kind") != kind:
+            kind = "node"                                   # a node-level fault covers every stage; a GPU fault never narrows it
+        nodes[node] = {"last_fault": now, "expires": now + _m_state.BAD_NODE_TTL_S, "reason": why[:200], "fault": fault, "kind": kind}
+        live = sorted((n for n, r in nodes.items() if r.get("expires", 0) > now and n != node), key=lambda n: nodes[n].get("last_fault", 0))
+        dropped = live[:max(0, len(live) + 1 - _m_state.BAD_NODES_MAX)]
+        for n in dropped:
+            nodes.pop(n, None)                              # expired entries stay: they stop a stale fault from refreshing its node
         _m_notify.write_json(_m_state.STATE / "bad-nodes.json", nodes)
+    if new:
+        _m_notify.digest("node-quarantine", "quarantined node %s for %dh after a %s fault (%s): every task's submit and resubmit now excludes it%s%s" % (
+            node, _m_state.BAD_NODE_TTL_S // 3600, kind, " ".join((why or "").split())[:160],
+            "" if kind == "node" else " (GPU stages only; CPU stages ignore GPU faults)",
+            "; list is capped at %d, dropped the oldest entry %s" % (_m_state.BAD_NODES_MAX, ", ".join(dropped)) if dropped else ""),
+            (fault or "-").split("/")[0] if task is None else task)
+    return new
 
 
 def bad_node_lines():
-    return ["excluded node %s until %s (last fault %s)" % (n, _m_state.iso_at(r["expires"]), _m_state.iso_at(r["last_fault"]))
-            for n, r in sorted(bad_nodes().items())]
+    return ["excluded node %s until %s (last fault %s; %s fault%s)" % (
+            n, _m_state.iso_at(r["expires"]), _m_state.iso_at(r["last_fault"]), r.get("kind") or "node",
+            ", CPU stages exempt" if r.get("kind") == "gpu" else "") for n, r in sorted(bad_nodes().items())]
 
 
 def job_pods(ns, job):

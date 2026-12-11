@@ -3,7 +3,7 @@ import json
 import re
 from pathlib import Path
 
-from . import cluster as _m_cluster, config as _m_config, decisions as _m_decisions, notify as _m_notify, sizing as _m_sizing, state as _m_state
+from . import cluster as _m_cluster, config as _m_config, decisions as _m_decisions, notify as _m_notify, pod_evidence as _m_pod_evidence, sizing as _m_sizing, state as _m_state
 from .task import model as _m_task_model, registry as _m_task_registry
 
 
@@ -126,7 +126,61 @@ def exclude_node(doc, node):
             e["values"] = list(e.get("values", [])) + [node]
 
 
+def doc_wants_gpu(doc):
+    """True when any container of the Job's pod template requests nvidia.com/gpu."""
+    try:
+        for c in doc["spec"]["template"]["spec"]["containers"]:
+            r = c.get("resources") or {}
+            if any(int(str((r.get(k) or {}).get("nvidia.com/gpu", 0)) or 0) > 0 for k in ("requests", "limits")):
+                return True
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return False
+
+
+def quarantine_fault(t, s, sig):
+    """Put the node of a `node-fault:<node>` failure on the account-wide quarantine (24 h, cap 10, one digest line when new), whatever
+    the task's mode: a watch-mode task goes to its owner, but its next resubmit and every other task's submits stay off the node.
+    Never raises."""
+    try:
+        node = str(sig).split(":", 1)[1]
+        if not node or node == "?":
+            return False
+        fault = _m_pod_evidence.stage_fault(t, s) or {}
+        return _m_cluster.record_bad_node(node, "%s: %s" % (fault.get("reason") or "node fault", fault.get("message") or ""),
+                                          "%s/%s/%s" % (t["name"], s["id"], s.get("submitted")), kind=fault.get("kind") or "node", task=t["name"])
+    except Exception as e:
+        _m_state.log("task %s: node quarantine not recorded: %s: %s" % (t.get("name"), type(e).__name__, str(e)[:150]))
+        return False
+
+
+def _tier0_node_fault(t, s, f):
+    """Rule for a failure classified `node-fault:<node>` from the pod's events: exclude that node in the stage's manifest copy (the account
+    quarantine holds it too), then do_submit deletes our own failed Job and resubmits. At most NODE_FAULT_RETRY_MAX of these per stage
+    (and NODE_EXCLUDE_MAX excluded nodes); the next one, a repeat on the same node, or a fault with no node named goes to the coordinator."""
+    node = str(f.get("sig")).split(":", 1)[1]
+    if not node or node == "?":
+        return None
+    fault = _m_pod_evidence.stage_fault(t, s) or {}
+    done = [x for x in t.get("tier0") or [] if x.get("stage") == s["id"] and x.get("rule") == "node"]
+    by_events = [x for x in done if x.get("source") == "events"]
+    quarantine_fault(t, s, f["sig"])
+    if len(by_events) >= _m_state.NODE_FAULT_RETRY_MAX or len(done) >= _m_state.NODE_EXCLUDE_MAX or any(x.get("node") == node for x in done):
+        return None
+    try:
+        doc = _m_task_registry.manifest_doc(s["manifest"])
+    except Exception:
+        return None
+    exclude_node(doc, node)
+    why = "%s%s" % (fault.get("reason") or "node fault", ": " + fault["message"][:80] if fault.get("message") else "")
+    return doc, "node fault on %s (%s) -> node excluded, failed Job replaced (Tier 0 rule, node-fault retry %d of %d)" % (
+        node, why, len(by_events) + 1, _m_state.NODE_FAULT_RETRY_MAX), {
+        "rule": "node", "node": node, "source": "events", "kind": fault.get("kind") or "node"}
+
+
 def tier0_node(t, s, f):
+    if str((f or {}).get("sig") or "").startswith(_m_state.NODE_FAULT_SIG):
+        return _tier0_node_fault(t, s, f)
     hit = node_fault_of(t, s, f)
     if not hit:
         return None
@@ -137,9 +191,11 @@ def tier0_node(t, s, f):
         return None
     try:
         doc = _m_task_registry.manifest_doc(s["manifest"])
-        # The shared expiring list is applied by do_submit, not persisted here.
     except Exception:
         return None
+    # The failed stage itself always avoids its faulted node (a GPU-kind quarantine entry is skipped by CPU stages in do_submit, so the
+    # stage's own copy carries it); the shared expiring list is applied by do_submit as well.
+    exclude_node(doc, node)
     return doc, "known node fault on %s (%s) -> node excluded, resubmitted (Tier 0 rule)" % (node, why[:60]), {"rule": "node", "node": node}
 
 

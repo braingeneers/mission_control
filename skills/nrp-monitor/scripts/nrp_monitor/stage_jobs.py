@@ -16,6 +16,16 @@ from pathlib import Path
 
 EVIDENCE_HEAD = "## recorded pod evidence (captured by the monitor while the pods existed)"
 
+# Line 1 of every saved archive (logs/JOB-aN.txt). Format 1 (before this line existed) had three sections: logs, describe job, describe pods.
+# Format 2 = this line, the same three sections, then the optional evidence section above. Consumers must ignore sections they do not know.
+# A new section bumps the format; the events and node faults found for a pod belong in the evidence section.
+ARCHIVE_FORMAT_LINE = "nrp-monitor-archive-format: %d"
+
+
+def archive_format_line():
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    return ARCHIVE_FORMAT_LINE % _m_state.ARCHIVE_FORMAT
+
 
 def job_attempt(s):
     """The attempt number of the Job that exists under the stage's name. A resumed stage is `pending` with its attempt already raised
@@ -34,9 +44,12 @@ def save_task_logs(t, s, reason, attempt=None):
     if reason != "Job succeeded" and p.exists() and p.stat().st_size > 200:
         text = p.read_text()
         from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+        _m_pod_evidence.capture(t, s, _m_cluster.job_pods(ns, job))         # events by pod name, kept in the stage's records
         recorded = _m_pod_evidence.report(_m_pod_evidence.stage_records(t, s))
         if recorded and EVIDENCE_HEAD not in text:               # saved before the evidence existed: add it, keep the logs as they were
             text += "\n%s\n%s" % (EVIDENCE_HEAD, recorded[-20000:])
+            if not text.startswith("nrp-monitor-archive-format:"):    # a format 1 archive that gained the fourth section is format 2
+                text = archive_format_line() + "\n" + text
             p.write_text(text[-120000:])
         return str(p), text
     parts, logtxt = ["# task %s stage %s job %s attempt %d  saved %s\n# reason: %s\n" % (t["name"], s["id"], job, attempt, _m_state.iso(), reason)], ""
@@ -52,11 +65,13 @@ def save_task_logs(t, s, reason, attempt=None):
             logtxt = body
         parts.append("\n## %s\n%s" % (title, body[-40000:]))
     from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    if reason != "Job succeeded":                                  # events outlive the pod by about an hour: read them by pod name now
+        _m_pod_evidence.capture(t, s, _m_cluster.job_pods(ns, job))
     recorded = _m_pod_evidence.report(_m_pod_evidence.stage_records(t, s))
     if recorded:                                                   # the pods may be gone: this is what the monitor saw while they existed
         parts.append("\n%s\n%s" % (EVIDENCE_HEAD, recorded[-20000:]))
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("".join(parts)[-120000:])
+    p.write_text(archive_format_line() + "\n" + "".join(parts)[-120000:])      # line 1 is the format version, never cut by the size bound
     if reason == "Job succeeded":
         outputs = dict(re.findall(r"^([A-Z][A-Z0-9_]{2,40})=(\S+)$", logtxt, re.M))
         (p.parent / s["id"]).mkdir(exist_ok=True)
@@ -258,7 +273,7 @@ def _do_submit(n, sid, reason, by):
             _m_state.task_txn(n, lambda cur: _m_state.tev(cur, "deleted old %s Job %s (attempt %d, %s) before resubmit; %s" % (
                 JOB_STATE_WORDS[st_], s["job"], old_attempt, basis, saved)))
     # Shared exclusions live only in the submitted copy: expiry must restore capacity.
-    for node in _m_cluster.bad_nodes():
+    for node in _m_cluster.bad_nodes(gpu=_m_tier0.doc_wants_gpu(doc)):     # a CPU stage ignores GPU-lost entries
         _m_tier0.exclude_node(doc, node)
     with tempfile.TemporaryDirectory(prefix="nrp-submit-") as td:
         path = str(Path(td) / "job.json")

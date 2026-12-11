@@ -36,14 +36,40 @@ manifest untouched and hands the failure to the ladder below. Tier 0 resubmits a
   measured mean at or above 20% of the new request and needs ledger data; otherwise it is not applied and the failure escalates as spiky.
   A new OOM limit is recorded as `oom_sizing` and stays a minimum until a successful lower-size measurement supersedes it.
 - **Known node fault** (pod status/conditions or the log tail of a single-pod Job show an Xid/uncorrectable ECC, no CUDA device,
-  nvidia-container-cli, sandbox or volume-mount failure, NodeLost, ContainerStatusUnknown): the node is recorded in a shared fault list and the stage resubmitted with
-  `kubernetes.io/hostname NotIn` node affinity. Every task submission uses the shared list;
-  each node expires 24 hours after the last observed fault, with new faults refreshing expiry.
-  Status and digest show active nodes and expiry. A vanished pod with empty/unavailable diagnostics
-  uses historical Thanos `kube_pod_info` placement since submit; ambiguous multi-node results
-  are left to the agents. The submitted copy receives automatic exclusions so expiry allows
-  the node again without editing manifests. At most 3 nodes per stage; the same failure signature again
-  goes to the agents. Naming the node is optional: a lost pod is resubmitted by the rule below whether or not a node is found.
+  nvidia-container-cli, sandbox or volume-mount failure, NodeLost, ContainerStatusUnknown): the node is recorded in the account-wide
+  quarantine (below) and the stage resubmitted with `kubernetes.io/hostname NotIn` node affinity. A vanished pod with empty/unavailable
+  diagnostics uses historical Thanos `kube_pod_info` placement since submit; ambiguous multi-node results are left to the agents.
+  The failed stage's own manifest copy gets the node excluded; quarantine entries go into each submitted copy only, so expiry frees the node for other stages. At most 3 nodes per
+  stage; the same failure signature again goes to the agents. Naming the node is optional: a lost pod is resubmitted by the rule
+  below whether or not a node is found.
+- **Node fault from the pod's events** (class `infra`, signature `node-fault:<node>`, added 2026-12-10, problem 16): when no container
+  reported an exit and the logs hold no traceback, `classify` first reads the events of the stage's pods BY POD NAME
+  (`kubectl get events --field-selector involvedObject.kind=Pod,involvedObject.name=POD`, all event types; events outlive a pod by
+  about an hour). The pods read are the live ones, the recorded ones, and the pod names in the Job's own `SuccessfulCreate` events
+  ("Created pod: NAME", only those created since this attempt's submit), so a pod that no pass ever listed is still found; at most 8
+  pods per failure. Mapped to a node fault: `UnexpectedAdmissionError`, `TaintManagerEviction`, `NodeNotReady`, `NodeLost`,
+  `NodeUnreachable`, `NodeShutdown`, `Evicted` with a taint message, and any event whose message shows GPU lost / Xid / nvlink /
+  device plugin / no CUDA device / uncorrectable ECC / nvidia-container-cli. `FailedScheduling` ("had untolerated taint") is a
+  scheduling answer and is not a node fault. The earliest fault event is the cause; the fault `kind` is `gpu` when any of them is a GPU
+  one (a GPU-lost admission failure followed by a taint eviction is `gpu`), else `node`. The node is the pod's own when recorded, else
+  the event's `source.host`, else the scheduler's "assigned NS/POD to NODE", so the detail never says "node ?" while the events name
+  it; the pod's record is filled in too. The saved failure log's evidence section carries each pod's events and a
+  `node-fault: kind=... reason=... node=...` line. A fault with no node anywhere is `node-fault:?` and always goes up (nothing to
+  exclude). A real exit code or traceback still wins: this is only for pods whose container reported nothing.
+  - **Recovery (mode `auto` only):** the Tier 0 rule excludes the node in the stage's manifest copy (`NotIn` affinity), `do_submit`
+    deletes our own failed Job after its logs and evidence are saved (the existing own-Job deletion path), and resubmits. It counts as
+    an infra retry against the stage and task budgets. At most 2 such node-fault retries per stage (`NODE_FAULT_RETRY_MAX`), at most 3
+    excluded nodes per stage, and a repeat on a node already excluded goes up; the next failure then goes to the agents / coordinator.
+    Each recovery is a task event ("node fault on NODE (...) -> node excluded, failed Job replaced") and a `retry` digest line.
+  - **Watch-mode tasks do not recover by themselves.** They go to their owner as before, with the correct classification and the
+    events in the saved log, and their node still joins the account quarantine, so their next resubmit stays off it.
+  - **Account-wide quarantine:** every confirmed node fault, whatever the task's mode, adds the node to `bad-nodes.json` (24 hours
+    after the last fault, refreshed by new faults; the same fault never refreshes twice). Each entry has a `kind`: `gpu` (GPU lost, Xid,
+    device plugin) or `node` (NotReady, taint eviction, sandbox failures; an entry without a kind counts as `node`). Every submit or
+    resubmit in any task adds a `NotIn` exclusion for the live entries to the monitor's copy only (running Jobs are untouched); a CPU-only
+    stage skips `gpu` entries, a GPU stage applies both. A node-level fault widens a `gpu` entry to `node`; it is never narrowed. At most
+    10 live entries (`BAD_NODES_MAX`): a new node past that drops the entry with the oldest fault, and says so in its digest line. Each
+    new entry writes one `node-quarantine` digest line; `nrp-monitor status` and the digest list every entry with its expiry and kind.
 - **Lost pod** (class `infra`, signature `lost-pod`): the Job failed, no init or main container reported an exit code and the logs hold no
   traceback, so our code did not fail. One general test instead of a list of Kubernetes reasons: node loss, NotReady/taint evictions,
   preemption, drains and deleted pods all land here. The stage is resubmitted unchanged (the shared bad-node list still applies) up to
@@ -51,9 +77,11 @@ manifest untouched and hands the failure to the ladder below. Tier 0 resubmits a
   lost their nodes, could not be placed on one node, were filed `unknown` and used up a task-wide budget.
   **Pod evidence (2026-12-10):** pods vanish with their exit codes, so every pass records, per pod of a watched stage, from the Job pod
   listing the pass already reads (no per-pod call): node, pod-level `reason`/`message` (where `Evicted` shows up), each container's
-  `terminated` / `lastState.terminated` (reason, exit code, finishedAt) and, when a pod looks unhealthy, its Warning events (one
-  namespace read per pass). It lives in the stage's `pod_evidence` (at most 60 pods; earlier attempts are compacted to node + outcome) and
-  is appended to the saved failure log as "recorded pod evidence". When the pod is gone, `classify` reads the record: recorded
+  `terminated` / `lastState.terminated` (reason, exit code, finishedAt) and, when a pod looks unhealthy, its events (all types, read by
+  pod name, retried on later passes up to 3 times even when the listing did not change). Problem 10 missed the lost pods because it read
+  only Warning events (TaintManagerEviction is Normal), only for a pod that was listed unhealthy, and stopped once the listing no longer
+  changed; a pod gone before the next pass left no record at all. It lives in the stage's `pod_evidence` (at most 60 pods; earlier attempts are compacted to node + outcome) and
+  is appended to the saved failure log as "recorded pod evidence" (format below). When the pod is gone, `classify` reads the record: recorded
   `OOMKilled` or `Evicted` are `resources`; no exit code and the pod vanished, or its node NotReady, is `lost-pod` with the detail
   "node lost: ..."; nothing recorded and the pod still listed is `lost-pod` with "unknown: ...". Same retry budget either way.
 - **Transient read errors** (class `infra`, signature `transient:...`): the last traceback chain is searched, not only its last line,
@@ -168,6 +196,24 @@ mentions it.
 
 An accepted util waiver sends no DM, uses no retry and adds a `util-waived` line to the digest. Retries are silent. When no agent can
 run (every runner is out of usage), the work waits without using a retry and the owner gets one DM saying so.
+
+## Saved failure-log archive (format 2)
+
+Every failed stage's Job is saved before it is deleted, as `<task dir>/logs/<job>-a<attempt>.txt`. Line 1 is always
+`nrp-monitor-archive-format: 2`. Format 1 is every archive saved before that line existed (three sections, no version line); format 2
+added the evidence section (problem 10) and the version line (problem 17, 2026-12-10). After the version line come two `#` comment lines
+(task, stage, Job, attempt, saved time, reason), then the sections, in this order:
+
+1. `## logs (last 300 lines)`: `kubectl logs job/JOB --all-containers --tail=300`, or `(kubectl failed rc=N: ...)` when the pod is gone.
+2. `## describe job`
+3. `## describe pods`
+4. `## recorded pod evidence (captured by the monitor while the pods existed)`: present only when something was recorded. One line per
+   pod (`node=`, `phase=`, `attempt=`, pod `reason`/`message`, per-container `terminated` details), then indented `node-fault:` and
+   `event:` lines. Events and node faults (problem 16) live here; they are not a section of their own.
+
+**Consumers must ignore sections they do not know** and must not assume exactly three. Anything that changes the section list or order
+bumps the number (a new section is format 3). The whole file is cut to its last 120000 characters, but never the version line. An older
+archive that gains the evidence section after the fact is rewritten with the version line added.
 
 ## The digest
 

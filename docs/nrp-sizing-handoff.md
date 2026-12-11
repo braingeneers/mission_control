@@ -149,3 +149,26 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
   with numbers (`sizing.no_window_reason`, `sample_problem`). Docs: nrp-monitor SKILL.md and tasks.md, nrp-cluster SKILL.md (short-item guidance, same items_per_pod). Tests: tests/test_problem14.py
   and five new tests in test_tasks.py. No registered task's state was changed; the s21-canary-v2 canary-trained record was not rebuilt (re-run `nrp-monitor task sizing-record` only
   after a re-measure with the new memory_peak.py: the existing row has no `configured_ramp_seconds` and still has a null mean).
+- 2026-12-10 ~19:30, **problems 16 and 17 (node faults filed as "unknown" / "node ?": hschweig-s23-23f-lqe-parity-v2 and -min-match-test; archive format version)**, one commit on `nrp-sizing-redesign`, not pushed.
+  Why problem 10's capture missed these pods (task states and saved log, read-only): lqe-parity-v2's stage has **no** `pod_evidence` at all; min-match-test has one record, the pod seen once as `Pending`
+  with node `""` at 17:20:33 and never again. The pods were admitted, failed `UnexpectedAdmissionError` ("GPU is lost") and were deleted by `TaintManagerEviction` within one pass, so no listing ever
+  showed them failed. Three gaps stacked: (a) the event read ran only for a pod that was listed unhealthy, and was a namespace-wide `type=Warning` read, so `TaintManagerEviction` (a Normal event)
+  was never in it; (b) `observe()` returns early when the pod listing is unchanged, so an empty event read was never retried; (c) nothing read events by pod name, or the pod names from the Job's
+  `SuccessfulCreate` event, after the pod was gone (events outlive a pod by about an hour). The classifier then saw an empty listing and the rule "no exit code, no traceback -> lost pod" gave
+  "node lost ... recorded on node ?" or "unknown".
+  Built: `pod_evidence.events_by_name` (all event types, `involvedObject.kind/name`), `job_pod_names` (Job `SuccessfulCreate`, only since this attempt's submit), `capture` (called from `classify` and
+  `save_task_logs`: stores events, fault and node in the stage's record, creating a record for a pod no pass saw; at most 8 pods), `fault_of` (UnexpectedAdmissionError, TaintManagerEviction, NodeNotReady,
+  NodeLost, Evicted-with-taint, GPU lost / Xid / nvlink / device plugin messages; earliest event is the cause; kind `gpu` if any is a GPU one else `node`; node from the pod, the event's `source.host`, or
+  "assigned ... to NODE"; `FailedScheduling` is not a fault) and `observe` now retries the by-name read up to 3 passes even when the listing did not change. `task/pass_.classify` returns
+  `infra` / `node-fault:<node>` (`node-fault:?` when no node is named anywhere) before the `lost-pod` branch. Tier 0: new `_tier0_node_fault` (auto mode only): `NotIn` exclusion in the stage's manifest copy,
+  `do_submit` deletes our own failed Job after saving logs and resubmits; at most `NODE_FAULT_RETRY_MAX=2` such retries per stage (within `NODE_EXCLUDE_MAX=3` nodes; a repeat on the same node goes up);
+  it counts as an infra retry and writes a task event and a `retry` digest line. **Decided (Hunter): watch-mode tasks do not auto-recover**; they go to their owner with the right classification, the
+  events in the saved log, and the quarantine. Account quarantine = the existing `bad-nodes.json` (24 h) with a `kind` (`gpu` / `node`; none = `node`): `ladder.observe_task` adds every `node-fault`
+  node (any mode, before the task is failed) via `tier0.quarantine_fault`; `do_submit` applies `bad_nodes(gpu=<stage wants a GPU>)` so CPU stages skip `gpu` entries; capped at `BAD_NODES_MAX=10`
+  (a new node drops the oldest fault and says so); one `node-quarantine` digest line per new entry; `status` and the digest list the entries with kind and expiry.
+  Problem 17: line 1 of every saved archive is `nrp-monitor-archive-format: 2` (never cut by the 120000-character bound; a format 1 archive that gains the evidence section is rewritten with it). The
+  sections and their order, and "consumers must ignore sections they do not know", are in `references/operations.md` ("Saved failure-log archive"). The events are in the evidence section (no new
+  section, so still format 2). One output change: the evidence lines for events now read `event:` (all types) instead of `warning:`.
+  Tests: `tests/test_problem16.py` (events by name, a pod no pass saw, each reason, node fill, retries, observe retry, quarantine kinds / cap / digest / CPU exemption, end-to-end auto recovery, 2-retry cap,
+  same-node repeat, watch mode, every task submits off a quarantined node, archive header, docs); `test_tasks.py`'s fake kubectl serves `get events`; `test_canary_evidence.py` updated for by-name reads.
+  No registered task's state was changed (lqe-parity-v2 and min-match-test were already resumed by their coordinator).

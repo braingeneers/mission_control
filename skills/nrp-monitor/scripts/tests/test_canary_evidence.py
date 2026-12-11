@@ -77,21 +77,22 @@ def test_evidence_is_sticky_and_succeeded_pods_are_not_kept(monitor):
     assert pe.update(records, [pod('a', phase='Succeeded')], 1, NOW + 240) and 'a' not in records
 
 
-def test_warning_events_are_read_once_and_only_for_unhealthy_pods(monitor):
+def test_events_are_read_by_pod_name_and_only_for_unhealthy_pods(monitor):
     pe = mod(monitor, 'pod_evidence')
     reads = []
     events = [{'involvedObject': {'name': 'a'}, 'reason': 'Evicted', 'message': 'The node was low on resource: memory.', 'lastTimestamp': 'z'},
               {'involvedObject': {'name': 'other'}, 'reason': 'BackOff', 'message': 'nope'}]
 
-    def read():
-        reads.append(1)
-        return events
+    def read(name):
+        reads.append(name)
+        return [e for e in events if e['involvedObject']['name'] == name]
     records = {}
     pe.update(records, [pod('healthy')], 1, NOW, events=read)
     assert reads == []                                                   # nothing unhealthy: no events call at all
     pe.update(records, [pod('a', phase='Failed', reason='Evicted'), pod('b', phase='Failed', reason='Evicted')], 1, NOW, events=read)
-    assert len(reads) == 1                                               # one namespace read for both pods
+    assert reads == ['a', 'b']                                           # one read per unhealthy pod, by name
     assert records['a']['events'] == ['Evicted: The node was low on resource: memory.'] and 'events' not in records['b']
+    assert records['b']['ev_tries'] == 1
 
 
 def test_records_are_bounded_and_old_attempts_are_compacted(monitor):
@@ -127,7 +128,7 @@ def test_observe_writes_task_state_from_the_cached_listing_and_skips_unchanged_p
         listing[:] = [pod('work-17-0-abc', node='gpu7', phase='Failed', reason='Evicted', message='low on memory')]
         assert pe.observe(t, cur)
     assert calls == [('test', 'work-17')] * 3                            # the per-Job listing only
-    assert [a[3] for a in (c.args for c in k.call_args_list)] == ['events']   # one events read, only after the pod went bad
+    assert [a[3] for a in (c.args for c in k.call_args_list)] == ['events']   # one by-name events read, only after the pod went bad
     cur = monitor.tstage(monitor.task_load(t['name']), 'a')
     assert cur['pod_evidence']['work-17-0-abc']['status']['reason'] == 'Evicted'
 
@@ -236,7 +237,7 @@ def test_the_saved_failure_log_carries_the_recorded_evidence_when_kubectl_has_no
         path, logtxt = monitor.save_task_logs(t, s, 'Job failed')
     text = Path(path).read_text()
     assert 'kubectl failed rc=1' in text and '## recorded pod evidence' in text
-    assert 'j-1-x' in text and 'node=gpu7' in text and 'OOMKilled' in text and 'F1' in text and 'warning: Evicted: low memory' in text
+    assert 'j-1-x' in text and 'node=gpu7' in text and 'OOMKilled' in text and 'F1' in text and 'event: Evicted: low memory' in text
 
 
 def test_a_resubmit_compacts_the_earlier_attempts_records(monitor):

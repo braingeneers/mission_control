@@ -94,6 +94,9 @@ def classify(t, s, logtxt):
     # Pods that are gone (node loss, eviction and garbage collection take them) are read from the evidence the monitor recorded
     # while they existed: same status shape, so the checks below treat them like live pods.
     from .. import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    # Events outlive the pod by about an hour: read them by pod name (the listed pods, the recorded ones, and the pod names in the Job's own
+    # SuccessfulCreate events) so a node fault shows even for a pod no pass ever saw. The records are filled (events, fault, node) first.
+    captured = _m_pod_evidence.capture(t, s, pods)
     vanished = _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {p["metadata"]["name"] for p in pods if p.get("metadata")})
     pods = pods + vanished
     conds = {c.get("type"): c for c in j.get("status", {}).get("conditions", []) or []}
@@ -126,7 +129,15 @@ def classify(t, s, logtxt):
     if code is None and not err and "Traceback" not in (logtxt or ""):
         # General rule, no list of Kubernetes reasons: our container never reported an exit and printed no traceback, so our code
         # did not fail. Node loss, NotReady/taint evictions, preemption, drains and deleted pods all land here. Retry the stage.
-        # The recorded evidence says which: node lost (the pod vanished, or its node is NotReady) or unknown.
+        # The pod's events come first: a node fault they show (admission failure, taint eviction, NotReady, GPU lost) names the node.
+        # The recorded evidence says which otherwise: node lost (the pod vanished, or its node is NotReady) or unknown.
+        hit = next(((n, r["fault"]) for n, r in captured.items() if r.get("fault")), None)
+        if hit:
+            name, fault = hit
+            node = fault.get("node") or captured[name].get("node") or "?"
+            return "infra", _m_state.NODE_FAULT_SIG + node, "node fault: %s on node %s (%s fault; pod %s): %s%s" % (
+                "+".join(fault.get("reasons") or [fault.get("reason")]), node, fault.get("kind"), name, fault.get("message") or "",
+                "; Job condition %s" % freason if freason else "")
         return "infra", _m_state.LOST_SIG, "%s%s" % (lost_cause(pods, vanished), "; Job condition %s" % freason if freason else "")
     if code == 137:
         return "resources", "137@" + mem, "exit 137 (OOM or eviction) at memory %s" % mem

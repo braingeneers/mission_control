@@ -4,15 +4,22 @@ A pod that ends on a lost node, or is evicted and garbage collected, takes its e
 monitor later sees "timed out waiting for the condition" and an empty describe. Each pass reads the pod listing it already has
 (cluster.job_pods, one read per Job per pass) and keeps a compact record per pod in the stage: node, pod-level reason and
 message (where Evicted shows up), and each container's terminated / lastState.terminated (reason, exit code, finish time).
-Warning events are read once per namespace per pass, and only when some pod of a watched Job looks unhealthy.
+Events are read BY POD NAME (all types, not only Warning: TaintManagerEviction is a Normal event) when a pod looks unhealthy, retried on later
+passes up to EVENT_TRIES times, and again when a stage's Job fails (capture(): the pods in the listing, the recorded pods, and the pod names
+in the Job's own SuccessfulCreate events, so a pod that never appeared in any listing is still read). Events outlive the pod by about an hour.
+Node faults found in the events (UnexpectedAdmissionError, TaintManagerEviction, NodeNotReady, GPU lost / Xid / device plugin failures) are
+kept as a `fault` on the pod's record, with the node taken from the pod, the event's source.host, or "assigned ... to NODE".
 
 classify() and save_task_logs() use the record when the pod is gone. The record keeps the Kubernetes status shape, so the
 classifier reads live pods and recorded pods through the same code.
 """
 import json
+import re
 
 MAX_PODS = 60            # records per stage; the unhealthy and newest are kept
-MAX_EVENTS = 3           # Warning events kept per pod
+MAX_EVENTS = 6           # event lines kept per pod (Warning and Normal)
+EVENT_TRIES = 3          # passes that retry an empty by-name event read for an unhealthy pod
+MAX_NAMED = 8            # pods read by name per failure
 KEEP_COMPACT = 30        # compacted records of earlier attempts kept per stage
 _TERM_KEYS = ("reason", "exitCode", "finishedAt", "signal")
 
@@ -77,9 +84,17 @@ def _merge(old, new):
     return out
 
 
+_NODE_REASONS = ("TaintManagerEviction", "NodeNotReady", "NodeLost", "NodeUnreachable", "NodeShutdown")
+_ASSIGNED_RE = re.compile(r"assigned \S+ to (\S+)")
+
+
+def _ts(e):
+    return e.get("lastTimestamp") or e.get("eventTime") or e.get("firstTimestamp") or (e.get("metadata") or {}).get("creationTimestamp") or ""
+
+
 def _event_lines(events, pod):
     rows = [e for e in events if (e.get("involvedObject") or {}).get("name") == pod]
-    rows.sort(key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or "")
+    rows.sort(key=_ts)
     seen, out = set(), []
     for e in rows:
         line = ("%s: %s" % (e.get("reason") or "?", " ".join(str(e.get("message") or "").split())))[:200]
@@ -89,24 +104,102 @@ def _event_lines(events, pod):
     return out[-MAX_EVENTS:]
 
 
-def _warning_events(ns):
-    """Warning events of the namespace's pods, one read per pass (cluster._cached); [] when unreadable."""
+def event_kind(e):
+    """'gpu' (GPU lost, Xid, device plugin: a GPU-only fault), 'node' (NotReady, taint eviction, other admission failure) or None
+    when one event is not a node fault. FailedScheduling ("had untolerated taint") is a scheduling answer, not a fault of a node."""
+    from . import state as _m_state
+    reason, msg = e.get("reason") or "", str(e.get("message") or "")
+    gpu = bool(_m_state.GPU_FAULT_RE.search(msg))
+    if reason in _NODE_REASONS:
+        return "node"
+    if reason == "UnexpectedAdmissionError":
+        return "gpu" if gpu else "node"
+    if reason == "Evicted" and re.search(r"taint", msg, re.I):
+        return "node"
+    if gpu and reason != "FailedScheduling":
+        return "gpu"
+    return None
+
+
+def event_node(events, preferred=()):
+    """The node the events name: source.host of a fault event, else the scheduler's "assigned NS/POD to NODE", else a kubelet's source.host."""
+    for e in preferred:
+        host = (e.get("source") or {}).get("host")
+        if host:
+            return host
+    for e in events:
+        m = _ASSIGNED_RE.search(str(e.get("message") or ""))
+        if m:
+            return m.group(1)
+    for e in events:
+        src = e.get("source") or {}
+        if src.get("host") and src.get("component", "kubelet") == "kubelet":
+            return src["host"]
+    return ""
+
+
+def fault_of(events, pod_node=""):
+    """{reason, reasons, kind, node, message} for the node fault the events show, or None. The earliest fault event is the cause (a taint
+    eviction follows a GPU-lost admission failure); the kind is "gpu" when any fault event is a GPU one. The node is the pod's own when
+    known, else read from the events, so "node ?" never appears while the events name it."""
+    rows = sorted((e for e in events if event_kind(e)), key=_ts)
+    if not rows:
+        return None
+    kinds = {event_kind(e) for e in rows}
+    first = rows[0]
+    return {"reason": first.get("reason") or "?", "reasons": list(dict.fromkeys(e.get("reason") or "?" for e in rows)),
+            "kind": "gpu" if "gpu" in kinds else "node", "node": pod_node or event_node(events, rows),
+            "message": " ".join(str(first.get("message") or "").split())[:200]}
+
+
+def events_by_name(ns, name, kind="Pod"):
+    """Events of one pod (or Job) read by name, all types, [] when unreadable. One read per object per pass (cluster._cached). Events outlive
+    the pod by about an hour, so this works after the pod is gone."""
     from . import cluster as _m_cluster
 
     def read():
-        r = _m_cluster.kubectl("-n", ns, "get", "events", "--field-selector", "type=Warning,involvedObject.kind=Pod", "-o", "json",
-                               timeout=30)
         try:
-            return json.loads(r.stdout or "{}").get("items", []) if r.returncode == 0 else []
-        except ValueError:
-            return []
-    return _m_cluster._cached(("events", ns), read)
+            r = _m_cluster.kubectl("-n", ns, "get", "events", "--field-selector",
+                                   "involvedObject.kind=%s,involvedObject.name=%s" % (kind, name), "-o", "json", timeout=20)
+            rows = json.loads(r.stdout or "{}").get("items", []) if r.returncode == 0 else []
+        except Exception:                                   # unreadable or timed out: no evidence, not an error
+            return None
+        return [e for e in rows if isinstance(e, dict) and (e.get("involvedObject") or {}).get("name") == name]
+    got = _m_cluster._cached(("podevents", ns, kind, name), read)
+    return got or []
+
+
+def job_pod_names(ns, job, since=0):
+    """Pod names from the Job's own 'Created pod: NAME' events (SuccessfulCreate), for pods the monitor never saw in a listing. `since` drops
+    events from an earlier Job of the same name."""
+    from . import state as _m_state
+    out = []
+    for e in sorted(events_by_name(ns, job, "Job"), key=_ts):
+        m = re.search(r"Created pod: (\S+)", str(e.get("message") or ""))
+        when = _m_state.parse_ts(_ts(e)) if _ts(e) else None
+        if m and e.get("reason") == "SuccessfulCreate" and (not since or not when or when >= since - 120) and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _apply_events(rec, rows, name):
+    """Put one pod's events and node fault into its record; fill a missing node from the events."""
+    rec["events"] = _event_lines(rows, name)
+    fault = fault_of(rows, rec.get("node") or "")
+    if fault:
+        rec["fault"] = fault
+    if not rec.get("node"):
+        rec["node"] = (fault or {}).get("node") or event_node(rows)
+
+
+def _wants_events(rec):
+    return not rec.get("compact") and unhealthy(rec) and not rec.get("events") and rec.get("ev_tries", 0) < EVENT_TRIES
 
 
 def update(records, pods, attempt, now, events=None):
-    """Merge one listing into `records` ({pod name: record}). `events` is a callable returning the namespace's Warning events and
-    is only called when a pod looks unhealthy and has none recorded. Returns True when something changed."""
-    changed, cached = False, None
+    """Merge one listing into `records` ({pod name: record}). `events` is a callable (pod name) -> that pod's events, called only for a pod
+    that looks unhealthy and has none recorded (at most EVENT_TRIES times per pod). Returns True when something changed."""
+    changed = False
     live = set()
     for pod in pods:
         snap = snapshot(pod)
@@ -119,11 +212,12 @@ def update(records, pods, attempt, now, events=None):
             continue
         old = records.get(name)
         rec = _merge(old, snap) if old else dict(snap, attempt=attempt, seen=now)
-        if unhealthy(rec) and not rec.get("events") and events is not None:
-            cached = events() if cached is None else cached
-            lines = _event_lines(cached, name)
-            if lines:
-                rec["events"] = lines
+        if events is not None and _wants_events(rec):
+            rows = events(name)
+            if rows:
+                _apply_events(rec, rows, name)
+            else:
+                rec["ev_tries"] = rec.get("ev_tries", 0) + 1
         if old is None or {k: v for k, v in rec.items() if k != "seen"} != {k: v for k, v in old.items() if k != "seen"}:
             rec["seen"] = now if old is None else old.get("seen", now)
             rec["last"] = now
@@ -161,7 +255,7 @@ def compact(records, keep_attempt):
 
 
 def classify_record(rec):
-    """'oom' | 'evicted' | 'exit N' | 'quiet' (no termination evidence) for one record."""
+    """'oom' | 'evicted' | 'exit N' | 'node-fault' | 'quiet' (no termination evidence) for one record."""
     st = rec.get("status") or {}
     if st.get("reason") == "Evicted":
         return "evicted"
@@ -174,6 +268,8 @@ def classify_record(rec):
                     return "oom"
                 if t.get("exitCode") not in (None, 0):
                     code = t["exitCode"]
+    if code is None and rec.get("fault"):
+        return "node-fault"
     return "exit %s" % code if code is not None else "quiet"
 
 
@@ -186,6 +282,19 @@ def synthetic_pods(records, live_names):
         out.append({"metadata": {"name": name}, "spec": {"nodeName": rec.get("node") or None},
                     "status": dict(rec.get("status") or {}), "recorded": True, "events": rec.get("events") or []})
     return out
+
+
+def _disk_records(t, s):
+    """The stage's records as stored in the task file, or None when the task cannot be read."""
+    from . import state as _m_state
+    try:
+        if t.get("name") and s.get("id"):
+            cur = _m_state.task_load(t["name"])
+            if cur:
+                return _m_state.tstage(cur, s["id"]).get("pod_evidence") or {}
+    except Exception:
+        pass
+    return None
 
 
 def stage_records(t, s):
@@ -203,23 +312,25 @@ def stage_records(t, s):
 
 
 def observe(t, s, pods=None):
-    """Record this pass's pod listing for a watched stage. Reads nothing beyond the cached per-Job pod listing (plus one cached
-    Warning-event read when a pod looks unhealthy). Never raises: evidence is best effort."""
+    """Record this pass's pod listing for a watched stage. Reads nothing beyond the cached per-Job pod listing, plus one by-name event read
+    for each pod that looks unhealthy and has no events yet (retried on later passes, EVENT_TRIES times, even when the listing did not
+    change). Never raises: evidence is best effort."""
     from . import cluster as _m_cluster
     from . import state as _m_state
     try:
         pods = _m_cluster.job_pods(t["namespace"], s["job"]) if pods is None else pods
         if not pods:
             return False
-        probe = dict(s.get("pod_evidence") or {})
+        probe = dict((k, dict(v)) for k, v in (s.get("pod_evidence") or {}).items())
         attempt, now = s.get("attempt", 1), _m_state.now()
-        if not update(dict((k, dict(v)) for k, v in probe.items()), pods, attempt, now, events=None):
-            return False                                   # nothing new: no event read, no write
+        live = {p["metadata"]["name"] for p in pods if (p.get("metadata") or {}).get("name")}
+        if not update(probe, pods, attempt, now, events=None) and not any(_wants_events(r) for n, r in probe.items() if n in live):
+            return False                                   # nothing new and no event read owed: no read, no write
 
         def save(cur):
             stage = _m_state.tstage(cur, s["id"])
             records = stage.setdefault("pod_evidence", {})
-            update(records, pods, stage.get("attempt", 1), now, events=lambda: _warning_events(t["namespace"]))
+            update(records, pods, stage.get("attempt", 1), now, events=lambda name: events_by_name(t["namespace"], name))
             bound(records)
             if not records:
                 stage.pop("pod_evidence", None)
@@ -228,6 +339,84 @@ def observe(t, s, pods=None):
     except Exception as exc:                                # a Tier 0 helper must never stop the pass
         _m_state.log("task %s: pod evidence not recorded: %s: %s" % (t.get("name"), type(exc).__name__, str(exc)[:150]))
         return False
+
+
+def capture(t, s, pods=()):
+    """Read events BY POD NAME for the stage's pods after a failure and keep them with their node fault in the stage's records. `pods` are the
+    live (or synthetic) pods the caller has; recorded pods and the pod names in the Job's SuccessfulCreate events are added, so a pod that
+    was gone before any pass listed it is still read. Returns {pod: {"events": lines, "fault": dict|None, "node": str}} for the pods that
+    had events. Never raises; reads at most MAX_NAMED pods, and stops at the first unreadable one."""
+    from . import state as _m_state
+    out = {}
+    try:
+        ns, job = t["namespace"], s["job"]
+        recs = stage_records(t, s)
+        nodes, names = {}, []
+
+        def add(n, node=""):
+            if n and n not in names:
+                names.append(n)
+            if n and node:
+                nodes[n] = node
+        for p in sorted(pods, key=lambda p: (p.get("status") or {}).get("phase") == "Succeeded"):
+            if (p.get("status") or {}).get("phase") != "Succeeded":
+                add((p.get("metadata") or {}).get("name"), (p.get("spec") or {}).get("nodeName") or "")
+        for n, r in recs.items():
+            if not r.get("compact"):
+                add(n, r.get("node") or "")
+        for n in job_pod_names(ns, job, s.get("submitted") or 0):
+            add(n)
+        for name in names[:MAX_NAMED]:
+            rows = events_by_name(ns, name)
+            if not rows:
+                continue
+            fault = fault_of(rows, nodes.get(name, ""))
+            out[name] = {"events": _event_lines(rows, name), "fault": fault, "node": nodes.get(name) or (fault or {}).get("node") or event_node(rows)}
+        if out:
+            _store(t, s, out)
+    except Exception as exc:                                # evidence is best effort; a failure must still be classified
+        _m_state.log("task %s: pod events not captured: %s: %s" % (t.get("name"), type(exc).__name__, str(exc)[:150]))
+    return out
+
+
+def _store(t, s, out):
+    """Merge captured rows into the stage's records, on disk when the task can be written and in the caller's stage copy."""
+    from . import state as _m_state
+    now = _m_state.now()
+
+    def put(records, attempt):
+        changed = False
+        for name, row in out.items():
+            rec = records.get(name) or {"attempt": attempt, "node": "", "phase": "", "status": {}, "seen": now}
+            new = dict(rec, events=row["events"], last=rec.get("last", now))
+            if row["fault"]:
+                new["fault"] = row["fault"]
+            if not new.get("node") and row["node"]:
+                new["node"] = row["node"]
+            if new != rec or name not in records:
+                new["last"] = now
+                records[name] = new
+                changed = True
+        if changed:
+            bound(records)
+        return changed
+    put(s.setdefault("pod_evidence", {}), s.get("attempt", 1))
+    on_disk = _disk_records(t, s)
+    if on_disk is not None and put({k: dict(v) for k, v in on_disk.items()}, s.get("attempt", 1)):
+        def save(cur):
+            stage = _m_state.tstage(cur, s["id"])
+            put(stage.setdefault("pod_evidence", {}), stage.get("attempt", 1))
+        _m_state.task_txn(t["name"], save)
+
+
+def stage_fault(t, s):
+    """The most recent node fault recorded for the stage's pods ({reason, kind, node, message, pod}), or None."""
+    best = None
+    for name, rec in stage_records(t, s).items():
+        f = rec.get("fault")
+        if f and (best is None or rec.get("last", 0) >= best[0]):
+            best = (rec.get("last", 0), dict(f, pod=name))
+    return best[1] if best else None
 
 
 def node_ready(node):
@@ -262,5 +451,11 @@ def report(records):
                     if t:
                         bits.append("%s.%s=%s" % (row.get("name"), k, ",".join("%s=%s" % (a, b) for a, b in t.items())))
         lines.append("%s %s" % (name, " ".join(bits)))
-        lines += ["    warning: " + e for e in rec.get("events") or []]
+        f = rec.get("fault")
+        if f:
+            lines.append("    node-fault: kind=%s reason=%s node=%s%s: %s" % (
+                f.get("kind"), f.get("reason"), f.get("node") or rec.get("node") or "?",
+                " (also %s)" % ", ".join(r for r in f.get("reasons") or [] if r != f.get("reason")) if len(f.get("reasons") or []) > 1 else "",
+                f.get("message") or ""))
+        lines += ["    event: " + e for e in rec.get("events") or []]
     return "\n".join(lines) + "\n"

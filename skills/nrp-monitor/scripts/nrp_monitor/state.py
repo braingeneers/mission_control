@@ -435,6 +435,8 @@ def failure_class(cls):
 
 SYSTEMIC_STAGES = 3                                   # ... on this many distinct stages (or 10% of a fan-out, whichever is larger)
 
+NODE_FAULT_SIG = "node-fault:"                       # signature prefix: the pod's events show a node fault; the rest is the node ("?" when unnamed)
+
 LOST_SIG = "lost-pod"                                 # the container never reported an exit and there is no traceback: our code did not fail
 
 
@@ -685,6 +687,14 @@ OOM_MAX_GI_DEFAULT = 128
 
 NODE_EXCLUDE_MAX = 3                       # nodes excluded per stage by Tier 0; a fourth fault goes to the agents
 
+NODE_FAULT_RETRY_MAX = 2                   # node-fault (events-confirmed) rule retries per stage; the next one goes to the coordinator
+
+BAD_NODES_MAX = 10                         # account-wide quarantine list (bad-nodes.json): at most this many live entries
+
+BAD_NODE_TTL_S = 24 * 3600                 # a quarantined node is excluded for this long after its last fault
+
+ARCHIVE_FORMAT = 2                         # saved failure-log archive: line 1 is "nrp-monitor-archive-format: 2" (format 1 had no such line)
+
 PENDING_REPORT_S = 30 * 60
 
 PENDING_REREPORT_S = 3600
@@ -694,6 +704,9 @@ THANOS_URL = os.environ.get("NRP_MONITOR_THANOS_URL") or "https://thanos.nrp-nau
 NODE_FAULT_RE = re.compile(r"uncorrectable ECC|\bXid\b\W*\d+|no CUDA-capable device is detected|nvidia-container-cli|"
                            r"failed to create (?:pod )?sandbox|FailedMount|MountVolume\.\w+ failed|OCI runtime create failed|"
                            r"\bNodeLost\b|ContainerStatusUnknown", re.I)
+
+GPU_FAULT_RE = re.compile(r"GPU is lost|\bXid\b\W*\d+|nvlink|device.?plugin|no CUDA-capable device|uncorrectable ECC|nvidia-container-cli|"
+                          r"fallen off the bus", re.I)
 
 _MEM_UNITS = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 2 ** 10, "Mi": 2 ** 20, "Gi": 2 ** 30, "Ti": 2 ** 40}
 
