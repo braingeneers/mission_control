@@ -86,6 +86,9 @@ and the ones it replaced. A sizing canary (`sizing_canary`) is never shrunk by i
 1 CPU, request at most 2,000,000,000 bytes, limit 2,400,000,000) it restarts at that exempt size, otherwise it is not restarted smaller, the
 coordinator gets the numbers with "stage the download first (prestage Job) or stream inputs; see spec C3", and a LOW stop of a non-exempt pod
 stays a stop. A stop of a stage that declares 5 GB or more of input per pod also carries a download/ramp hint.
+It also never shrinks memory (any request or limit below the running one) while the flagged pod is still in memory ramp-up (25% of
+measured runtime, 30 min without history) or while some pods have no RSS peak yet: the coordinator is woken with the numbers and
+"automatic memory shrink refused (...)", and the safety stop at the end of the grace still happens. Growth restarts are unaffected.
 
 Use `nrp-monitor task stage NAME STAGE --done-s3 s3://bucket/key` to replace its done marker.
 The URI must name one exact object, with no trailing slash; the old and new markers are logged.

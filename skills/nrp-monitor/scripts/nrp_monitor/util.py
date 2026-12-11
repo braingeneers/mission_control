@@ -537,6 +537,13 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
                                  for k in ("requests", "limits")} for name, values in sizes.items()}
     if canary and may_restart and not restart_changes_size(live_resources, proposed_resources):
         may_restart = False             # already at the exempt size: nothing to restart into
+    unsettled = [why for why, hit in (("the pod is still in ramp-up", evidence.get("ramp_up")),
+                                      ("pods without a peak yet: " + ", ".join(evidence.get("missing_peak_pods") or [])[:200],
+                                       evidence.get("missing_peak_pods"))) if hit]
+    if may_restart and not canary and unsettled and restart_shrinks_memory(live_resources, proposed_resources):
+        # A peak taken before the pod reached its real peak would size it too small (the problem 19 OOMs): no automatic shrink then.
+        may_restart = False
+        details += "; automatic memory shrink refused (%s): the coordinator decides" % "; ".join(unsettled)
     if may_restart and not restart_changes_size(live_resources, proposed_resources):
         _m_notify.digest("sizing-shadow", f"{sid} {pod}: would refuse the legacy no-op restart", n)
     from . import sizing_health
@@ -583,6 +590,16 @@ def restart_changes_size(current, proposed):
                 previous = read(old)
                 if previous and abs(read(value) - previous) >= previous * .2 - 1e-9:
                     return True
+    return False
+
+
+def restart_shrinks_memory(current, proposed):
+    """True when any proposed memory request or limit is below the running one."""
+    for name, kinds in proposed.items():
+        for kind, resources in kinds.items():
+            old = current.get(name, {}).get(kind, {}).get("memory")
+            if old and resources.get("memory") and _m_sizing.mem_bytes(resources["memory"]) < _m_sizing.mem_bytes(old):
+                return True
     return False
 
 
