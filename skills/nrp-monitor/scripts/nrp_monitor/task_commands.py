@@ -441,6 +441,29 @@ def cmd_origin(a):
     return 0
 
 
+def cmd_oom_limit(a):
+    """`task oom-limit NAME STAGE --from-applied`: lower every recorded `oom@X` limit of the stage that is larger than the limit its applied
+    sizing gave the pod to that limit (the monitor does the same for provable cases every pass)."""
+    from . import sizing as _m_sizing
+    from . import state as _m_state
+    t = _m_state.task_load(a.name)
+    stage = next((x for x in (t or {}).get("stages", []) if x["id"] == a.stage), None)
+    if not stage:
+        print("no stage %s in task %s" % (a.stage, a.name))
+        return 1
+    applied = (stage.get("sizing_applied") or {}).get("resources") or {}
+    if not applied:
+        print("stage %s has no applied sizing (sizing_applied) to read the limit from" % a.stage)
+        return 1
+    if len(applied) > 1 and not a.container:
+        print("stage %s sizes %d containers (%s); name the OOMKilled one with --container" % (a.stage, len(applied), ", ".join(sorted(applied))))
+        return 1
+    done = _m_sizing.correct_stale_oom_limits(a.name, a.stage, only_applied=True, container=a.container)
+    print("\n".join(done) if done else "nothing to correct: no oom@ limit of stage %s is larger than its applied limit %s"
+          % (a.stage, _m_sizing.mem_shown(_m_sizing.stage_applied_limit(stage, a.container))))
+    return 0
+
+
 def cmd_util_restart(a):
     from . import stage_jobs as _m_stage_jobs
     from . import state as _m_state

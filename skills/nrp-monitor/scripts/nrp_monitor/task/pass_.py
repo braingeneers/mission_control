@@ -193,6 +193,12 @@ def advance_task(n, jobs, a):
     from .. import util as _m_util  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .. import wake as _m_wake  # Local import breaks orchestration cycle; patches stay on the defining module.
     from ..task import registry as _m_task_registry  # Local import breaks orchestration cycle; patches stay on the defining module.
+    if not a.dry_run:
+        try:
+            from .. import sizing as _m_sizing
+            _m_sizing.correct_stale_oom_limits(n)                         # an oom@ limit larger than the pod ran with is lowered to the true one
+        except Exception as exc:                                          # a correction never stops the pass
+            _m_state.log("task %s: OOM limit correction failed: %s: %s" % (n, type(exc).__name__, str(exc)[:160]))
     if _m_ladder.terminal_task(n):
         return
     t = _m_state.task_load(n)

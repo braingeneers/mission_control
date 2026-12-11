@@ -394,8 +394,10 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
     old_text = resource_text(doc)
     if not coordinator_sized:
         why = below_peak_floor(t, s, doc, cpu, mem, container_resources)
-        if why:
-            return False, why
+    else:
+        why = below_killed_limit(t, s, doc, mem, container_resources)       # the one check on a coordinator's own resize: 1.3 x the limit that was killed
+    if why:
+        return False, why
     for c in doc["spec"]["template"]["spec"]["containers"]:
         sized = (container_resources or {}).get(c["name"], {})
         for key, value in (("cpu", sized.get("cpu", cpu)), ("memory", sized.get("memory", mem))):
@@ -421,6 +423,9 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
         stage.update(state="pending", attempt=stage.get("attempt", 1) + 1, sizing_replacement=replacement)
         if coordinator_sized:
             stage["coordinator_sized"] = _m_state.now()
+            if mem is not None or any("memory" in v for v in (container_resources or {}).values()):
+                # An explicit memory resize: at submit it stands over the sizing record and the OOM floor (sizing.explicit_resize).
+                stage["explicit_resize"] = {"ts": stage["coordinator_sized"], "resources": resource_values(doc)}
         for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "sizing_windows", "submitted"):
             stage.pop(key, None)
         cur.pop("util_event", None)
@@ -446,6 +451,36 @@ def resource_text(doc):
         "%s %s" % (c["name"], one(c.get("resources", {}))) for c in cs)
 
 
+def _oom_gi(t, s):
+    """The largest OOM limit on record for the stage, in GiB, wrong values corrected to the limit the pod ran with."""
+    from . import sizing as _m_sizing
+    return max([b / 2**30 for b, _ in _m_sizing.effective_oom_limits(t, s)] + [0])
+
+
+def below_killed_limit(t, s, doc, mem, container_resources):
+    """A coordinator's resize after an OOM is refused when its memory limit is under 1.3 x the limit the pod was really killed at (the
+    true limit: a stale `oom@4Gi` is read as the limit from the applied sizing or the pod, sizing.effective_oom_limits). Returns the
+    reason with the numbers, or ""."""
+    import math
+    from . import sizing as _m_sizing
+    from . import state as _m_state
+    killed, source = max(_m_sizing.effective_oom_limits(t, s), default=(0, ""), key=lambda x: x[0])
+    if not killed:
+        return ""
+    need = math.ceil(killed * _m_state.OOM_FACTOR)
+    for c in doc["spec"]["template"]["spec"]["containers"]:
+        sized = (container_resources or {}).get(c["name"], {})
+        asked = sized.get("memory_limit") or sized.get("memory", mem)
+        if asked is None:
+            continue
+        have = _m_sizing.mem_bytes(str(asked)) or 0
+        if have < need:
+            return ("refused: %s memory limit %s (%s) is below %s x the killed limit %s = %s (%s); resize to at least %s"
+                    % (c["name"], asked, _m_sizing.mem_shown(have), _m_state.OOM_FACTOR, _m_sizing.mem_shown(killed),
+                       _m_sizing.mem_shown(need), source, _m_sizing.mem_shown(need)))
+    return ""
+
+
 def below_peak_floor(t, s, doc, cpu, mem, container_resources):
     """A monitor-chosen restart never sets memory below the memory rule applied to the largest memory the pod has shown (stored RSS
     peaks, OOM limits, saved memory.peak) or below the stage's recorded size. Returns the reason to refuse, or "". A coordinator's
@@ -460,9 +495,9 @@ def below_peak_floor(t, s, doc, cpu, mem, container_resources):
             continue
         if i == 0:
             floor = _m_sizing.memory_floor(t, s, c["name"], fleet, rss_peaks=(s.get("memory_rss_peaks_gi") or {}).values(),
-                                           oom_gi=max(list(s.get("oom_limits_gi") or []) + [0]), single=len(cs) == 1)
+                                           oom_gi=_oom_gi(t, s), single=len(cs) == 1)
         else:
-            floor = _m_sizing.memory_floor(t, s, c["name"], fleet, oom_gi=max(list(s.get("oom_limits_gi") or []) + [0]))
+            floor = _m_sizing.memory_floor(t, s, c["name"], fleet, oom_gi=_oom_gi(t, s))
         if not floor:
             continue
         for kind, value, need in (("request", asked["requests"], floor[0]), ("limit", asked["limits"], floor[1])):

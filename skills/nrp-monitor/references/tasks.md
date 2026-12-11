@@ -260,6 +260,12 @@ comes first, holds the record's not-yet-started stages (`SIZING HOLD: this recor
 (stage, job, input bytes, peak against limit). Running stages are untouched. A re-measured record ends the hold, or `nrp-monitor task resume NAME
 --release-record-hold` releases it (a plain `task resume` keeps it); only OOMs after the release count toward a new one.
 
+A recorded `oom@X` limit larger than the limit the pod really ran with (older code read it from the manifest file) is lowered to the true one from the pod
+evidence or the stage's applied sizing, every pass, with a task event "corrected OOM limit 4Gi -> 1342Mi (source: ...)"; the coordinator can force it with
+`nrp-monitor task oom-limit NAME STAGE --from-applied [--container C]`. A `task resize` with a memory value made after an OOM stands at submit over the record
+and the OOM floor when its limit is at least 1.3 x the true killed limit (refused at the command below that, with the numbers); the NRP band and the exemption are
+still checked on the resized pod. NRP- and lab-infeasible holds print the sized request and limit, the floor and its source, and the mean used.
+
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs
 before registration; the script cannot infer the largest input. Do not register speculative full fan-outs behind profile stages.

@@ -177,11 +177,7 @@ def memory_low_evidence(t, s, flagged_pod):
     peaks = {k: max(v / 2**30, previous.get(k, 0)) for k, v in peaks.items()} | {k: v for k, v in previous.items() if k not in peaks}
     for name in peaks:
         ages.setdefault(name, None)
-    oom = list(s.get("oom_limits_gi", []))
-    for attempt in t.get("attempts", []):
-        if attempt.get("stage") == s["id"] and str(attempt.get("sig", "")).startswith("oom@"):
-            b = mem_bytes(attempt["sig"].split("@", 1)[1])
-            if b: oom.append(b / 2**30)
+    oom = [b / 2**30 for b, _ in effective_oom_limits(t, s)]       # recorded limits and signatures, a stale oom@ read as the limit the pod ran with
     # The limit each OOMKilled container was submitted with, from live pods and from the recorded pods that are gone.
     from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
     gone = _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {(p.get("metadata") or {}).get("name") for p in pods})
@@ -335,6 +331,12 @@ def cpu_millicores(mean_cores, fleet_size=1):
     return request, request if fleet_size >= EQUAL_RESOURCES_AT else request * 6 // 5
 
 
+def utilization_verdict(lowest_mean_bytes, request_bytes):
+    """NRP's 20% band and the lab's 40% floor (the pass/refuse rule on the memory request): "NRP-infeasible", "lab-infeasible" or "pass"."""
+    utilization = lowest_mean_bytes / request_bytes
+    return "NRP-infeasible" if utilization < .2 else "lab-infeasible" if utilization < .4 else "pass"
+
+
 def measured_resources(peak_bytes, lowest_mean_bytes, mean_cores, fleet_size, oom_floor=0):
     """Derive rounded resources and the feasibility of their actual request. A missing post-ramp mean (a run too short to have
     one) gives the verdict "unmeasured": only a pod inside NRP's exemption can go on without it."""
@@ -347,8 +349,7 @@ def measured_resources(peak_bytes, lowest_mean_bytes, mean_cores, fleet_size, oo
     if lowest_mean_bytes is None:
         verdict = "unmeasured"
     else:
-        utilization = lowest_mean_bytes / (request * MIB)
-        verdict = "NRP-infeasible" if utilization < .2 else "lab-infeasible" if utilization < .4 else "pass"
+        verdict = utilization_verdict(lowest_mean_bytes, request * MIB)
     return {"requests": {"cpu": f"{cpu}m", "memory": f"{request}Mi"},
             "limits": {"cpu": f"{cpu_limit}m", "memory": f"{limit}Mi"}}, verdict
 
@@ -511,25 +512,121 @@ def small_gpu_check(task, stage, doc):
                          "least warm-up plus 10 minutes of real GPU work")
 
 
-def oom_floor(task, stage, container, identity, samples, single=False):
-    """Minimum limit from recorded OOMs: strictly above the limit that was killed (OOM'd limit x the Tier 0 factor).
-    Unattributed historical OOMs conservatively apply to every container."""
-    floor = max(stage.get("oom_limits_gi") or [0]) * 2**30
+TRUSTED_OOM_SOURCES = ("limit from the pod", "limit from the applied sizing record")   # an oom@ detail that names where its limit came from is not stale
+
+
+def stage_oom_records(task, stage):
+    """The attempts and the open failure of this stage whose signature is oom@LIMIT (the dicts themselves, so a correction can edit them)."""
+    return [r for r in [*task.get("attempts", []), task.get("failure") or {}]
+            if r.get("stage") == stage["id"] and str(r.get("sig", "")).startswith("oom@")]
+
+
+def stage_applied_limit(stage, container=None):
+    """Memory limit (bytes) the stage's applied sizing gave `container`; the only container when none is named; 0 when it does not say."""
+    resources = (stage.get("sizing_applied") or {}).get("resources") or {}
+    row = resources.get(container) if container else (next(iter(resources.values())) if len(resources) == 1 else None)
+    return mem_bytes(str(((row or {}).get("limits") or {}).get("memory", ""))) or 0
+
+
+def correct_oom_limit(task, stage, limit_bytes, detail="", only_applied=False, container=None):
+    """(bytes, source) of the limit the OOMKilled pod really ran with when `limit_bytes` (read from an `oom@X` signature) is larger than
+    that; (limit_bytes, "") when nothing proves it wrong. Older code took X from the manifest file, which holds the unsized value of a
+    record-sized stage, so X could name a limit the pod never had. Sources: the recorded pods' own limits (pod evidence), then the stage's
+    applied sizing (sizing_applied). A signature whose detail says the limit came from the pod or the applied sizing is never touched
+    (unless `only_applied`, the coordinator's explicit --from-applied). The result only ever lowers a value."""
+    if not limit_bytes or (not only_applied and any(w in (detail or "") for w in TRUSTED_OOM_SOURCES)):
+        return limit_bytes, ""
+    if not only_applied:
+        from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+        pods = _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(task, stage), set())
+        seen = [b for b in (mem_bytes(v[2]) for v in _m_pod_evidence.oom_victims(pods) if not container or v[1] == container) if b and b < limit_bytes]
+        if seen:
+            return max(seen), "pod evidence"
+    applied = stage_applied_limit(stage, container)
+    if applied and applied < limit_bytes:
+        return applied, "sizing_applied"
+    return limit_bytes, ""
+
+
+def effective_oom_limits(task, stage, container=None):
+    """[(limit bytes, where it came from)]: every OOM limit on record for this stage, wrong values already corrected to the limit the pod
+    really ran with (correct_oom_limit), so the OOM floor and the explicit-resize check never read a stale `oom@4Gi`."""
+    out, stale = [], set()
+    for rec in stage_oom_records(task, stage):
+        text = str(rec["sig"]).split("@", 1)[1]
+        b = mem_bytes(text)
+        if not b:
+            continue
+        true, source = correct_oom_limit(task, stage, b, rec.get("detail", ""), container=container)
+        if source:
+            stale.add(round(b))
+            out.append((true, "attempt signature oom@%s, corrected to %s (%s)" % (text, mem_shown(true), source)))
+        else:
+            out.append((b, "attempt signature oom@%s" % text))
+    for gi in stage.get("oom_limits_gi") or []:
+        if round(gi * 2**30) not in stale:                      # a value a stale signature put there is dropped with it
+            out.append((gi * 2**30, "recorded OOM limit %s" % mem_shown(gi * 2**30)))
+    for name, row in (stage.get("oom_sizing") or {}).items():
+        if row.get("limit_bytes") and (not container or name == container):
+            out.append((row["limit_bytes"], "limit of the record-sized pod that was killed (%s)" % name))
+    return out
+
+
+def oom_floor_detail(task, stage, container, identity, samples, single=False):
+    """(floor bytes, text): minimum limit from recorded OOMs, strictly above the limit that was killed (OOM'd limit x the Tier 0 factor),
+    and the numbers behind it. Unattributed historical OOMs conservatively apply to every container."""
+    candidates = effective_oom_limits(task, stage)
+    floor, source = max(candidates, default=(0, ""), key=lambda x: x[0])
     latest = (stage.get("oom_sizing") or {}).get(container, {})
-    for attempt in [*task.get("attempts", []), task.get("failure") or {}]:
-        if attempt.get("stage") == stage["id"] and str(attempt.get("sig", "")).startswith("oom@"):
-            floor = max(floor, mem_bytes(attempt["sig"].split("@", 1)[1]) or 0)
-    floor = max(floor, latest.get("limit_bytes", 0))
     if (single and floor and latest.get("limit_bytes") == floor
             and latest.get("identity") and latest["identity"].get("stage") == identity["stage"]
             and any(latest["identity"].get(k) != identity[k] for k in ("commit", "images"))
             and all(0 < (mem_bytes(s.get("memory_limit_bytes")) or 0) < floor for s in samples)):
-        return 0
+        return 0, ""
     if not floor:
-        return 0
+        return 0, ""
     from . import state
     # The OOM'd limit itself already failed: the floor is the Tier 0 raise of it, so a re-sized retry cannot repeat the kill.
-    return math.ceil(floor * state.OOM_FACTOR)
+    raised = math.ceil(floor * state.OOM_FACTOR)
+    return raised, "OOM floor %s = %s x killed limit %s (%s)" % (mem_shown(raised), state.OOM_FACTOR, mem_shown(floor), source)
+
+
+def oom_floor(task, stage, container, identity, samples, single=False):
+    return oom_floor_detail(task, stage, container, identity, samples, single)[0]
+
+
+def correct_stale_oom_limits(name, stage_id=None, only_applied=False, container=None, dry_run=False):
+    """Correct, in the task's own state, every `oom@X` signature (attempts, the open failure) and the stage's recorded OOM limit that
+    names a limit larger than the pod ran with: lower it to the true limit and record a task event "corrected OOM limit 4Gi -> 1342Mi
+    (source: ...)". Runs in every monitor pass (narrow and safe: it only lowers a wrong value to a documented applied one) and from
+    `task oom-limit NAME STAGE --from-applied`. Returns the event texts; writes nothing when there are none."""
+    from . import state
+    messages = []
+
+    def apply(t):
+        del messages[:]
+        for stage in t.get("stages", []):
+            if stage_id and stage["id"] != stage_id:
+                continue
+            for rec in stage_oom_records(t, stage):
+                text = str(rec["sig"]).split("@", 1)[1]
+                b = mem_bytes(text)
+                true, source = correct_oom_limit(t, stage, b, rec.get("detail", ""), only_applied=only_applied, container=container)
+                if not source or true >= b:
+                    continue
+                new_text = mem_shown(true)
+                rec["sig"] = "oom@" + new_text
+                rec["detail"] = ("OOMKilled at memory limit %s (corrected from %s; limit from %s)" % (
+                    new_text, text, "the pod" if source == "pod evidence" else "the applied sizing record"))[:400]
+                if stage.get("oom_limits_gi"):
+                    stage["oom_limits_gi"] = sorted({true / 2**30 if abs(x * 2**30 - b) < 1024 else x for x in stage["oom_limits_gi"]})
+                messages.append("stage %s: corrected OOM limit %s -> %s (source: %s)" % (stage["id"], text, new_text, source))
+                if not dry_run:
+                    state.tev(t, messages[-1])
+        if dry_run or not messages:
+            return False
+    state.task_txn(name, apply)
+    return messages
 
 
 OOM_HOLD_EVENTS = 2         # a second OOM among the stages of one record holds the record's not-yet-started stages (coordinator choice, 2026-12-10)
@@ -1182,7 +1279,8 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
     inputs = {s.get("input") for s in measurements if isinstance(s.get("input"), str) and s["input"]}
     if len(inputs) != 3:
         raise SizingHold("record must cover three inputs (two heaviest, one typical)")
-    sizes, means, ramp, verdicts = {}, {}, RAMP_MIN_S, {}
+    sizes, means, ramp, verdicts, facts = {}, {}, RAMP_MIN_S, {}, {}
+    explicit = explicit_resize(task, stage, doc)
     for container in pod["containers"]:
         samples = [s for s in measurements if s.get("container") == container["name"]]
         if (len(samples) != len(inputs) or {s.get("input") for s in samples} != inputs
@@ -1223,11 +1321,23 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
         lowest = None if any(x is None for x in means_seen) else min(means_seen)
         peak = max(s["peak_anon_shmem_bytes"] for s in samples)
         high_cpu = max(s["mean_cpu_cores"] for s in samples)
-        om = oom_floor(task, stage, container["name"], record["identity"], samples, len(pod["containers"]) == 1)
+        om, om_text = oom_floor_detail(task, stage, container["name"], record["identity"], samples, len(pod["containers"]) == 1)
         resources, verdict = measured_resources(peak, lowest, high_cpu, fleet_size + count - 1, om)
+        record_resources = resources
+        mine = explicit.get(container["name"])
+        if mine:
+            # The coordinator's explicit resize stands over the record and the OOM floor; only the numbers below it are checked.
+            limit_b = mem_bytes(mine["limits"]["memory"]) or 0
+            if om and limit_b < om:
+                raise SizingHold("%s: the explicit resize (memory limit %s) is below the OOM floor: %s; resize to at least %s"
+                                 % (container["name"], mem_shown(limit_b), om_text, mem_shown(om)))
+            resources = {kind: {k: mine[kind][k] for k in ("cpu", "memory")} for kind in ("requests", "limits")}
+            verdict = "unmeasured" if lowest is None else utilization_verdict(lowest, mem_bytes(resources["requests"]["memory"]))
         if verdict == "pass" and (lowest < floor * mem_bytes(resources["requests"]["memory"])
                                   or min(s["mean_cpu_cores"] for s in samples) < floor * cpu_quantity(resources["requests"]["cpu"])):
             verdict = "lab-infeasible"
+        facts[container["name"]] = verdict_numbers(stage, resources, record_resources, om_text, peak, lowest, bool(mine), floor,
+                                                   min(s["mean_cpu_cores"] for s in samples))
         verdicts[container["name"]] = (verdict, slow_band)
         sized = {kind: dict(values) for kind, values in resources.items()}
         container["resources"].setdefault("requests", {}).update(sized["requests"])
@@ -1246,12 +1356,68 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
                                              + (no_window_reason([x for x in measurements if x.get("container") == name])
                                                 or "the run was too short to have one")
                                              + "; or the pod must fit NRP's exemption (1 CPU, 2,000,000,000 bytes)")
-                                            if verdict == "unmeasured" else f"{verdict}; redesign before fan-out"))
+                                            if verdict == "unmeasured" else f"{verdict}; redesign before fan-out ({facts[name]})"))
         if slow_band:
             raise SizingHold(slow_band)
-    return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means,
-            "verdict": "exempt" if exempt and any(v != "pass" for v, _ in verdicts.values()) else "pass", "ramp_seconds": ramp,
-            "exempt": exempt}
+    applied = {"record": digest, "identity": record["identity"], "resources": sizes, "means": means,
+               "verdict": "exempt" if exempt and any(v != "pass" for v, _ in verdicts.values()) else "pass", "ramp_seconds": ramp,
+               "exempt": exempt}
+    if explicit:
+        applied["explicit_resize"] = explicit_marker(stage)["ts"]
+    return applied
+
+
+def verdict_numbers(stage, resources, record_resources, om_text, peak, lowest, explicit, lab_floor, mean_cpu):
+    """The numbers behind an infeasible verdict, for sizing-gate, `task show` and the digest: the sized request and limit, the floor and
+    where it comes from (record peak, OOM limit and its source, recorded size), the mean used, and the bands it was judged against."""
+    request_b, limit_b = (mem_bytes(resources[k]["memory"]) or 0 for k in ("requests", "limits"))
+    rule_request, rule_limit = memory_sizing(peak)
+    recorded = ((stage.get("sizing_applied") or {}).get("resources") or {})
+    recorded = next(iter(recorded.values()), None) if len(recorded) == 1 else None
+    parts = ["sized memory request %s / limit %s%s" % (mem_shown(request_b), mem_shown(limit_b), " (the coordinator's explicit resize)" if explicit else "")]
+    floors = ["record peak %s -> rule limit %s" % (mem_shown(peak), mem_shown(rule_limit * MIB))]
+    floors.append(om_text or "no OOM floor")
+    if recorded:
+        floors.append("recorded size %s / %s" % tuple(mem_shown(mem_bytes(recorded[k]["memory"]) or 0) for k in ("requests", "limits")))
+    parts.append("floor from " + "; ".join(floors))
+    parts.append("post-ramp mean %s = %.0f%% of the request (NRP needs 20%%, the lab floor is %.0f%%); mean CPU %.2f cores" % (
+        mem_shown(lowest), 100 * lowest / request_b, 100 * lab_floor, mean_cpu) if lowest and request_b else "no post-ramp mean")
+    return "; ".join(parts)
+
+
+def explicit_marker(stage):
+    """The coordinator's resize on this stage: {"ts", "resources"} from `task resize`. A resize made before this was recorded left no marker;
+    it is read from the state it left: a stage the coordinator sized (`coordinator_sized`) and reset to pending, its replacement named, not
+    submitted since."""
+    mark = stage.get("explicit_resize")
+    if mark:
+        return mark
+    if (stage.get("coordinator_sized") and stage.get("sizing_replacement") and stage.get("state") == "pending" and not stage.get("submitted")):
+        return {"ts": stage["coordinator_sized"], "resources": None}
+    return None
+
+
+def explicit_resize(task, stage, doc):
+    """{container: resources as written in the manifest} when the stage carries an explicit coordinator `task resize` made AFTER its latest
+    OOM and not edited since: it stands over the sizing record and the OOM floor (which are checked, not applied). Empty otherwise. A
+    resize made before the latest OOM, or on a stage without an OOM, is overridden by the record as before."""
+    from . import stage_jobs as _m_stage_jobs
+    mark = explicit_marker(stage)
+    ooms = stage_oom_records(task, stage)
+    if not mark or not ooms or mark["ts"] < max(r.get("ts", 0) for r in ooms):
+        return {}
+    cs = doc["spec"]["template"]["spec"]["containers"]
+    if mark.get("resources") is not None and _m_stage_jobs.resource_values(doc) != mark["resources"]:
+        return {}                                                # the manifest was edited after the resize: not the coordinator's resize any more
+    out = {}
+    for c in cs:
+        res = c.get("resources") or {}
+        try:
+            if all(mem_bytes(str((res.get(k) or {}).get("memory", ""))) and cpu_quantity((res.get(k) or {}).get("cpu", "")) > 0 for k in ("requests", "limits")):
+                out[c["name"]] = res
+        except (ValueError, TypeError):
+            return {}
+    return out if len(out) == len(cs) else {}
 
 
 def sample_problem(sample):
