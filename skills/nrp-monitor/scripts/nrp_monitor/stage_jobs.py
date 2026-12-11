@@ -370,8 +370,11 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
         sized = (container_resources or {}).get(c["name"], {})
         for key, value in (("cpu", sized.get("cpu", cpu)), ("memory", sized.get("memory", mem))):
             if value is not None:
+                # A sized container may carry its own limit (cpu_limit / memory_limit: the limit is up to 1.2 x the request);
+                # otherwise the value is both request and limit.
                 for kind in ("requests", "limits"):
-                    c.setdefault("resources", {}).setdefault(kind, {})[key] = str(value)
+                    c.setdefault("resources", {}).setdefault(kind, {})[key] = str(
+                        sized.get(key + "_limit") or value if kind == "limits" else value)
     from . import sizing_health
     if sizing_health.breaker_active() and not coordinator_sized:
         return False, "sizing circuit breaker is observe-only"

@@ -24,7 +24,9 @@ answer OVERSIZED or KEPT as below, never DELETED without having run the delete).
       looks near its end. The owner decided this: a pod flagged on two passes in a row is stopped and resubmitted smaller.
    c. Otherwise (strike 1, or a "[lab NN% rule ...]" flag at any strike): do NOT delete. Answer OVERSIZED with a
       resize: for each flagged resource, the requested amount, the peak / mean from the flag line, and a new request
-      of about 1.5x the peak, rounded up (CPU to 0.5 cores, memory to 1 Gi, GPU to whole GPUs; if GPU use is under
+      from the sizing rule (memory: P = the pod's peak program memory, RSS = anon + shmem, never the working set;
+      limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2; CPU: request = the measured mean cores, at least 0.1, limit
+      within 1.2 x request; GPU to whole GPUs; if GPU use is under
       40% of one GPU, say it should run on CPU or batch more work per GPU).
    Only use KEPT when the pod is not the owner's or a command was denied before you could read the evidence.
 4. Delete: if an owner Job is listed, delete the Job (`nrp-monitor delete-owned-job <job> --namespace {ns}`, otherwise the controller

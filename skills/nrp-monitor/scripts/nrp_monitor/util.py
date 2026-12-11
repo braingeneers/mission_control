@@ -245,7 +245,7 @@ def task_pod_flag(st, n, sid, pod, kind, line):
     if rule == "nrp":
         utilization_band_action(n, sid, pod, line)
         return
-    evidence = _m_sizing.memory_low_evidence(t, stage, pod, working_set_only=rule == "nrp") if kind == "LOW" and any(k == "mem" and int(pct) < 20 for k, use, req, pct, mx in _m_state.FLAG_RES.findall(line)) else None
+    evidence = _m_sizing.memory_low_evidence(t, stage, pod) if kind == "LOW" and any(k == "mem" and int(pct) < 20 for k, use, req, pct, mx in _m_state.FLAG_RES.findall(line)) else None
     if evidence and evidence["ramp_up"]:
         return
     if stage["state"] != "running":
@@ -259,8 +259,8 @@ def task_pod_flag(st, n, sid, pod, kind, line):
             t["util_event"] = event
             _m_state.tev(t, "utilization observation (stage keeps running): " + line)
             if evidence:
-                _m_state.tev(t, "memory request=%gGi limit=%gGi need=%gGi right=%dGi spread=%s: %s" % (
-                    evidence["request_gi"], evidence["limit_gi"], evidence["need_gi"], evidence["right_gi"],
+                _m_state.tev(t, "memory request=%gGi limit=%gGi need=%gGi right=%sGi spread=%s: %s" % (
+                    evidence["request_gi"], evidence["limit_gi"], evidence["need_gi"], "%.2f" % evidence["right_gi"] if evidence["right_gi"] is not None else "n/a",
                     evidence["spread"], evidence["suggested_verdict"]))
     _m_state.task_txn(n, record)
 
@@ -323,8 +323,9 @@ def util_nrp_review(n, t, event, context, numbers, a):
     s = _m_state.tstage(cur, sid)
     acted = s.get("submitted") != before or s["state"] != "running" or (cur.get("failure") or {}).get("stage") == sid
     text = ("NRP task %s: Job %s is below NRP's 20%% utilization floor (an NRP violation: NRP refuses new pods on the whole account when "
-            "pods stay below it). %s Resize now: request = ceil(NRP Thanos whole-life working-set peak x 1.5), limit within 20%% of request "
-            "(never from a cgroup memory.peak / profile peak: it counts page cache); restart only if the stage resumes from saved progress, "
+            "pods stay below it). %s Resize now with the sizing rule: P = whole-life peak of program memory (RSS, anon + shmem), "
+            "limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2 (equal to the limit at 100 pods or more); never from the working set or a cgroup "
+            "memory.peak / profile peak (they count page cache); restart only if the stage resumes from saved progress, "
             "otherwise decide now whether to delete it. \"No change\" is not an allowed answer. Evidence (GiB): %s. Look: `nrp-monitor task show %s`."
             % (n, event["job"], event["detail"][:200], numbers[:900], n))
 
@@ -440,43 +441,47 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
         return
     doc = _m_task_registry.manifest_doc(s["manifest"])
     cs = doc["spec"]["template"]["spec"]["containers"]
-    evidence = _m_sizing.memory_low_evidence(t, s, pod, working_set_only=True)
-    peak_cpu = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], cs[0]["name"], s.get("submitted", first))
-    small = _m_config.util_policy().get("small_pod_exempt") or {"cpu": 1, "memory_bytes": 2000000000}
-    cpu = _m_sizing.cpu_request(peak_cpu, small)
-    mem = str(max(int(small.get("memory_bytes", 2000000000)), evidence["right_gi"] * 2**30)) if (evidence["need_gi"] or evidence.get("peaks_gi") or evidence.get("true_peak_gi") is not None) else None
-    details = '"No change" is not an allowed answer. mean/request: %s; memory peak=%sGi proposed=%s bytes; CPU peak=%s proposed=%s; grace deadline=%s' % (line, evidence["need_gi"], mem, peak_cpu, cpu, _m_state.iso(first + grace))
+    evidence = _m_sizing.memory_low_evidence(t, s, pod)
+    fleet = _m_sizing.pod_count(doc)
+    mean_cpu = _m_sizing.thanos_mean_cpu(t["namespace"], s["job"], cs[0]["name"], s.get("submitted", first))
+    cpu, cpu_limit = _m_sizing.cpu_request(mean_cpu, fleet) or (None, None)
+    right, right_limit = evidence["right_gi"], evidence["right_limit_gi"]
+    mem = "%dMi" % round(right * 1024) if right is not None else None
+    mem_limit = "%dMi" % round(right_limit * 1024) if right_limit is not None else None
+    details = '"No change" is not an allowed answer. mean/request: %s; memory peak=%sGi proposed request=%s limit=%s; CPU mean=%s proposed=%s; grace deadline=%s' % (line, evidence["need_gi"], mem, mem_limit, mean_cpu, cpu, _m_state.iso(first + grace))
     for key, use, req, pct, mx in _m_state.FLAG_RES.findall(line):
-        proposed = float(cpu) if key == "cpu" and cpu else float(mem) / 2**30 if key == "mem" and mem else None
+        proposed = _m_sizing.cpu_quantity(cpu) if key == "cpu" and cpu else _m_sizing.mem_bytes(mem) / 2**30 if key == "mem" and mem else None
         band = _m_config.util_policy().get("cpu_band" if key == "cpu" else "memory_band", [.2, 1.5])
         if key == "mem":   # judged on the lower of working set and RSS (nrp-util-check), so the spiky check uses it too
             rss = re.search(r"\brss ([\d.]+)Gi", line)
             use = min(float(use), float(rss.group(1))) if rss else use
         if proposed and float(use) < band[0] * proposed:
             details += "; spiky: constant request cannot fit this band; use smaller shards or make the stage resumable"
-    sizes = {cs[0]["name"]: {"cpu": cpu, "memory": mem}}
+    sizes = {cs[0]["name"]: {"cpu": cpu, "memory": mem, "cpu_limit": cpu_limit, "memory_limit": mem_limit}}
     for c in cs[1:]:
         peak = _m_sizing.thanos_peak_mem(t["namespace"], s["job"], c["name"], s.get("submitted", first))
-        if peak is None:
-            peak = _m_sizing.saved_memory_peak(t, s, c["name"], all_attempts=True)
         oom = max(s.get("oom_limits_gi", []) or [0]) * 2**30
-        cp = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], c["name"], s.get("submitted", first))
-        sizes[c["name"]] = {
-            "cpu": _m_sizing.cpu_request(cp, small),
-            "memory": str(max(int(small.get("memory_bytes", 2000000000)), math.ceil(max(peak or 0, oom) * 1.5 / 2**30) * 2**30)) if peak is not None or oom else None}
-        details += "; container %s peak memory=%s CPU=%s proposed=%s" % (c["name"], peak, cp, sizes[c["name"]])
+        cmean = _m_sizing.thanos_mean_cpu(t["namespace"], s["job"], c["name"], s.get("submitted", first))
+        ccpu, ccpu_limit = _m_sizing.cpu_request(cmean, fleet) or (None, None)
+        cmem = cmem_limit = None
+        if peak is not None or oom:
+            cmem_mib, cmem_limit_mib = _m_sizing.memory_sizing(peak or 0, fleet, math.ceil(oom * _m_state.OOM_FACTOR) if oom else 0)
+            cmem, cmem_limit = "%dMi" % cmem_mib, "%dMi" % cmem_limit_mib
+        sizes[c["name"]] = {"cpu": ccpu, "memory": cmem, "cpu_limit": ccpu_limit, "memory_limit": cmem_limit}
+        details += "; container %s peak memory=%s CPU mean=%s proposed=%s" % (c["name"], peak, cmean, sizes[c["name"]])
     may_restart = (not s.get("coordinator_sized") and _m_timeouts.stage_resumable(s)
                    and all(v["cpu"] and v["memory"] for v in sizes.values()))
     shadow_utilization(t, s, pod, line, "legacy resize/restart" if may_restart else "coordinator review")
     live_resources = {c["name"]: c.get("resources", {}) for c in cs}
-    proposed_resources = {name: {k: {field: value for field, value in values.items() if value}
+    proposed_resources = {name: {k: {field: values.get(field if k == "requests" else field + "_limit") for field in ("cpu", "memory")
+                                     if values.get(field if k == "requests" else field + "_limit")}
                                  for k in ("requests", "limits")} for name, values in sizes.items()}
     if may_restart and not restart_changes_size(live_resources, proposed_resources):
         _m_notify.digest("sizing-shadow", f"{sid} {pod}: would refuse the legacy no-op restart", n)
     from . import sizing_health
     if may_restart and not sizing_health.breaker_active():
 
-        ok, why = _m_stage_jobs.utilization_restart(n, sid, cpu, mem) if len(cs) == 1 else _m_stage_jobs.utilization_restart(n, sid, container_resources=sizes)
+        ok, why = _m_stage_jobs.utilization_restart(n, sid, container_resources=sizes)
         if ok: return
         details += "; restart failed: " + why
     if not s.get("nrp_woken"):

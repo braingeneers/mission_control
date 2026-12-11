@@ -228,6 +228,10 @@ One script measures, one record carries the result, and the monitor applies it. 
 - **Verdict.** From the record's lowest post-ramp 10-minute mean against the actual request: under 20% is NRP-infeasible (peak/mean
   above about 4.5 to 5), under 40% is lab-infeasible (peak/mean above about 2.6; about 2.2 from 100 pods). Both mean redesign before
   fan-out: remove the transient, stream, put several items in one pod, or tier the inputs. There is no "run anyway"; nobody can waive it.
+  **Exemption.** NRP's utilization rules do not apply to a pod whose sized requests total at most 1 CPU and 2,000,000,000 bytes (init
+  containers included, never a GPU pod), and the verdict is judged on that sized request, not on the old manifest. A stage that sizes into
+  the exemption gets that size (`verdict: exempt`, nothing sent to redesign), including a run too short to have a ten-minute mean; the
+  account ledger still counts such pods toward the lab cap and nothing is stopped. Above the exemption the refusal stands.
 - **Gate and waves.** The monitor refuses a fan-out without a passing record, and holds submits when the account has two NRP-band
   offenders, too many lab-only offenders (more than max(10% of running pods, 5)), unfinished Jobs at the 400 cap, missing ledger data,
   or three non-exempt pods already ramping (Running pods inside their ramp window: the measured time to NRP's band, 5-15 minutes; over 15 the gate refuses). The first wave is at most 10 pods with at most 3 non-exempt pods ramping account-wide;
@@ -267,9 +271,9 @@ on success; upload that marker after the wrapper returns. Keep the `NRP_MEMORY_P
 in stdout. `--container` must match the manifest container name; omit it only for single-container Jobs.
 The helper reads cgroup v2 `memory.peak`, then v1 `memory.max_usage_in_bytes`, then child-process
 `ru_maxrss` (explicitly marked as a fallback, not a true container peak; it excludes page cache).
-For cache-heavy pods, including large `emptyDir` staging, measure the peak container working
-set (`container_memory_working_set_bytes`) through the real workload. Use it as a sizing input
-alongside the cgroup peak because process RSS misses charged page cache.
+Never size from the working set (`container_memory_working_set_bytes`) or `memory.peak`: both count reclaimable page cache. Size
+only from the `--sizing` record's anon + shmem peak (a tmpfs `emptyDir` counts as shmem), through the one rule in Sizing:
+`limit = max(1.15 x P, P + 300 MiB)`, `request = limit / 1.2`.
 Run it in a fresh job cgroup so the peak belongs to that run. An OOM can kill the wrapper before
 it reports: no line is not evidence of low usage. The monitor reads saved log lines; markers are
 for provenance, not an alternative success check. For multi-container Jobs report each container separately.

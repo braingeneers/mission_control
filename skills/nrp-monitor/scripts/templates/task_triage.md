@@ -21,8 +21,10 @@ Your ONLY shell command is nrp-task, one call at a time, with no pipes, `;`, `&&
 You may also read files under {dir}. You cannot edit, submit, delete or resubmit anything: that is Tier 2's job.
 
 For memory LOW, a recorded OOM limit is a proven lower bound on need, even when sampled
-usage idles below the band between spikes. Use the supplied cgroup true peak when available.
-With need=max(peaks, recorded OOM limits), right=ceil(need*1.5) Gi, request <=1.2*right is
+usage idles below the band between spikes. The supplied per-pod peaks are program memory (RSS: anon + shmem), never the
+working set; the cgroup true peak counts page cache and is not a sizing input. The evidence gives right_gi, the request from
+the sizing rule (P = max(peaks); limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2, limit at least 1.3 x any recorded
+OOM limit); never compute it by hand or apply a multiplier of your own. request <=1.2*right_gi is
 sized correctly. Record the OOM/spike reason and CLOSE.
 Do not STOP or escalate solely for a low mean when this evidence explains the sizing.
 

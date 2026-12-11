@@ -709,17 +709,22 @@ UTIL_OK_REASON_MAX = 400
 
 
 NRP_UTIL_RULE = """NRP VIOLATION (rule=nrp: below NRP's 20% floor, which NRP enforces by refusing new pods on the whole account). "No change
-needed" is NOT an allowed outcome. Size from NRP's measured working-set peak (peaks_gi above, Thanos whole-life per pod), never from a
-cgroup memory.peak / profile peak, which counts reclaimable page cache: request = ceil(peak x 1.5), limit within 20% of request. Write it
+needed" is NOT an allowed outcome. Size from the measured peak of program memory (peaks_gi above: Thanos whole-life RSS = anon + shmem, per pod),
+never from the working set or a cgroup memory.peak / profile peak, which count reclaimable page cache. The one rule: P = that peak,
+limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2 (request = limit at 100 pods or more). The evidence gives it ready-made as
+right_gi (request) and right_limit_gi (limit); do not compute it by hand or apply a multiplier of your own. Write it
 into the manifest; if the stage resumes from saved progress, `nrp-task delete` the running Job and `nrp-task submit` it at the new size now.
 If it cannot be restarted safely, say why in one line: the monitor then wakes the coordinator chat."""
 
 
 MEMORY_RULE = """Memory NRP band is 20–150% of request. Tier 1 is judge only: CLOSE with numbers or ESCALATE with numbers and what looks wrong.
-The fixer alone changes resources. need=max(stage whole-life per-pod peaks, recorded OOM limits); right=ceil(need*1.5) Gi.
+The fixer alone changes resources. peaks_gi are whole-life per-pod peaks of program memory (RSS: anon + shmem), never the working set. The sizing rule is
+P = max(peaks_gi): limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2 (request = limit at 100 pods or more), and the limit is
+at least 1.3 x any recorded OOM limit; the evidence gives it as right_gi (request) and right_limit_gi (limit). Never compute a size by
+hand and never apply a multiplier of your own.
 A recorded OOM limit is a proven lower bound even when sampled usage idles below the band between spikes.
-CLOSE with that reason when request <= 1.2*right; never STOP or escalate solely for that low mean.
-request <= 1.2*right is sized correctly; above it is oversized. If max/median >3 and low pods remain below 20% of request
+CLOSE with that reason when request <= 1.2*right_gi; never STOP or escalate solely for that low mean.
+request <= 1.2*right_gi is sized correctly; above it is oversized. If max/median >3 and low pods remain below 20% of request
 through their whole life, split inputs into size groups. Missing peaks or incomparable pods require explicit review.
 Fixer: edit manifests structurally (load YAML, change, dump), never by text substitution; every edit is validated. Write right into the manifest for retries/later runs. Leave running work to finish unless measured time remaining >2h
 AND the stage is resumable; only then resubmit at right. Never shrink below OOM evidence. UTIL flags alone never hold a task.

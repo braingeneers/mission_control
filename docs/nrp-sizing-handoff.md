@@ -86,3 +86,28 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
 **Read first:** this file; `docs/nrp-sizing-rollout.md`; `skills/nrp-cluster/SKILL.md` Sizing section.
 
 - 2026-12-10 ~15:30: ~/.claude/skills/nrp-monitor had stale scripts (the docs' `<SKILL>/scripts/install.sh` would have reinstalled an old monitor). Resynced the whole skill directory from `git archive HEAD skills/nrp-monitor`; a backup is in the coordinator scratchpad. After each install, resync the same way, not just the docs.
+- 2026-12-10 ~17:00 (follow-up on the 16:26 review log and the two refused canaries). **One sizing rule, and the verdict honors NRP's exemption.**
+  (1) The retired rule (request = ceil(1.5 x Thanos working-set peak)) survived in agent-facing text and in the legacy resize path. It is now
+  `sizing.memory_sizing` everywhere (P = peak RSS/anon+shmem; limit = max(1.15 P, P + 300 MiB); request = limit/1.2; equal at 100 pods; limit at least 1.3 x an
+  OOM'd limit) and `sizing.cpu_millicores`/`cpu_request` (request = measured mean cores, at least 0.1; limit within 1.2x). Fixed: `sizing.memory_low_evidence`
+  (`right_gi` was `ceil(need*1.5)`; now the rule's request, plus `right_limit_gi`; peaks are Thanos `container_memory_rss`, not the working set; `memory.peak`
+  is reported but no longer a fallback; the stage key is now `memory_rss_peaks_gi`), `sizing.thanos_peak_mem` (RSS), `sizing.cpu_request` (was 1.5 x peak CPU with a
+  1-core floor; `thanos_mean_cpu` added), `util.utilization_band_action` (legacy resize: request and limit from the rule, per container; `utilization_restart`
+  accepts `memory_limit`/`cpu_limit`), `util.util_nrp_review` wake text, `state.NRP_UTIL_RULE` and `state.MEMORY_RULE` (the prompts that quoted the 16:26:19
+  "right=ceil(2.1x1.5)=4Gi"), `task/model.resize_advice` (1.5x memory and CPU rounding), `templates/task_agent.md`, `task_triage.md`, `pod_check.md`,
+  `SKILL.md` ("50% headroom"), `references/utilization.md`, and nrp-cluster `SKILL.md` (told agents to size from the working set). A source scan test
+  (`test_no_prompt_template_or_doc_still_teaches_the_retired_rule`) keeps it out. Left alone on purpose: the band upper limit 1.5 in `memory_band`, and Tier 0's
+  OOM x1.3 / double rule (a bounded recovery rule, not the sizing rule).
+  (2) Verdict. The two refusals were wrong. Without the exemption `apply_sizing_record` judged every pod against the lab 40% floor, but D6 says exempt pods
+  (at most 1 CPU, 2,000,000,000 bytes, init containers included, never GPU) are never stopped for CPU/memory bands, C3 names an "exempt-sized" CPU prestage Job as
+  the remedy, and a pod can never reach 40% of CPU when its request has a 0.1-core minimum. Numbers from the canary markers: hschweig-s21-canary/canary-rates peak
+  638.6 MiB -> limit 939 Mi, request 783 Mi, CPU 459m; lowest memory mean 283 MB = 34.5% of the request (lab-infeasible), pod exempt. lqe-prep-canary v1: peak
+  383 MiB -> limit 684 Mi, request 570 Mi, CPU request 100m; mean CPU 0.029 = 29% of 0.1 core (lab-infeasible), memory at 60%, pod exempt. lqe v2: peak 357 MiB ->
+  658 Mi / 549 Mi, CPU 220m, but runs of 26-47 s have no ten-minute mean (null), which would have held it for a different reason. Now: the pod is judged after
+  sizing; inside the exemption it gets the size (`verdict: exempt`, no mean needed); above it the refusal stands (tests cover memory over 2e9 bytes, CPU over 1, an
+  init container over the limits, GPU). The lab cap in the ledger still counts such pods (spec D6) and nothing is stopped. Dry run on the real records:
+  s21-rates -> 459m/783Mi, lqe prep (v1 and v2 canaries) -> 100m/570Mi and 220m/549Mi, all `exempt`. The tasks' states were NOT changed: lqe-prep's
+  `sizing_auto` is still `refused` and its `sizing.canary` still names the v1 canary; a coordinator re-runs `nrp-monitor task sizing-record hschweig-s23-23f-lqe-prep prep`
+  (after pointing `sizing.canary` at the v2 canary if it wants the v2 sizes) and `hschweig-s21-production`'s `sizing-record` for the rates stages.
+  Not changed (owner call): `phase_verdict`'s `low_memory` phase limit still applies to exempt pods. Tier 0 OOM raises on an exempt record-sized pod with no mean still escalate
+  (they need a mean to check the 20% band).

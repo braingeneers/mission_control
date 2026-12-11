@@ -42,16 +42,19 @@ def transition(t, event, why=None, **fields):
 
 
 def resize_advice(line):
+    """Advice for a flagged pod. Memory is never sized from the flag line (its max is the working set, which counts page cache):
+    it points at the sizing rule. CPU follows the same rule: request = measured mean cores (at least 0.1)."""
+    from .. import sizing as _m_sizing
     out = []
     for kind, use, req, pct, mx in _m_state.FLAG_RES.findall(line):
         use, req = float(use), float(req)
-        peak = float(mx) if mx else use
         if kind == "mem":
-            new = max(1, -(-peak * 1.5 // 1))
-            if new < req:                                                    # no advice when it would not shrink
-                out.append("memory %gGi -> %dGi (peak %.1fGi)" % (req, new, peak))
+            out.append("memory %gGi: resize from the pod's peak program memory P (RSS, anon + shmem): limit = max(1.15 x P, P + 300 MiB), "
+                       "request = limit / 1.2" % req)
         elif kind == "cpu":
-            out.append("cpu %g -> %g (mean %.2f)" % (req, max(0.5, -(-peak * 3 // 1) / 2), use))
+            millicores = _m_sizing.cpu_millicores(use)[0]
+            if millicores < req * 1000:                                       # no advice when it would not shrink
+                out.append("cpu %g -> %gm (measured mean %.2f)" % (req, millicores, use))
         else:
             out.append("gpu at %s%% of %g GPU: run on CPU or bundle more work per GPU" % (pct, req))
     return "; ".join(out) or "see the flag line"

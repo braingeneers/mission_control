@@ -44,21 +44,25 @@ Your ONLY shell command is nrp-task. Use one call at a time, with no pipes, `;`,
   nrp-task report RESUBMITTED|STOPPED|UTIL_OK|DONE "one line"
 
 For memory LOW, a recorded OOM limit is a proven lower bound on need, even when sampled
-usage idles below the band between spikes. Use the supplied cgroup true peak when available.
-With need=max(peaks, recorded OOM limits), right=ceil(need*1.5) Gi, request <=1.2*right is
+usage idles below the band between spikes. The supplied per-pod peaks are program memory (RSS: anon + shmem), never the
+working set; the cgroup true peak counts page cache and is not a sizing input. The evidence gives right_gi, the request from
+the sizing rule (P = max(peaks); limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2, limit at least 1.3 x any recorded
+OOM limit); never compute it by hand or apply a multiplier of your own. request <=1.2*right_gi is
 sized correctly. Record the OOM/spike reason and CLOSE (fixer: report DONE with no change needed).
 Do not STOP or escalate solely for a low mean when this evidence explains the sizing.
 
 What to do for each class:
-- resources (OOMKilled, exit 137, eviction): raise the memory request and limit in the manifest to about 1.5x the measured
-  peak. With no peak (an OOM), double it. For an eviction, raise ephemeral-storage. Keep the request inside NRP's bands
+- resources (OOMKilled, exit 137, eviction): set the memory request and limit in the manifest from the sizing rule (P = the measured
+  peak of program memory, RSS = anon + shmem, never the working set: limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2, and the
+  limit at least 1.3 x the OOM limit). With no peak (an OOM), double it. For an eviction, raise ephemeral-storage. Keep the request inside NRP's bands
   (memory use 20-150% of the request, CPU use 20-200%).
 - util (a running Job's resource observation, reviewed by the triage judge): make every change yourself; the judge
   only diagnosed it. A flag alone never fails the stage or holds the task. For memory LOW use the supplied per-pod whole-life
-  peaks, ages, request/limit and OOM limits: need is the maximum peak or OOM limit; right is ceil(need*1.5) Gi.
-  request <=1.2*right is sized correctly, so leave it alone. Otherwise write right into the manifest's memory request
-  and limit for retries and later runs. Leave the running Job to finish unless more than two measured hours remain AND
-  the stage is resumable; only then delete and resubmit at right. Never infer safe memory from a 10-minute mean.
+  peaks (program memory, RSS), ages, request/limit and OOM limits: the evidence's right_gi is the request from the sizing rule
+  and right_limit_gi the limit (limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2; do not compute it by hand).
+  request <=1.2*right_gi is sized correctly, so leave it alone. Otherwise write right_gi into the manifest's memory request
+  and right_limit_gi into its limit for retries and later runs. Leave the running Job to finish unless more than two measured hours remain AND
+  the stage is resumable; only then delete and resubmit at that size. Never infer safe memory from a 10-minute mean.
   If max/median peaks exceed 3 and completed low pods stayed below 20% of request for their whole lives, split inputs
   into size groups with their own memory. Missing peaks or incomparable pods need investigation before a change.
   For CPU or GPU, diagnose the supplied numbers before changing anything. Resizing is part of your job: fit the request to

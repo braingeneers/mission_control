@@ -118,9 +118,10 @@ UTIL_NODE_CACHE = None
 
 
 def thanos_peak_mem(ns, job, container, since_ts, per_pod=False):
-    """Peak working-set bytes of the Job's pods (one container) since `since_ts`, from NRP's Prometheus; None when unavailable."""
+    """Peak program memory (RSS: anon + shmem, never the working set, which counts page cache) of the Job's pods (one container)
+    since `since_ts`, from NRP's Prometheus; None when unavailable."""
     window = max(300, int(_m_state.now() - since_ts) + 120)
-    expr = 'max(max_over_time(container_memory_working_set_bytes{namespace="%s",pod=~"%s-.*",container="%s"}[%ds]))' % (ns, job, container, window)
+    expr = 'max(max_over_time(container_memory_rss{namespace="%s",pod=~"%s-.*",container="%s"}[%ds]))' % (ns, job, container, window)
     if per_pod:
         expr = expr.replace("max(max_over_time", "max by (pod) (max_over_time", 1)
     res = _m_cluster.thanos_query(expr)
@@ -150,7 +151,7 @@ def job_pod_ages(t, s, pods=None):
         or _m_state.now())) for p in pods}
 
 
-def memory_low_evidence(t, s, flagged_pod, working_set_only=False):
+def memory_low_evidence(t, s, flagged_pod):
     from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .task import registry as _m_task_registry  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -170,7 +171,7 @@ def memory_low_evidence(t, s, flagged_pod, working_set_only=False):
                 *(_m_state.now() - age for age in ages.values()))
     peaks = thanos_peak_mem(t["namespace"], s["job"], containers[0]["name"], since, per_pod=True)
     true_peak = container_memory_peak(t, s, containers[0]["name"], single=len(containers) == 1, all_attempts=True)
-    previous = s.get("memory_peaks_gi", {})
+    previous = s.get("memory_rss_peaks_gi", {})
     peaks = {k: max(v / 2**30, previous.get(k, 0)) for k, v in peaks.items()} | {k: v for k, v in previous.items() if k not in peaks}
     for name in peaks:
         ages.setdefault(name, None)
@@ -185,17 +186,23 @@ def memory_low_evidence(t, s, flagged_pod, working_set_only=False):
                 pc = next((c for c in p.get("spec", {}).get("containers", []) if c["name"] == cs.get("name")), {})
                 b = mem_bytes(pc.get("resources", {}).get("limits", {}).get("memory", ""))
                 if b: oom.append(b / 2**30)
-    need = max(list(peaks.values()) + oom + [true_peak / 2**30 if true_peak and not peaks else 0])   # memory.peak counts page cache
-    right = math.ceil(need * 1.5)
+    # P is the peak of program memory (RSS) only; memory.peak and the working set count page cache and are never a sizing input.
+    peak = max(peaks.values(), default=0)
+    need = max([peak] + oom)
+    oom_bytes = max(oom, default=0) * 2**30
+    right = right_limit = None
+    if peak or oom:
+        request_mib, limit_mib = memory_sizing(peak * 2**30, pod_count(doc), math.ceil(oom_bytes * _m_state.OOM_FACTOR) if oom_bytes else 0)
+        right, right_limit = request_mib / 1024, limit_mib / 1024
     spread = max(peaks.values()) / statistics.median(peaks.values()) if peaks and statistics.median(peaks.values()) else None
     missing = sorted((set(ages) | {flagged_pod}) - set(peaks))
-    verdict = "missing peaks: review" if not peaks or missing else ("sized correctly" if request <= 1.2 * right else "oversized")
+    verdict = "missing peaks: review" if not peaks or missing or right is None else ("sized correctly" if right is not None and request <= 1.2 * right else "oversized")
     finished = set(s.get("memory_completed_pods", [])) | {p["metadata"]["name"] for p in pods if p.get("status", {}).get("phase") == "Succeeded"}
     low_whole_life = sorted(k for k, v in peaks.items() if k in finished and v < .2 * request)
     if spread and spread > 3 and low_whole_life and not missing: verdict = "inputs differ in size"
-    _m_state.task_txn(t["name"], lambda t: _m_state.tstage(t, s["id"]).update(memory_peaks_gi=peaks, oom_limits_gi=sorted(set(oom)), memory_since=since, memory_completed_pods=sorted(finished)))
+    _m_state.task_txn(t["name"], lambda t: _m_state.tstage(t, s["id"]).update(memory_rss_peaks_gi=peaks, oom_limits_gi=sorted(set(oom)), memory_since=since, memory_completed_pods=sorted(finished)))
     return dict(peaks_gi=peaks, ages_seconds=ages, request_gi=request, limit_gi=limit, oom_limits_gi=oom,
-                true_peak_gi=true_peak / 2**30 if true_peak else None, need_gi=need, right_gi=right, spread=spread, suggested_verdict=verdict, ramp_up=age < threshold,
+                true_peak_gi=true_peak / 2**30 if true_peak else None, need_gi=need, right_gi=right, right_limit_gi=right_limit, spread=spread, suggested_verdict=verdict, ramp_up=age < threshold,
                 missing_peak_pods=missing, low_whole_life=low_whole_life, measured_runtime_seconds=runtime, remaining_seconds=max(0, runtime-age) if runtime else None)
 
 
@@ -207,10 +214,20 @@ def thanos_peak_cpu(ns, job, container, since_ts):
     return float(rows[0]["value"][1]) if rows else None
 
 
-def cpu_request(peak, small):
-    """Utilization sizing: 1.5 times peak, rounded up to millicores, with policy floor."""
-    import math
-    return str(max(float(small.get("cpu", 1)), math.ceil(peak * 1500) / 1000)) if peak is not None else None
+def thanos_mean_cpu(ns, job, container, since_ts):
+    """Whole-life mean CPU cores of one Job container (all its pods); None without samples."""
+    window = max(300, int(_m_state.now() - since_ts) + 120)
+    rows = _m_cluster.thanos_query('avg(avg_over_time(rate(container_cpu_usage_seconds_total{namespace=%s,pod=~%s,container=%s}[5m])[%ds:30s]))' % (json.dumps(ns), json.dumps(re.escape(job) + "-.*"), json.dumps(container), window))
+    return float(rows[0]["value"][1]) if rows else None
+
+
+def cpu_request(mean_cores, fleet_size=1):
+    """Utilization CPU sizing: the measured mean cores (spec B2), at least 0.1; None without a measurement.
+    Returns (request, limit) as millicore strings, limit within 1.2 x request (equal at 100 pods or more)."""
+    if mean_cores is None:
+        return None
+    request, limit = cpu_millicores(mean_cores, fleet_size)
+    return f"{request}m", f"{limit}m"
 
 
 def container_memory_peak(t, s, container, single=False, all_attempts=False):
@@ -236,23 +253,38 @@ def positive_number(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def measured_resources(peak_bytes, lowest_mean_bytes, mean_cores, fleet_size, oom_floor=0):
-    """Derive rounded resources and the feasibility of their actual request."""
-    import math
-    if not all(positive_number(x) for x in (peak_bytes, lowest_mean_bytes, mean_cores)):
-        raise SizingHold("program-memory peak, full post-ramp mean and mean CPU are required")
-    if lowest_mean_bytes > peak_bytes:
-        raise SizingHold("program-memory mean exceeds peak")
-    equal = fleet_size >= EQUAL_RESOURCES_AT
+def memory_sizing(peak_bytes, fleet_size=1, oom_floor=0):
+    """THE memory rule (spec B2), the only place it is computed: P = peak program memory (anon + shmem, never the working set);
+    limit = max(1.15 x P, P + 300 MiB), at least the OOM floor; request = limit / 1.2 (ceil), equal to the limit at 100 pods or
+    more. Returns (request MiB, limit MiB). Every prompt, template and code path that sizes memory goes through here."""
     peak = math.ceil(peak_bytes)
     limit = max((peak * SIZING_MARGIN_PERCENT + 100 * MIB - 1) // (100 * MIB),
                 (peak + (SIZING_MARGIN_MIB + 1) * MIB - 1) // MIB, math.ceil(oom_floor / MIB))
-    request = limit if equal else (limit * 5 + 5) // 6
-    cpu = max(100, math.ceil(mean_cores * 1000))
-    utilization = lowest_mean_bytes / (request * MIB)
-    verdict = "NRP-infeasible" if utilization < .2 else "lab-infeasible" if utilization < .4 else "pass"
+    return (limit if fleet_size >= EQUAL_RESOURCES_AT else (limit * 5 + 5) // 6), limit
+
+
+def cpu_millicores(mean_cores, fleet_size=1):
+    """CPU rule (spec B2): request = measured mean cores (at least 0.1), limit within 1.2 x request (equal at 100 pods or more)."""
+    request = max(100, math.ceil(mean_cores * 1000))
+    return request, request if fleet_size >= EQUAL_RESOURCES_AT else request * 6 // 5
+
+
+def measured_resources(peak_bytes, lowest_mean_bytes, mean_cores, fleet_size, oom_floor=0):
+    """Derive rounded resources and the feasibility of their actual request. A missing post-ramp mean (a run too short to have
+    one) gives the verdict "unmeasured": only a pod inside NRP's exemption can go on without it."""
+    if not all(positive_number(x) for x in (peak_bytes, mean_cores)) or not (lowest_mean_bytes is None or positive_number(lowest_mean_bytes)):
+        raise SizingHold("program-memory peak, full post-ramp mean and mean CPU are required")
+    if lowest_mean_bytes is not None and lowest_mean_bytes > peak_bytes:
+        raise SizingHold("program-memory mean exceeds peak")
+    request, limit = memory_sizing(peak_bytes, fleet_size, oom_floor)
+    cpu, cpu_limit = cpu_millicores(mean_cores, fleet_size)
+    if lowest_mean_bytes is None:
+        verdict = "unmeasured"
+    else:
+        utilization = lowest_mean_bytes / (request * MIB)
+        verdict = "NRP-infeasible" if utilization < .2 else "lab-infeasible" if utilization < .4 else "pass"
     return {"requests": {"cpu": f"{cpu}m", "memory": f"{request}Mi"},
-            "limits": {"cpu": f"{cpu if equal else cpu * 6 // 5}m", "memory": f"{limit}Mi"}}, verdict
+            "limits": {"cpu": f"{cpu_limit}m", "memory": f"{limit}Mi"}}, verdict
 
 
 def parse_sizing_lines(text):
@@ -849,7 +881,7 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
     inputs = {s.get("input") for s in measurements if isinstance(s.get("input"), str) and s["input"]}
     if len(inputs) != 3:
         raise SizingHold("record must cover three inputs (two heaviest, one typical)")
-    sizes, means, ramp = {}, {}, RAMP_MIN_S
+    sizes, means, ramp, verdicts = {}, {}, RAMP_MIN_S, {}
     for container in pod["containers"]:
         samples = [s for s in measurements if s.get("container") == container["name"]]
         if (len(samples) != len(inputs) or {s.get("input") for s in samples} != inputs
@@ -858,10 +890,12 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
             raise SizingHold(f"{container['name']}: measurements must cover two heavy inputs and one typical input")
         gpu = bool(cluster.pod_gpu_request({"spec": {"containers": [container]}}))
         for sample in samples:
+            # The post-ramp mean is only an input to the utilization verdict; a run too short to have one leaves it None and
+            # only a pod inside NRP's exemption can go on without it (checked below, on the whole sized pod).
             if (sample.get("version") != 1 or sample.get("exit_code") != 0
-                    or not all(positive_number(sample.get(k)) for k in
-                               ("peak_anon_shmem_bytes", "lowest_10m_anon_shmem_bytes", "mean_cpu_cores"))
-                    or sample["lowest_10m_anon_shmem_bytes"] > sample["peak_anon_shmem_bytes"]):
+                    or not all(positive_number(sample.get(k)) for k in ("peak_anon_shmem_bytes", "mean_cpu_cores"))
+                    or not (sample.get("lowest_10m_anon_shmem_bytes") is None or positive_number(sample["lowest_10m_anon_shmem_bytes"]))
+                    or (sample.get("lowest_10m_anon_shmem_bytes") or 0) > sample["peak_anon_shmem_bytes"]):
                 raise SizingHold("successful cgroup v2 measurements and a full post-ramp ten-minute window are required")
             phase_verdict(sample, gpu)
         short = [x for x in samples if x.get("short_run")]
@@ -877,11 +911,11 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
                 raise SizingHold(f"{container['name']}: canary batch shorter than production ({min(measured):g} items per pod "
                                  f"measured, {batch:g} per production pod); run a canary batch the size of a production pod")
         reached = [s["time_to_band_seconds"] for s in samples if positive_number(s.get("time_to_band_seconds"))]
-        if reached and max(reached) > RAMP_MAX_S:
-            raise SizingHold(f"{container['name']}: it takes {max(reached):.0f} s to reach NRP's band, over the "
-                             f"{RAMP_MAX_S // 60}-minute ramp window; prestage, stream or redesign before fan-out")
+        slow_band = (f"{container['name']}: it takes {max(reached):.0f} s to reach NRP's band, over the "
+                     f"{RAMP_MAX_S // 60}-minute ramp window; prestage, stream or redesign before fan-out") if reached and max(reached) > RAMP_MAX_S else ""
         ramp = max(ramp, ramp_window(max(reached) if len(reached) == len(samples) else None))
-        lowest = min(s["lowest_10m_anon_shmem_bytes"] for s in samples)
+        means_seen = [s["lowest_10m_anon_shmem_bytes"] for s in samples]
+        lowest = None if any(x is None for x in means_seen) else min(means_seen)
         peak = max(s["peak_anon_shmem_bytes"] for s in samples)
         high_cpu = max(s["mean_cpu_cores"] for s in samples)
         om = oom_floor(task, stage, container["name"], record["identity"], samples, len(pod["containers"]) == 1)
@@ -889,14 +923,28 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
         if verdict == "pass" and (lowest < floor * mem_bytes(resources["requests"]["memory"])
                                   or min(s["mean_cpu_cores"] for s in samples) < floor * cpu_quantity(resources["requests"]["cpu"])):
             verdict = "lab-infeasible"
-        if verdict != "pass":
-            raise SizingHold(f"{container['name']}: {verdict}; redesign before fan-out")
-        for kind, values in resources.items():
-            container["resources"][kind].update(values)
+        verdicts[container["name"]] = (verdict, slow_band)
+        sized = {kind: dict(values) for kind, values in resources.items()}
+        container["resources"].setdefault("requests", {}).update(sized["requests"])
+        container["resources"].setdefault("limits", {}).update(sized["limits"])
         sizes[container["name"]] = resources
         means[container["name"]] = lowest
-    return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means, "verdict": "pass",
-            "ramp_seconds": ramp}
+    # The utilization rules (NRP's 20% band and the lab 40% floor) do not apply to a pod NRP exempts (D6): no more than 1 CPU and
+    # 2,000,000,000 bytes of requests, init containers included, no GPU. Judged on the sized pod, so a stage whose right size
+    # falls inside the exemption is sized there instead of sent to redesign. Anything else still refuses before fan-out.
+    exempt = pod_exempt(pod)
+    for name, (verdict, slow_band) in verdicts.items():
+        if exempt:
+            continue
+        if verdict != "pass":
+            raise SizingHold(f"{name}: " + ("a full post-ramp ten-minute window is required (the run was too short to have one) "
+                                            "or the pod must fit NRP's exemption (1 CPU, 2,000,000,000 bytes)"
+                                            if verdict == "unmeasured" else f"{verdict}; redesign before fan-out"))
+        if slow_band:
+            raise SizingHold(slow_band)
+    return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means,
+            "verdict": "exempt" if exempt and any(v != "pass" for v, _ in verdicts.values()) else "pass", "ramp_seconds": ramp,
+            "exempt": exempt}
 
 
 def pod_exempt(pod):

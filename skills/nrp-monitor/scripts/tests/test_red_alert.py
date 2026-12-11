@@ -129,7 +129,7 @@ def review(m, agent):
             patch.object(m, 'triage_prompt', return_value='JUDGE'), \
             patch.object(m, 'job_pods', return_value=[]), \
             patch.object(m, 'namespace_offenders', return_value=[]), \
-            patch.object(m, 'memory_low_evidence', return_value={'need_gi': 6.1, 'right_gi': 10}), \
+            patch.object(m, 'memory_low_evidence', return_value={'need_gi': 6.1, 'right_gi': 10, 'right_limit_gi': 12}), \
             patch.object(m, 'thanos_query', return_value=[{'value': [0, '2']}]):
         m.process_util_event('watcher', A)
     t = m.task_load('watcher')

@@ -62,7 +62,7 @@ An NRP CPU or memory band flag (`rule=nrp`, LOW or HIGH) waits through pod ramp-
 25% of measured stage runtime, capped at 15 minutes, or 10 minutes without measured history.
 Age comes from the flag line (pod start time); an unknown age is treated as past ramp-up. During ramp-up there is no stop, restart, wake or grace timer;
 one event per pod records the wait. After ramp-up the flag requires action. A resumable
-stage with working-set and CPU measurements is resized and restarted without
+stage with RSS (program memory) and CPU measurements is resized by the sizing rule (`sizing.memory_sizing`: limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2; CPU request = measured mean cores) and restarted without
 failure or retry use. Otherwise the coordinator is woken once with mean, peak, current and
 proposed requests and a grace deadline; a spiky workload gets a smaller-shard/resumability warning.
 An NRP review cannot close with “no change”. Lab-only observations retain judge/fixer review.
@@ -112,7 +112,9 @@ different that comes from a record; otherwise the stage stops once, the coordina
 nothing restarts to the same size. GPU pods have no let-it-finish exception.
 
 Exempt pods (at most 1 CPU and 2,000,000,000 bytes, re-tested after every resize, GPU pods never) count toward the lab cap but are
-never stopped for CPU/memory bands. Missing data never creates a new deletion; an already scheduled NRP stop keeps its deadline
+never stopped for CPU/memory bands. The record verdict honors this too: `apply_sizing_record` judges the pod after sizing it (init containers
+included), and a pod whose sized requests fall inside the exemption gets that size with `verdict: exempt` instead of NRP- or lab-infeasible
+(a run too short for a post-ramp mean is accepted for such a pod); above the exemption it is refused as before. Missing data never creates a new deletion; an already scheduled NRP stop keeps its deadline
 (a pod seen back in band is released); fan-outs are blocked. At a scheduled stop's deadline a successful read decides (still out of band: stop;
 in band, finished or gone: release). If metrics stay down the deadline is kept and re-checked every pass, and the stop happens only once a read works or
 30 minutes past the deadline when a pod read shows it still Running; no read at all never deletes. A successful read with the pod in band also resets the

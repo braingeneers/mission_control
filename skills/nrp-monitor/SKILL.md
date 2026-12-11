@@ -149,7 +149,7 @@ The monitor never sizes from the working set. A fan-out needs a passing sizing r
 `sizing: {canary, record, input_tier, process_count}` and the canary in `after`. When the measuring Job is done the monitor writes and
 judges the record itself (digest row on a pass; the owner is woken only on a refusal or when the record cannot be built), then the
 gate and waves take over: the first wave is at most 10 pods, with at most 3 non-exempt ramping, and the monitor holds (`SIZING HOLD`)
-when the record is missing, stale or infeasible, or when the account ledger says no. `nrp-monitor task sizing-record NAME STAGE` is the
+when the record is missing, stale or infeasible (a stage whose right-sized request falls inside NRP's exemption, 1 CPU and 2,000,000,000 bytes, is sized there, not refused), or when the account ledger says no. `nrp-monitor task sizing-record NAME STAGE` is the
 manual re-run; preview draft production stages before registering them with `nrp-monitor task sizing-identity NAME --stage-json FILE...` and
 `sizing-gate NAME --stage-json FILE...` (several files, or a whole TASK.json, in one call; NAME may be a task that does not exist yet; a stage that
 declares `sizing.record` or `sizing.canary` is judged as part of a fan-out, exactly as the registered gate would). A multi-pod Indexed canary is submitted with `backoffLimitPerIndex: 0`, `maxFailedIndexes` = its pods
@@ -185,7 +185,7 @@ The optional Antigravity `agy` runner is triage-only; select it through setup, e
 
 ## Utilization review and wake routes
 
-The triage judge returns CLOSE or ESCALATE for utilization observations. The monitor applies measured GPU stops and NRP band rules directly. Memory LOW uses ramp-up, whole-life per-pod peaks and recorded OOM limits, with 50% headroom. NRP-band flags (`rule=nrp`) wait through ramp-up (25% of measured runtime, at most 15 min; 10 min without history), count only our account toward the safety stop, and never auto-restart a stage the coordinator resized or resumed. See [utilization](references/utilization.md) for the exact rule and worked example.
+The triage judge returns CLOSE or ESCALATE for utilization observations. The monitor applies measured GPU stops and NRP band rules directly. Memory LOW uses ramp-up, whole-life per-pod RSS peaks (program memory, never the working set) and recorded OOM limits, sized by the one rule `limit = max(1.15 x P, P + 300 MiB)`, `request = limit / 1.2`. NRP-band flags (`rule=nrp`) wait through ramp-up (25% of measured runtime, at most 15 min; 10 min without history), count only our account toward the safety stop, and never auto-restart a stage the coordinator resized or resumed. See [utilization](references/utilization.md) for the exact rule and worked example.
 
 T3 origins can use `origin.link: "t3-thread://v2/ENV/THREAD"` (angle brackets around the link are accepted).
 A configured `<state>/webhooks/<task>` remains the preferred T3 route. Otherwise the monitor sends the wake text

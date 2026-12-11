@@ -76,7 +76,7 @@ def test_violation_actions(monitor, resumable, elapsed, count, stop):
     m = monitor
     running(m, resumable)
     m.task_txn('sample', lambda t: t['stages'][0].update(nrp_flag_since=10000-elapsed))
-    evidence = {'right_gi': 10, 'need_gi': 6.1}
+    evidence = {'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6.1}
     line = 'LOW work-17-abc cpu 0.1/8 (1%) mem 1/32Gi (3%) rule=nrp'
     with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'now', return_value=10000), patch.object(m, 'namespace_offenders', return_value=[{'ours': True}]*count), patch.object(m, 'memory_low_evidence', return_value=evidence), patch.object(m, 'thanos_query', return_value=[{'value': [0, '2']}]), patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'utilization_restart', return_value=(True, 'ok')) as restart, patch.object(m, 'push') as push:
         m.utilization_band_action('sample', 'a', 'work-17-abc', line)
@@ -85,7 +85,9 @@ def test_violation_actions(monitor, resumable, elapsed, count, stop):
             assert kc.called and push.call_count == 1
             assert m.task_load('sample')['status'] == 'WITH_COORDINATOR'
         elif resumable:
-            assert restart.called and restart.call_args.args[2:] == ('3.0', str(10*2**30))
+            # the sizing rule's request and limit, CPU request = the measured mean (2 cores) with its limit within 1.2x
+            assert restart.called and restart.call_args.kwargs['container_resources'] == {'worker': {
+                'cpu': '2000m', 'memory': '10240Mi', 'cpu_limit': '2400m', 'memory_limit': '12288Mi'}}
             push.assert_not_called()
         else:
             wakes = m.task_load('sample')['webhook_outbox']
@@ -98,7 +100,7 @@ def test_spiky_check_reads_the_lower_rss(monitor):
     m = monitor
     running(m, False)
     m.task_txn('sample', lambda t: t['stages'][0].update(nrp_flag_since=10000))
-    evidence = {'right_gi': 10, 'need_gi': 6.1}
+    evidence = {'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6.1}
 
     def summary(line):
         m.task_txn('sample', lambda t: t.update(webhook_outbox=[]))
@@ -109,7 +111,7 @@ def test_spiky_check_reads_the_lower_rss(monitor):
     assert 'spiky' in summary('LOW work-17-abc cpu 2/2 (100%), mem 4.0/32.0Gi (12%, max 6.1, rss 1.5Gi 5%) rule=nrp')
 
 
-def test_working_set_precedes_cgroup_and_oom_minimum(monitor):
+def test_rss_peak_and_oom_minimum_size_memory_and_memory_peak_is_not_a_fallback(monitor):
     m = monitor
     t = running(m)
     s = t['stages'][0]
@@ -119,10 +121,13 @@ def test_working_set_precedes_cgroup_and_oom_minimum(monitor):
     doc['spec']['template']['spec']['containers'][0]['name'] = 'worker'
     m.manifest_write(s['manifest'], doc)
     with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'thanos_peak_mem', return_value={'pod': 6*2**30}), patch.object(m, 'saved_memory_peak', return_value=20*2**30):
-        assert m.memory_low_evidence(t, s, 'pod')['need_gi'] == 8
+        e = m.memory_low_evidence(t, s, 'pod')
+        # P = 6 GiB: 1.15 x P = 7066 MiB, but the OOM'd 8 GiB limit x 1.3 = 10650 MiB is the floor; request = limit / 1.2
+        assert (e['need_gi'], e['right_limit_gi'], e['right_gi']) == (8, 10650 / 1024, 8875 / 1024)
     with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'thanos_peak_mem', return_value={}), patch.object(m, 'saved_memory_peak', return_value=20*2**30):
-        s.pop('memory_peaks_gi', None)
-        assert m.memory_low_evidence(t, s, 'pod')['need_gi'] == 20
+        s.pop('memory_rss_peaks_gi', None)
+        e = m.memory_low_evidence(t, s, 'pod')      # memory.peak (20 GiB) counts page cache: reported, never sized from
+        assert (e['need_gi'], e['true_peak_gi']) == (8, 20) and 'missing peaks' in e['suggested_verdict']
 
 
 def test_watch_failure_coordinator_first(monitor):
@@ -189,7 +194,7 @@ def test_safety_stop_counts_only_our_account(monitor, ours, stop):
     offenders = [{'ours': False}]*5 + [{'ours': True}]*ours
     with patch.object(m, 'now', return_value=10000), patch.object(m, 'job_pods', return_value=[]), \
          patch.object(m, 'namespace_offenders', return_value=offenders), \
-         patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'need_gi': 6.1}), \
+         patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6.1}), \
          patch.object(m, 'thanos_query', return_value=[{'value': [0, '2']}]), \
          patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
         m.utilization_band_action('sample', 'a', 'pod', 'LOW pod mem 1/32Gi (3%) rule=nrp')
@@ -202,7 +207,7 @@ def test_coordinator_sized_wakes_once_then_stops_after_grace(monitor):
     m.task_txn('sample', lambda t: t['stages'][0].update(coordinator_sized=1))
     with patch.object(m, 'now', return_value=10000), patch.object(m, 'job_pods', return_value=[]), \
          patch.object(m, 'namespace_offenders', return_value=[]), \
-         patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'need_gi': 6.1}), \
+         patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6.1}), \
          patch.object(m, 'thanos_query', return_value=[{'value': [0, '2']}]), \
          patch.object(m, 'utilization_restart') as restart, patch.object(m, 'save_task_logs'), \
          patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
@@ -269,11 +274,11 @@ def test_multicontainer_restart_uses_each_containers_measurements(monitor):
     doc = m.manifest_doc(t['stages'][0]['manifest'])
     doc['spec']['template']['spec']['containers'].append({'name': 'helper'})
     m.manifest_write(t['stages'][0]['manifest'], doc)
-    with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'namespace_offenders', return_value=[]), patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'need_gi': 6.1}), patch.object(m, 'thanos_query', return_value=[{'value': [0, '2']}]), patch.object(m, 'thanos_peak_mem', return_value=2*2**30), patch.object(m, 'utilization_restart', return_value=(True, 'queued')) as restart:
+    with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'namespace_offenders', return_value=[]), patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6.1}), patch.object(m, 'thanos_query', return_value=[{'value': [0, '2']}]), patch.object(m, 'thanos_peak_mem', return_value=2*2**30), patch.object(m, 'utilization_restart', return_value=(True, 'queued')) as restart:
         m.utilization_band_action('sample', 'a', 'work-17-p', 'LOW work-17-p mem 1/32Gi (3%) rule=nrp')
         sizes = restart.call_args.kwargs['container_resources']
-        assert sizes['worker']['memory'] == str(10*2**30)
-        assert sizes['helper']['memory'] == str(3*2**30)
+        assert (sizes['worker']['memory'], sizes['worker']['memory_limit']) == ('10240Mi', '12288Mi')
+        assert (sizes['helper']['memory'], sizes['helper']['memory_limit']) == ('1964Mi', '2356Mi')     # RSS peak 2 GiB: 1.15 x P, / 1.2
 
 
 @pytest.mark.parametrize('line,hi', [

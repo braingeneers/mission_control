@@ -67,7 +67,8 @@ class Memory(Base):
         t, s = self.stage()
         e = self.evidence(t, s)
         self.assertTrue(e['ramp_up'])
-        self.assertEqual((e['need_gi'], e['right_gi'], e['suggested_verdict']), (7.7, 12, 'sized correctly'))
+        # P = 7.7 GiB of RSS, OOM'd limit 6 GiB (floor 7.8 GiB): limit 9068 MiB = 1.15 x P, request = limit / 1.2 = 7557 MiB
+        self.assertEqual((e['need_gi'], e['right_gi'], e['right_limit_gi'], e['suggested_verdict']), (7.7, 7557 / 1024, 9068 / 1024, 'oversized'))
         self.assertAlmostEqual(e['spread'], 7.7/6.1)
         s['measured_runtime_seconds'] = 3600
         e = self.evidence(t, s)
@@ -78,20 +79,21 @@ class Memory(Base):
     def test_oom_floor_and_missing_peaks(self):
         t, s = self.stage()
         e = self.evidence(t, s, {'p2': 1*2**30})
-        self.assertEqual((e['need_gi'], e['right_gi']), (6, 9))
+        # the recorded OOM limit is the floor: 1.3 x 6 GiB = 7988 MiB limit, request 6657 MiB
+        self.assertEqual((e['need_gi'], e['right_gi'], e['right_limit_gi']), (6, 6657 / 1024, 7988 / 1024))
         with patch.object(self.w, 'job_pods', return_value=[]), patch.object(self.w, 'thanos_peak_mem', return_value={}):
-            s.pop('memory_peaks_gi', None)
+            s.pop('memory_rss_peaks_gi', None)
             e = self.w.memory_low_evidence(t, s, 'p2')
         self.assertIn('missing peaks', e['suggested_verdict'])
 
-    def test_working_set_is_used_for_review(self):
+    def test_memory_peak_is_reported_but_never_a_sizing_input(self):
         t, s = self.stage()
         folder = self.w.task_dir(t['name']) / 'logs'
         folder.mkdir(parents=True, exist_ok=True)
         (folder / (s['job'] + '-a1.txt')).write_text('NRP_MEMORY_PEAK ' + json.dumps(
             {'source': 'cgroup_v2', 'bytes': 12*2**30, 'container': 'worker'}))
         e = self.evidence(t, s)
-        self.assertEqual((e['true_peak_gi'], e['need_gi'], e['right_gi']), (12, 7.7, 12))
+        self.assertEqual((e['true_peak_gi'], e['need_gi'], e['right_gi']), (12, 7.7, 7557 / 1024))   # memory.peak counts page cache
 
     def test_split_only_with_whole_life_low_pods(self):
         t, s = self.stage()
