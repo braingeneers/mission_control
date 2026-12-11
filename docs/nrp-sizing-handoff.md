@@ -239,3 +239,4 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
 - **Waiting on:** David Parks' reply to the Slack DM (channel D0BSHPJBYA1); the tail-tier verdict; the nup-p3 fan-out summary.
 - **Pending on David's answer:** the label and drift-alert wording for the bundled preflight (PR #1 is by an unknown author; treat it as unreviewed).
 - **Testers:** pulse-code-reviews (6396469a…) and PULSE-long-forecast (01428ec1…). Testers must never delete Jobs by hand; they were reminded twice. If it happens again, propose a hook that blocks `kubectl delete job`.
+- **21:45 update:** problem 24 is installed (e8adb86, 1190 passed). prod-s007's OOM limit was auto-corrected and it is running at the coordinator's exempt 2G resize.
