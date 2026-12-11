@@ -707,6 +707,15 @@ def cmd_sizing_declare(args):
     return 0
 
 
+MANIFEST_NOT_FOUND = "ERROR: manifest not found"
+MANIFEST_NOT_FOUND_EXIT = 3          # distinct from 1 (HELD / refused) and 2 (usage)
+
+
+def preview_exit(err):
+    """The exit code for a preview that could not start: 3 for a missing manifest, 1 for anything else."""
+    return MANIFEST_NOT_FOUND_EXIT if str(err).startswith(MANIFEST_NOT_FOUND) else 1
+
+
 def stage_json_files(args):
     value = getattr(args, "stage_json", None)
     return [value] if isinstance(value, str) else list(value or [])
@@ -739,7 +748,13 @@ def draft_stages(args):
                 draft["manifest"] = args.manifest
             if not draft.get("manifest"):
                 return None, None, f"the draft stage {draft['id']} needs a manifest path (in the JSON or --manifest)"
-            draft["manifest"] = str(Path(draft["manifest"]).expanduser())
+            if getattr(args, "manifest", None) and len(files) == 1 and len(items) == 1:
+                draft["manifest"] = str(Path(draft["manifest"]).expanduser())          # typed on the command line: relative to here
+            else:
+                from .task import registry
+                draft["manifest"] = registry.resolve_manifest_path(draft["manifest"], name)    # beside the JSON file, like `task add`
+            if not Path(draft["manifest"]).is_file():
+                return None, None, f"{MANIFEST_NOT_FOUND}: {draft['manifest']}"
             out.append(draft)
     ids = [x["id"] for x in out]
     if len(set(ids)) != len(ids):
@@ -835,7 +850,7 @@ def cmd_sizing_identity(args):
     view, stages, err = preview_target(args)
     if err:
         print(err)
-        return 1
+        return preview_exit(err)
     found, code = {}, 0
     for stage in stages:
         if stage.get("sizing_canary") and not stage.get("sizing"):
@@ -892,11 +907,9 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
         for sample in samples:
             # The post-ramp mean is only an input to the utilization verdict; a run too short to have one leaves it None and
             # only a pod inside NRP's exemption can go on without it (checked below, on the whole sized pod).
-            if (sample.get("version") != 1 or sample.get("exit_code") != 0
-                    or not all(positive_number(sample.get(k)) for k in ("peak_anon_shmem_bytes", "mean_cpu_cores"))
-                    or not (sample.get("lowest_10m_anon_shmem_bytes") is None or positive_number(sample["lowest_10m_anon_shmem_bytes"]))
-                    or (sample.get("lowest_10m_anon_shmem_bytes") or 0) > sample["peak_anon_shmem_bytes"]):
-                raise SizingHold("successful cgroup v2 measurements and a full post-ramp ten-minute window are required")
+            problem = sample_problem(sample)
+            if problem:
+                raise SizingHold(f"{container['name']}: successful cgroup v2 measurements are required: {problem}")
             phase_verdict(sample, gpu)
         short = [x for x in samples if x.get("short_run")]
         if short:
@@ -937,14 +950,52 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
         if exempt:
             continue
         if verdict != "pass":
-            raise SizingHold(f"{name}: " + ("a full post-ramp ten-minute window is required (the run was too short to have one) "
-                                            "or the pod must fit NRP's exemption (1 CPU, 2,000,000,000 bytes)"
+            raise SizingHold(f"{name}: " + (("a full post-ramp ten-minute window is required, but "
+                                             + (no_window_reason([x for x in measurements if x.get("container") == name])
+                                                or "the run was too short to have one")
+                                             + "; or the pod must fit NRP's exemption (1 CPU, 2,000,000,000 bytes)")
                                             if verdict == "unmeasured" else f"{verdict}; redesign before fan-out"))
         if slow_band:
             raise SizingHold(slow_band)
     return {"record": digest, "identity": record["identity"], "resources": sizes, "means": means,
             "verdict": "exempt" if exempt and any(v != "pass" for v, _ in verdicts.values()) else "pass", "ramp_seconds": ramp,
             "exempt": exempt}
+
+
+def sample_problem(sample):
+    """Why one NRP_SIZING row cannot be used, naming the actual cause ("" when it can)."""
+    if sample.get("version") != 1:
+        return f"the row has version {sample.get('version')!r}, not 1"
+    if sample.get("exit_code") != 0:
+        return f"the measured run exited with {sample.get('exit_code')!r}, not 0 (input {sample.get('input')})"
+    for key, text in (("peak_anon_shmem_bytes", "no cgroup v2 memory peak (anon + shmem) was read"),
+                      ("mean_cpu_cores", "no mean CPU was read")):
+        if not positive_number(sample.get(key)):
+            return f"{text} (input {sample.get('input')})"
+    low = sample.get("lowest_10m_anon_shmem_bytes")
+    if low is not None and not positive_number(low):
+        return f"the post-ramp mean is not a positive number (input {sample.get('input')})"
+    if (low or 0) > sample["peak_anon_shmem_bytes"]:
+        return f"the post-ramp mean exceeds the peak (input {sample.get('input')})"
+    return ""
+
+
+def no_window_reason(samples):
+    """Why the rows have no post-ramp mean, with the numbers: the run ended inside the ramp, or too little of it followed the band."""
+    for sample in samples:
+        if sample.get("lowest_10m_anon_shmem_bytes") is not None:
+            continue
+        runtime, ramp, band = sample.get("runtime_seconds"), sample.get("configured_ramp_seconds", sample.get("ramp_seconds")), sample.get("time_to_band_seconds")
+        if not positive_number(runtime) or not positive_number(ramp):
+            continue
+        where = (f"run ended inside the ramp ({runtime:.0f} s < {ramp:.0f} s)" if runtime < ramp
+                 else f"only {max(0, runtime - ramp):.0f} s of the {runtime:.0f} s run came after the {ramp:.0f} s ramp")
+        if not positive_number(band):
+            return (f"{where} and the pod never reached NRP's band, so no shorter ramp could be used; "
+                    "batch more items per pod or lower --ramp-seconds")
+        return (f"{where} and only {max(0, runtime - band):.0f} s remained after time_to_band ({band:.0f} s; at least {MIN_SHORT_RUN_S} s "
+                "are needed); batch more items per pod or lower --ramp-seconds")
+    return ""
 
 
 def pod_exempt(pod):
@@ -1217,10 +1268,98 @@ def advance_waves(args, _):
             ledgers.pop(ns, None)       # starting pods in that namespace changed
 
 
-def gate_verdict(view, stage, ledger):
-    """(passed, text) for one stage: the same prepare_submission the registered stage meets at submit."""
+RAMP_LARGE_INPUT_S = 600              # below this a stage with large inputs warns (memory_peak.py's own default)
+LARGE_INPUT_BYTES = 5 * 10**9         # declared input per pod at or above this is "large": its download is a long low-memory start
+MIN_SHORT_RUN_S = 60                  # memory_peak.py MIN_SHORT_RUN_SECONDS
+RAMP_ARG_RE = re.compile(r"--ramp-seconds(?:=|\s+)(\d+)")
+
+
+def declared_ramp(stage, doc):
+    """(seconds, where) of the ramp the stage declares: its `ramp_seconds` field, else the smallest `--ramp-seconds N` in a container's
+    command or args (the memory_peak.py warm-up). (None, "") when it declares none (memory_peak.py then uses its default of 600)."""
+    value = stage.get("ramp_seconds")
+    if type(value) in (int, float) and value >= 0:
+        return value, "the stage's ramp_seconds"
+    found = []
+    try:
+        pod = doc["spec"]["template"]["spec"]
+        for container in pod.get("containers", []) + pod.get("initContainers", []):
+            text = " ".join(str(x) for x in (container.get("command") or []) + (container.get("args") or []))
+            found += [int(m) for m in RAMP_ARG_RE.findall(text)]
+    except (KeyError, TypeError, AttributeError):
+        pass
+    return (min(found), "--ramp-seconds") if found else (None, "")
+
+
+def declared_input_bytes(stage):
+    """The input size per pod the task file declares (`input_bytes`, saved by `task add`), or None."""
+    value = stage.get("input_bytes")
+    return value if type(value) in (int, float) and value > 0 else None
+
+
+def record_time_to_band(stage, cache=None):
+    """The longest measured time_to_band in the stage's sizing record, or None (no record, unreadable, or never reached)."""
+    from . import s3
+    uri = (stage.get("sizing") or {}).get("record")
+    if not s3.s3_split(uri):
+        return None
+    if cache is not None and uri in cache:
+        record = cache[uri]
+    else:
+        record = read_s3_json(uri)
+        if cache is not None:
+            cache[uri] = record
+    samples = record.get("samples") if isinstance(record, dict) else None
+    reached = [x["time_to_band_seconds"] for x in samples or [] if isinstance(x, dict) and positive_number(x.get("time_to_band_seconds"))]
+    return max(reached) if reached else None
+
+
+def ramp_warnings(stage, doc=None, cache=None):
+    """Warnings (never a refusal) when the stage's ramp is too short for its low-memory start phase: its declared ramp is below the record's
+    measured time_to_band, or there is no record and the ramp is under 600 s while the declared input is large. The window the record derives
+    for the monitor stays clamped to 5-15 minutes (ramp_window); this only checks what the stage itself declares."""
+    if doc is None:
+        doc = stage_doc(stage) if stage.get("manifest") else None
+    ramp, where = declared_ramp(stage, doc)
+    if ramp is None:
+        return []
+    band = record_time_to_band(stage, cache)
+    name = stage.get("id") or stage.get("job") or "stage"
+    if band is not None:
+        if ramp < band:
+            return [f"stage {name}: ramp {ramp:g} s ({where}) is shorter than the record's time_to_band ({band:.0f} s), so the low-memory start "
+                    f"phase falls inside the measured window and the mean reads too low; use a ramp of at least {math.ceil(band)} s"]
+        return []
+    size = declared_input_bytes(stage)
+    if size is not None and size >= LARGE_INPUT_BYTES and ramp < RAMP_LARGE_INPUT_S:
+        return [f"stage {name}: no sizing record yet, ramp {ramp:g} s ({where}) is under {RAMP_LARGE_INPUT_S} s and the declared input is large "
+                f"({size / 1e9:.1f} GB per pod): its download is a long low-memory start; use a ramp of at least {RAMP_LARGE_INPUT_S} s "
+                "or measure the time to band first"]
+    return []
+
+
+def gate_verdict(view, stage, ledger, cache=None):
+    """(passed, text) for one stage: the same prepare_submission the registered stage meets at submit, then the ramp warnings."""
+    ok, text = gate_core(view, stage, ledger)
+    try:
+        notes = ramp_warnings(stage, cache=cache)
+    except Exception as exc:                      # a warning never breaks a verdict
+        notes = []
+        state_log(f"ramp warning check failed for {stage.get('id')}: {exc}")
+    return ok, text + "".join(f"\n  WARNING: {w}" for w in notes)
+
+
+def state_log(text):
+    from . import state
+    state.log(text)
+
+
+def gate_core(view, stage, ledger):
     if stage.get("sizing_canary"):
         return True, CANARY_EXEMPT
+    manifest = stage.get("manifest")
+    if manifest and not Path(manifest).is_file():
+        return False, f"{MANIFEST_NOT_FOUND}: {manifest}"
     try:
         result = prepare_submission(view, stage, registry_doc(stage), ledger)
     except (OSError, ValueError) as exc:
@@ -1234,14 +1373,16 @@ def cmd_sizing_gate(args):
     view, stages, err = preview_target(args)
     if err:
         print(err)
-        return 1
+        return preview_exit(err)
     ledger = account_ledger(view["namespace"])
-    verdicts = [(stage["id"],) + gate_verdict(view, stage, ledger) for stage in stages]
+    cache = {}
+    verdicts = [(stage["id"],) + gate_verdict(view, stage, ledger, cache) for stage in stages]
+    missing = any(text.startswith(MANIFEST_NOT_FOUND) for _, _, text in verdicts)
     if len(verdicts) == 1:
         print(verdicts[0][2])
-        return 0 if verdicts[0][1] else 1
+        return 0 if verdicts[0][1] else (MANIFEST_NOT_FOUND_EXIT if missing else 1)
     for sid, ok, text in verdicts:
         print(f"{sid}: {text}")
     held = sum(not ok for _, ok, _ in verdicts)
     print(f"{len(verdicts)} stages previewed: {len(verdicts) - held} pass, {held} held")
-    return 1 if held else 0
+    return (MANIFEST_NOT_FOUND_EXIT if missing else 1) if held else 0

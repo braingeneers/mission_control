@@ -42,6 +42,18 @@ def load_chain_file(path):
     except ValueError as e:
         raise _m_state.ChainError("not valid JSON: %s" % e)
 
+def resolve_manifest_path(path, src_file):
+    """A stage's `manifest` path as written in a task file: `~` expanded; a relative path is looked up in the folder of that task file
+    first (so the answer does not depend on the directory the command runs in), then in the current directory (how older task files
+    resolved it). `nrp-monitor task add` and the `--stage-json` previews both use this one rule."""
+    p = Path(str(path)).expanduser()
+    if not p.is_absolute() and src_file:
+        beside = Path(str(src_file)).expanduser().resolve().parent / p
+        if beside.is_file():
+            return str(beside)
+    return str(p)
+
+
 # ---- manifests, S3, code -------------------------------------------------------------------------------------
 def manifest_structure(doc):
     """Reject malformed Job trees before any code walks container resources."""
@@ -599,6 +611,17 @@ def validate_task(raw, warn, plan_gpu=None):
                 bad.append(f"{w}: sizing.items_per_pod must be a positive number (the items each production pod processes)")
             else:
                 stage["sizing"] = {k: sz[k] for k in ("canary", "record", "input_tier", "process_count", "items_per_pod") if k in sz}
+        if "ramp_seconds" in s:
+            if type(s["ramp_seconds"]) in (int, float) and 0 <= s["ramp_seconds"] <= 900:
+                stage["ramp_seconds"] = s["ramp_seconds"]
+            else:
+                bad.append(f"{w}: ramp_seconds must be a number from 0 to 900 (the warm-up memory_peak.py skips before it averages)")
+        for key, scale in (("input_bytes", 1), ("input_gb", 10**9)):
+            if key in s:
+                if type(s[key]) in (int, float) and s[key] > 0:
+                    stage["input_bytes"] = s[key] * scale
+                else:
+                    bad.append(f"{w}: {key} must be a positive number (the input each pod reads; it lets the preview judge the ramp)")
         if "sizing_identity" in s:
             si = s["sizing_identity"]
             if (not isinstance(si, dict) or not isinstance(si.get("input_tier"), str) or not si["input_tier"].strip()
@@ -694,6 +717,28 @@ def validate_task(raw, warn, plan_gpu=None):
                                     for m in members):
             bad.append("stages sharing the sizing record %s (%s) must declare the same canary, input tier and process count"
                        % (uri, ", ".join(m["id"] for m in members)))
+    from .. import sizing as _m_sizing
+    ramp_cache = {}
+    for s in stages:
+        if s["state"] != "done" and s.get("manifest") and os.path.isfile(s["manifest"]):
+            try:
+                warn.extend(_m_sizing.ramp_warnings(s, manifest_doc(s["manifest"]), ramp_cache))
+            except Exception as exc:                                    # a warning never refuses a task
+                warn.append("could not check the ramp of stage %s: %s" % (s["id"], exc))
+    if code is not None:
+        from .. import code_shipping as _m_code_shipping
+        for s in stages:
+            if s["state"] == "done" or not s.get("manifest") or not os.path.isfile(s["manifest"]):
+                continue
+            try:
+                refs = _m_code_shipping.excluded_references(code, manifest_doc(s["manifest"]))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                continue
+            for word, rule in refs:
+                bad.append("stage %s: the command references %s, which is inside the code checkout but is left out of the shipped code: %s. "
+                           "It would be missing in the pod. Move it to a path the rule does not exclude (rename the folder or file), keep it "
+                           "outside the checkout and read it from S3, or set code.subdir / code.dirs to ship from a folder that holds it under "
+                           "an allowed path." % (s["id"], word, rule))
     for b in sorted(buckets):
         ok = s3_bucket_ok(b)
         if ok is False:
@@ -788,6 +833,10 @@ def task_add_raw(raw, src_file, by="session", parent=None, preflight=True):
     from .. import wake as _m_wake  # Local import breaks orchestration cycle; patches stay on the defining module.
     warn = []
     try:
+        if isinstance(raw, dict) and isinstance(raw.get("stages"), list):
+            for stage in raw["stages"]:
+                if isinstance(stage, dict) and isinstance(stage.get("manifest"), str) and stage["manifest"].strip():
+                    stage["manifest"] = resolve_manifest_path(stage["manifest"], src_file)
         od_raw = raw.pop("on_done", None) if isinstance(raw, dict) else None
         dig = raw.pop("digest_only", None) if isinstance(raw, dict) else None
         hp = raw.pop("handoff", None) if isinstance(raw, dict) else None
@@ -834,7 +883,10 @@ def task_add_raw(raw, src_file, by="session", parent=None, preflight=True):
             sys.exit("task refused: " + msg)
         warn.append(msg)
     if htext is not None and not hthin and _m_wake.handoff_escalation_missing(htext):
-        warn.append("the handoff does not say how failures are handled. " + _m_state.HANDOFF_ESC_ASK)
+        msg = "the handoff does not say how failures are handled. " + _m_state.HANDOFF_ESC_ASK
+        if by == "session":           # checked here, before anything is cloned, copied or registered; a continuation is only warned
+            sys.exit("task refused: " + msg)
+        warn.append(msg)
     # v3: a task registered by a person/chat must name its chat (ft-tables-w6 had none, so its alert woke nobody). A continuation
     # inherits its parent's origin, so one without is only warned about (refusing would strand the approved plan).
     _m_wake.require_origin_note(t["origin"], "task", n, always=(by == "session"))

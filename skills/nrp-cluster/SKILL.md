@@ -179,6 +179,10 @@ One script measures, one record carries the result, and the monitor applies it. 
   instead of the lowest 10-minute mean, marked `short_run: true` with its `items`. Declare `sizing.items_per_pod` on the production
   stage. The gate accepts a short-run record when production pods run at most the canary's batch (they also end before a full
   window) and refuses with "canary batch shorter than production" when they run longer, or when `items_per_pod` is missing.
+  A pod whose items are short (the whole batch ends before the ramp, as in 193-333 s batteries against the default 600 s) needs either more
+  items per pod or a `--ramp-seconds` below the item runtime. If a run ends inside the ramp anyway, the helper uses the measured time to NRP's band
+  as the ramp (`ramp_source: time_to_band`, post-ramp window from there, at least 60 s must remain); a run that never reaches the band stays
+  refused, and the refusal names the run time, the ramp and the time to band. Production must use the same `items_per_pod` as the canary.
 - **Record (automatic).** When a measuring Job is done, the monitor builds the record from the Job's own markers (identity: stage or
   shared-record key, code, image digests, input tier, process count), writes it to the production stage's `sizing.record` URI and
   judges it, on the next pass, with no agent step. A pass is one digest row (`sizing-record`). The owner is woken only when the

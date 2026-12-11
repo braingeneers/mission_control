@@ -80,6 +80,18 @@ def time_to_band(series, peak, mean_cpu):
     return max(memory_at, cpu_at) if memory_at is not None and cpu_at is not None else None
 
 
+def post_ramp_mean(series, ramp):
+    """(seconds, mean anon+shmem bytes) over every covered second after `ramp`, from the sampled series, with the same accounting as
+    the live loop (a sample covers the interval after it; a gap over 5 s is not covered). (0, None) when nothing follows the ramp."""
+    seconds = total = 0.0
+    for (t0, memory, _), (t1, _, _) in zip(series, series[1:]):
+        left = max(ramp, t0)
+        if t1 - t0 <= 5 and t1 > left:
+            seconds += t1 - left
+            total += (t1 - left) * memory
+    return (seconds, total / seconds) if seconds else (0.0, None)
+
+
 def sample_workload(command, args):
     """Sample cumulative CPU and memory in the workload's cgroup every 2.5 s."""
     start = time.monotonic()
@@ -164,13 +176,22 @@ def sample_workload(command, args):
         progress = {}
     items = progress.get("items")
     short_run = False
+    ramp_source = "fixed"
+    effective_ramp = ramp
+    mean_cpu = (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None
+    band_at = time_to_band(series, peak, mean_cpu)
     if lowest is None and post_seconds >= MIN_SHORT_RUN_SECONDS:
         # The batch ended before warm-up plus a full ten-minute window: the whole-run mean after warm-up stands in for the
         # lowest ten-minute mean. The gate only accepts this when production pods run the same batch size.
         lowest = post_bytes / post_seconds
         short_run = True
-    mean_cpu = (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None
-    band_at = time_to_band(series, peak, mean_cpu)
+    elif lowest is None and band_at is not None and band_at < ramp:
+        # The run ended inside the fixed ramp (or left under MIN_SHORT_RUN_SECONDS after it), so the fixed warm-up cannot be
+        # honoured. The measured time to NRP's band is the warm-up that run actually had: the post-ramp window starts there.
+        # A run that never reached the band (band_at None) stays unmeasured and is refused by the gate.
+        seconds, mean = post_ramp_mean(series, band_at)
+        if seconds >= MIN_SHORT_RUN_SECONDS:
+            lowest, short_run, ramp_source, effective_ramp, post_seconds = mean, True, "time_to_band", band_at, seconds
     row = {
         "version": 1, "container": args.container, "input": args.input, "input_role": args.input_role,
         "exit_code": result, "peak_anon_shmem_bytes": peak, "lowest_10m_anon_shmem_bytes": lowest,
@@ -180,7 +201,8 @@ def sample_workload(command, args):
         "mean_cpu_cores": (last_cpu - first_cpu) / runtime / 1e6 if first_cpu is not None else None,
         "gpu_percent": gpu_total / gpu_count if gpu_count else None,
         "short_run": short_run, "items": items if type(items) in (int, float) and items > 0 else None,
-        "runtime_seconds": runtime, "ramp_seconds": ramp, "time_to_band_seconds": band_at,
+        "runtime_seconds": runtime, "ramp_seconds": effective_ramp, "ramp_source": ramp_source,
+        "configured_ramp_seconds": ramp, "post_ramp_seconds": post_seconds, "time_to_band_seconds": band_at,
         "items_per_min": 60 * items / runtime if type(items) in (int, float) else None,
         "phases_seconds": progress.get("phases_seconds"),
     }

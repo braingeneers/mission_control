@@ -905,26 +905,27 @@ class T(unittest.TestCase):
     PIN_NAMES = ("NRP_CODE_URI", "NRP_CODE_SHA256", "NRP_CODE_COMMIT", "NRP_CODE_REMOTE", "NRP_CODE_BRANCH", "NRP_CODE_PUSHED",
                  "NRP_CODE_DIRTY", "NRP_CODE_DIRS")
 
-    def _empty_pin_stage(self, job="alice-t1-a", **pins):
+    def _empty_pin_stage(self, job="alice-t1-a", sid="a", **pins):
         """A stage whose manifest declares the eight NRP_CODE_* pins empty (a template that waits for the reship), or filled from `pins`."""
         import yaml
         manifest = Path(self.manifest(job))
         doc = yaml.safe_load(manifest.read_text())
         doc["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": n, "value": pins.get(n, "")} for n in self.PIN_NAMES]
         manifest.write_text(yaml.safe_dump(doc))
-        return {"id": "a", "job": job, "manifest": str(manifest), "done_s3": ["s3://braingeneersdev/alice/test/a.txt"]}
+        return {"id": sid, "job": job, "manifest": str(manifest), "done_s3": ["s3://braingeneersdev/alice/test/%s.txt" % sid]}
 
     def _pins(self, n="alice-t1", stage=0):
         import yaml
         doc = yaml.safe_load(Path(self.task(n)["stages"][stage]["manifest"]).read_text())
         return {e["name"]: e["value"] for e in doc["spec"]["template"]["spec"]["containers"][0]["env"]}
 
-    def _add_pin_task(self, remote=True, **kw):
+    def _add_pin_task(self, remote=True, stages=1, **kw):
         if remote:
             upstream = self.tmp / "upstream.git"
             subprocess.run(["git", "init", "--bare", "-q", str(upstream)], check=True)
             subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(upstream)], check=True)
-        return self.add(stages=[self._empty_pin_stage()], code={"repo": str(self.repo), "subdir": "job", "dirs": ["job"],
+        ids = "abcdefgh"[:stages]
+        return self.add(stages=[self._empty_pin_stage("alice-t1-" + i, i) for i in ids], code={"repo": str(self.repo), "subdir": "job", "dirs": ["job"],
                                                                 "bundle_prefix": "s3://test-cache/code", "branch_prefix": "test-tasks"}, **kw)
 
     def test_task_add_fills_the_code_pins_before_it_returns(self):
@@ -941,6 +942,51 @@ class T(unittest.TestCase):
         applied = (self.fake / "applied.log").read_text()
         self.assertIn(pins["NRP_CODE_SHA256"], applied)
         self.assertNotIn("value: ''", applied)
+
+    def test_task_add_fills_the_pins_of_every_stage_not_just_the_first(self):
+        rc, out, err = self._add_pin_task(stages=4)
+        self.assertEqual(rc, 0, err)
+        for job in ("alice-t1-a", "alice-t1-b", "alice-t1-c", "alice-t1-d"):
+            self.assertIn("reshipped %s at task add" % job, out)
+            self.assertIn("reshipped code for %s" % job, json.dumps(self.task()["events"]))
+        for i in range(4):
+            pins = self._pins(stage=i)
+            self.assertTrue(all(pins[n] for n in self.PIN_NAMES), (i, pins))
+            self.assertEqual(pins["NRP_CODE_URI"], "s3://test-cache/code/%s.tgz" % pins["NRP_CODE_SHA256"])
+        self.run_pass()
+        self.assertEqual([s["state"] for s in self.task()["stages"]], ["running"] * 4)
+        self.assertNotIn("value: ''", (self.fake / "applied.log").read_text())
+
+    def test_the_reship_hold_names_every_stage_with_unfilled_pins_and_one_command_fills_them_all(self):
+        rc, out, err = self._add_pin_task(remote=False, stages=3)       # no push remote: every reship at add fails
+        self.assertEqual(rc, 0, err)
+        self.assertIn("nrp-task reship --all", err)
+        self.run_pass()
+        t = self.task()
+        self.assertEqual([s["state"] for s in t["stages"]], ["pending"] * 3)
+        for s in t["stages"]:
+            reason = s["reship_wait"]
+            self.assertIn("3 stages of this task have unfilled code pins", reason)
+            for job in ("alice-t1-a", "alice-t1-b", "alice-t1-c"):
+                self.assertIn(job, reason)
+            self.assertIn("NRP_TASK=alice-t1 nrp-task reship --all", reason)
+        shown = self.wd("task", "show", "alice-t1")[1]
+        self.assertIn("alice-t1-c", shown.split("pending because:", 1)[1])
+        self.assertIn("nrp-task reship --all", shown)
+        rc, out = self.tool("alice-t1", "reship")                         # neither a JOB nor --all
+        self.assertEqual(rc, 1, out)
+        self.assertIn("--all", out)
+        rc, out = self.tool("alice-t1", "reship", "--all", "--allow-unpushed")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("reship --all: 3 of 3 stage(s) filled", out)
+        for i in range(3):
+            self.assertTrue(self._pins(stage=i)["NRP_CODE_SHA256"])
+        rc, out = self.tool("alice-t1", "reship", "--all")                 # nothing left to do
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing to reship", out)
+        self.run_pass()
+        self.assertEqual([s["state"] for s in self.task()["stages"]], ["running"] * 3)
+        self.assertNotIn("reship_wait", self.task()["stages"][0])
 
     def test_a_failed_reship_at_task_add_is_said_and_the_stage_stays_held_with_the_reason(self):
         rc, out, err = self._add_pin_task(remote=False)               # no push remote: the reship cannot publish
@@ -1079,6 +1125,88 @@ class T(unittest.TestCase):
         self.run_pass()
         self.assertEqual(self.task()["attempts"][0]["cls"], "infra")
         self.assertIn("alice-t1-a", self.cl())
+
+    # ---- problem 14: manifest paths, ramp warnings, excluded code paths, the handoff check
+    def _add_from(self, cwd, name="alice-t1", **kw):
+        """`task add` run from `cwd`, with the task file and its relative manifest written in self.tmp."""
+        manifest = Path(self.manifest(name + "-a"))
+        stages = [{"id": "a", "job": name + "-a", "manifest": manifest.name, "done_s3": ["s3://braingeneersdev/alice/test/a.txt"]}]
+        kw.setdefault("origin", TEST_ORIGIN)
+        f = self.tmp / (name + ".json")
+        f.write_text(json.dumps(dict({"name": name, "goal": "test task " + name, "approved": "Sam 2026-11-05 in chat: go",
+                                      "notes": "a fake task", "stages": stages}, **kw)))
+        r = subprocess.run([str(self.bin / "nrp-monitor"), "task", "add", str(f)], capture_output=True, text=True, env=self.env,
+                           timeout=120, cwd=cwd)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+    def test_a_relative_manifest_resolves_beside_the_task_file_whatever_the_cwd(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        rc, out, err = self._add_from(str(elsewhere))
+        self.assertEqual(rc, 0, err + out)
+        self.assertTrue(Path(self.task()["stages"][0]["manifest"]).is_file())
+
+    def _ramp_stage(self, ramp, **extra):
+        manifest = Path(self.manifest("alice-t1-a"))
+        manifest.write_text(manifest.read_text().replace('command: ["python", "-c", "print(1)"]',
+                            'command: ["python", "memory_peak.py", "--sizing", "--ramp-seconds", "%d", "--", "python", "-c", "print(1)"]' % ramp))
+        return dict({"id": "a", "job": "alice-t1-a", "manifest": str(manifest), "done_s3": ["s3://braingeneersdev/alice/test/a.txt"]}, **extra)
+
+    def test_task_add_warns_about_a_short_ramp_with_large_inputs_but_registers_the_task(self):
+        rc, out, err = self.add(stages=[self._ramp_stage(120, input_gb=30)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("ramp 120 s (--ramp-seconds) is under 600 s and the declared input is large (30.0 GB per pod)", err)
+        self.assertEqual(self.task()["stages"][0]["input_bytes"], 30 * 10**9)
+        rc, out, err = self.add(name="alice-t2", stages=[dict(self._ramp_stage(120, input_gb=30), job="alice-t2-a", manifest=self.manifest("alice-t2-a"))])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.add(name="alice-t3", stages=[dict(self._ramp_stage(120), job="alice-t3-a", manifest=self.manifest("alice-t3-a"))])
+        self.assertNotIn("ramp 120", err)                                   # no declared input size: the large-input part is skipped
+
+    def test_task_add_refuses_a_command_that_names_an_excluded_path_inside_the_checkout(self):
+        (self.repo / "job" / "results" / "NUP").mkdir(parents=True)
+        (self.repo / "job" / "results" / "NUP" / "pod.py").write_text("print(1)\n")
+        (self.repo / "job" / "weights.pt").write_bytes(b"x")
+        manifest = Path(self.manifest("alice-t1-a"))
+        base = manifest.read_text()
+        code = {"repo": str(self.repo), "subdir": "job"}
+        for argv, word, rule in ((["python", "results/NUP/pod.py"], "results/NUP/pod.py", "`results`"),
+                                 (["sh", "-c", "cd job && python results/NUP/pod.py --out results/new"], "results/NUP/pod.py", "`results`"),
+                                 (["python", "run.py", "--weights=weights.pt"], "weights.pt", ".pt")):
+            manifest.write_text(base.replace('["python", "-c", "print(1)"]', json.dumps(argv)))
+            rc, out, err = self.add(stages=[{"id": "a", "job": "alice-t1-a", "manifest": str(manifest),
+                                             "done_s3": ["s3://braingeneersdev/alice/test/a.txt"]}], code=code)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("task refused", err + out)
+            self.assertIn("references " + word, err + out)
+            self.assertIn(rule, err + out)
+            self.assertIn("code.subdir", err + out)
+            self.assertFalse((self.state / "tasks" / "alice-t1").exists())          # nothing registered
+        manifest.write_text(base.replace('["python", "-c", "print(1)"]', '["python", "run.py", "--out", "results/new", "--in", "s3://b/results/x.npz"]'))
+        rc, out, err = self.add(stages=[{"id": "a", "job": "alice-t1-a", "manifest": str(manifest),
+                                         "done_s3": ["s3://braingeneersdev/alice/test/a.txt"]}], code=code)
+        self.assertEqual(rc, 0, err + out)                                           # an output path that does not exist, and a URI, are not references
+
+    HANDOFF_TEXT = "## Registrar\n\n%s\n"
+
+    def _handoff(self, body):
+        p = self.tmp / "handoff.md"
+        p.write_text(self.HANDOFF_TEXT % body)
+        return str(p)
+
+    def test_a_handoff_without_the_failure_paragraph_is_refused_before_anything_is_registered(self):
+        body = ("We are extracting waveforms from raw NWB files for the P3 plan; each stage produces one npz per recording under the P3 prefix, "
+                "the finished ones are reused on rerun, and nothing here should touch the P1 outputs or the stimulation guard.")
+        rc, out, err = self.add(handoff=self._handoff(body))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("task refused: the handoff does not say how failures are handled", err + out)
+        self.assertIn("In the Registrar, say in your own words how failures are handled", err + out)
+        self.assertFalse((self.state / "tasks" / "alice-t1").exists())
+        self.assertEqual(self.cl(), {})
+        rc, out, err = self.add(handoff=self._handoff(body + " Failures go to the monitor's subagents first; this chat is the last resort, "
+                                                      "then the owner."))
+        self.assertEqual(rc, 0, err + out)
+        self.assertNotIn("does not say how failures are handled", err + out)
+        self.assertTrue((self.state / "tasks" / "alice-t1" / "handoff.md").is_file())
 
     # ---------------------------------------------------------------- v2.1: WIP clone, GPU approval, pv3 reship
     def test_clone_carries_untracked_source_files(self):

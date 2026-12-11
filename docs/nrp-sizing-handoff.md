@@ -133,3 +133,19 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
   bundle (literal pins, no clone) is untouched. Tests: `test_code_pins_and_dirs.py` (placeholders, every retry class and caller, restart deletes nothing, `apply_manifest` backstop, `task show` text)
   and `test_tasks.py` (add fills the pins and the pass submits them, failed reship held with reason then released by a manual reship, no path submits, literal pins untouched, no clone refused).
   No registered task's state was changed; nrp-cluster docs needed no change. Docs: nrp-monitor SKILL.md and references/tasks.md.
+- 2026-12-10 ~18:30, **problems 14 and 15 (second tester hschweig-nup-p3-waveforms; hschweig-s21-canary-v2/canary-trained)**, one commit on `nrp-sizing-redesign`, not pushed.
+  Problem 14. (1) Preview paths: `task add` resolved a stage's relative `manifest` against the cwd (only the handoff path was relative to the task file), and so did
+  `sizing-gate --stage-json`. Both now use `registry.resolve_manifest_path`: beside the task/JSON file first, then the cwd (old task files keep working). A missing manifest
+  prints `ERROR: manifest not found: PATH` and exits 3 (`sizing.MANIFEST_NOT_FOUND_EXIT`; 1 stays HELD), never `HELD: [Errno 2]`. (2) `sizing.ramp_warnings`: a warning in the
+  preview (after the verdict, `WARNING:` lines) and in `task add` when a stage's `--ramp-seconds` (in a container command/args) or `ramp_seconds` field is below the record's
+  max `time_to_band_seconds`, or there is no record, the ramp is under 600 s and the declared input (`input_bytes` / `input_gb`, 5 GB or more per pod) is large. Never a refusal;
+  `ramp_window` (5-15 min clamp) is untouched. (3) `code_shipping.excluded_references`: `task add` refuses a manifest command/args word that names an existing file (or a folder with
+  tracked files) inside `code.repo` that the shipping rules exclude (`results`, `.pt`, `.npz`, ...); message names the path and rule. Rules listed in references/tasks.md "Shipping code".
+  (4) A handoff given in TASK.json without the failure-handling wording is refused by `task add` (session) before anything is cloned or registered; a continuation is only warned.
+  Missing/thin handoffs are unchanged (warning; attach later). Also, the coordinator's extra item: the reship hold names every stage with unfilled pins and the command
+  `NRP_TASK=<task> nrp-task reship --all` (new; reships each unfilled stage, continues past failures, exit 1 if any failed); `task add`'s reship was confirmed to fill every stage (test with 4 stages).
+  Problem 15. `memory_peak.py`: a run that ends inside the fixed ramp (or leaves under 60 s after it) uses `time_to_band` as the effective ramp; with at least 60 s after it, it is a
+  short run (`ramp_source: time_to_band`, `ramp_seconds` = the band time, `configured_ramp_seconds`, `post_ramp_seconds` added to the row); no band stays unmeasured. The refusal now names the cause
+  with numbers (`sizing.no_window_reason`, `sample_problem`). Docs: nrp-monitor SKILL.md and tasks.md, nrp-cluster SKILL.md (short-item guidance, same items_per_pod). Tests: tests/test_problem14.py
+  and five new tests in test_tasks.py. No registered task's state was changed; the s21-canary-v2 canary-trained record was not rebuilt (re-run `nrp-monitor task sizing-record` only
+  after a re-measure with the new memory_peak.py: the existing row has no `configured_ramp_seconds` and still has a null mean).

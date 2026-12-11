@@ -1,5 +1,6 @@
 """Content-addressed code bundles for registered NRP tasks."""
 import fnmatch
+import functools
 import gzip
 import hashlib
 import json
@@ -95,6 +96,75 @@ def code_dirs(code, override=None):
 
 def excluded(path):
     return bool(SKIP_NAMES.intersection(path.parts)) or path.name.endswith(state.CODE_SKIP_EXT)
+
+
+def exclusion_rule(path):
+    """The shipping exclusion rule that leaves `path` out of the shipped code, as text, or ""."""
+    hit = sorted(SKIP_NAMES.intersection(path.parts))
+    if hit:
+        return "any path with a `%s` folder or file name is not shipped (rule: %s)" % (hit[0], ", ".join(sorted(SKIP_NAMES)))
+    if path.name.endswith(state.CODE_SKIP_EXT):
+        return "files ending %s are not shipped (rule: %s)" % (
+            next(x for x in state.CODE_SKIP_EXT if path.name.endswith(x)), ", ".join(state.CODE_SKIP_EXT))
+    return ""
+
+
+def command_tokens(doc):
+    """Every word of every container's command and args, split like a shell would (`sh -c "python results/x.py"` yields the script)."""
+    registry.manifest_structure(doc)
+    pod = doc["spec"]["template"]["spec"]
+    words = []
+    for container in pod["containers"] + (pod.get("initContainers") or []):
+        for item in (container.get("command") or []) + (container.get("args") or []):
+            if not isinstance(item, str):
+                continue
+            try:
+                parts = shlex.split(item)
+            except ValueError:
+                parts = item.split()
+            for part in parts:
+                if part.startswith("-") and "=" in part:
+                    part = part.split("=", 1)[1]
+                words.append(part)
+    return words
+
+
+def excluded_references(code, doc):
+    """[(token, rule)] for each word of the manifest's command/args that names an existing file (or a folder with tracked files) inside the
+    code checkout (code.repo; code.subdir and code.dirs are searched too) that the shipping exclusions leave out. Words that are URIs, shell
+    expressions, globs or options are ignored, and so are paths that do not exist in the checkout (an output the job writes)."""
+    repo = Path(str(code.get("repo"))).expanduser()
+    if not repo.is_dir():
+        return []
+    root = repo.resolve()
+    bases = [root] + [root / x for x in [code.get("subdir"), *(code.get("dirs") or [])] if isinstance(x, str) and x not in ("", ".")]
+    found = []
+    for word in command_tokens(doc):
+        if (not word or "://" in word or word.startswith(("-", "$")) or any(c in word for c in "*?[]{}$`;&|<>()\n")
+                or word in (".", "..") or len(word) > 400):
+            continue
+        path = Path(word)
+        rule = exclusion_rule(path.relative_to(root) if path.is_absolute() and root in path.parents else path)
+        if not rule:
+            continue
+        for base in bases:
+            candidate = path if path.is_absolute() else base / path
+            try:
+                candidate.resolve().relative_to(root)
+            except (ValueError, OSError):
+                continue
+            if candidate.is_file():
+                hit = True
+            elif candidate.is_dir():
+                tracked = subprocess.run(["git", "-C", str(root), "ls-files", "--", str(candidate.resolve().relative_to(root))],
+                                         capture_output=True, text=True, timeout=30)
+                hit = bool(tracked.stdout.strip())
+            else:
+                hit = False
+            if hit:
+                found.append((word, rule))
+                break
+    return found
 
 
 def denied(path):
@@ -449,10 +519,47 @@ def unshipped_pins(doc):
     return unfilled
 
 
+@functools.lru_cache(maxsize=4096)
+def _unshipped_pins_of(path, mtime_ns, size):
+    try:
+        return tuple(unshipped_pins(registry.manifest_doc(path)))
+    except (state.ChainError, ValueError, OSError, KeyError, TypeError):
+        return ()
+
+
+def unfilled_stages(task):
+    """[(stage, unfilled pin names)] for every stage of the task that still has to be submitted (not running, not done) and whose
+    manifest ships code with unfilled pins. One stage held for its reship says nothing about its siblings, so the hold names them all."""
+    found = []
+    for stage in task.get("stages", []):
+        manifest = stage.get("manifest")
+        if not manifest or stage.get("state") in ("running", "done"):
+            continue
+        try:
+            info = os.stat(manifest)
+        except OSError:
+            continue
+        empty = _unshipped_pins_of(str(manifest), info.st_mtime_ns, info.st_size)
+        if empty:
+            found.append((stage, list(empty)))
+    return found
+
+
+def reship_all_hint(task, stage):
+    """"" when this is the only stage with unfilled pins; otherwise the sentence that names every such stage and the one command."""
+    others = unfilled_stages(task)
+    if len(others) < 2:
+        return ""
+    names = [s["job"] for s, _ in others]
+    shown = ", ".join(names[:8]) + (" ... (+%d more)" % (len(names) - 8) if len(names) > 8 else "")
+    return (" %d stages of this task have unfilled code pins (%s): `NRP_TASK=%s nrp-task reship --all` fills them all."
+            % (len(names), shown, task["name"]))
+
+
 def pin_hold(task, stage, doc):
     """None when every code pin in `doc` is filled. Otherwise the message that refuses the submit before any kubectl call: with a code
     clone it starts with RESHIP_WAIT (the stage stays pending until `nrp-task reship` fills the pins); without one nothing can fill them,
-    so it is the plain refusal."""
+    so it is the plain refusal. The reason lists every stage of the task whose pins are unfilled, with the one command that fills them."""
     try:
         empty = unshipped_pins(doc)
     except state.ChainError as exc:
@@ -462,7 +569,8 @@ def pin_hold(task, stage, doc):
     names = ", ".join(empty)
     if task.get("code"):
         return ("%s %s: the manifest's %s %s empty or a placeholder; run `nrp-task reship %s` (the stage is submitted by the next pass once "
-                "the pins are set)" % (RESHIP_WAIT, HOLD_REASON, names, "is" if len(empty) == 1 else "are", stage["job"]))
+                "the pins are set).%s" % (RESHIP_WAIT, HOLD_REASON, names, "is" if len(empty) == 1 else "are", stage["job"],
+                                          reship_all_hint(task, stage)))
     return ("code bundle refused: the manifest's %s %s empty or a placeholder and this task has no code clone to fill %s; set the pins of "
             "an existing bundle, or register the task with a code block" % (names, "is" if len(empty) == 1 else "are", "it" if len(empty) == 1 else "them"))
 
@@ -555,8 +663,8 @@ def reship_new_task(task):
             failed.append(job)
             why = str(exc)[:300]
             state.task_txn(task["name"], lambda t, why=why: state.tev(t, "reship at task add FAILED for %s: %s; the stage is held (%s)" % (job, why, HOLD_REASON)))
-            print("reship FAILED for %s at task add: %s\n  The stage is held: %s. Fix the cause, then run `NRP_TASK=%s nrp-task reship %s`."
-                  % (job, why, HOLD_REASON, task["name"], job), file=sys.stderr)
+            print("reship FAILED for %s at task add: %s\n  The stage is held: %s. Fix the cause, then run `NRP_TASK=%s nrp-task reship %s` "
+                  "(`NRP_TASK=%s nrp-task reship --all` fills every stage with unfilled pins)." % (job, why, HOLD_REASON, task["name"], job, task["name"]), file=sys.stderr)
             continue
         print("reshipped %s at task add: pins now point to %s (commit %s)%s" % (
             job, info[URI_ENV], info[COMMIT_ENV][:12], "; DEBUG ONLY: not pushed" if info[PUSHED_ENV] == "false" else ""))

@@ -553,7 +553,7 @@ def register(monitor, tmp_path, stages, **top):
     problems = []
     with patch.object(reg, 's3_bucket_ok', return_value=True), patch.object(reg, 'manifest_check', return_value=[]):
         try:
-            return reg.validate_task(raw, problems.append, plan_gpu=True), None
+            return reg.validate_task(raw, problems, plan_gpu=True), None
         except monitor.ChainError as exc:
             return None, str(exc)
 

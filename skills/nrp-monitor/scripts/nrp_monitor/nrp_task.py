@@ -25,7 +25,7 @@ def cmd_tool(a):
     if a.rest[:1] == ["configmap"]:
         sys.exit("Code bundles in ConfigMaps are banned on NRP. Use nrp-task ship.")
     if a.rest[:1] != ["ship"] and any(x in ("--help", "-h") for x in a.rest):
-        print("Usage: NRP_TASK=<name> nrp-task show|logs JOB|describe JOB|util JOB|s3 ls URI|ship NAME [--from SUBDIR]|reship JOB [--allow-unpushed]|submit JOB --reason TEXT\n"
+        print("Usage: NRP_TASK=<name> nrp-task show|logs JOB|describe JOB|util JOB|s3 ls URI|ship NAME [--from SUBDIR]|reship JOB|--all [--allow-unpushed]|submit JOB --reason TEXT\n"
               "Coordinator chats must select a task with NRP_TASK; use nrp-monitor task list to find it.")
         return 0
     n = os.environ.get("NRP_TASK", "")
@@ -36,7 +36,7 @@ def cmd_tool(a):
     argv, ns = a.rest, t["namespace"]
     jobs = {s["job"]: s for s in t["stages"]}
     usage = ("nrp-task show | logs JOB [--tail N] | describe JOB | util JOB | s3 ls URI | s3 cat URI | ship NAME [--from SUBDIR] | "
-             "reship JOB | commit MESSAGE | submit JOB --reason TEXT | delete JOB | plan | next-add FILE | "
+             "reship JOB|--all | commit MESSAGE | submit JOB --reason TEXT | delete JOB | plan | next-add FILE | "
              "report RESUBMITTED|STOPPED|DONE|CONTINUED|WAITING|NOT-DONE TEXT")
     if not argv:
         sys.exit(usage)
@@ -157,32 +157,53 @@ def cmd_tool(a):
         return _m_code_shipping.ship_code(t, parser.parse_args(rest))
     if c == "reship":
         parser = argparse.ArgumentParser(prog="nrp-task reship")
-        parser.add_argument("job", choices=jobs)
+        parser.add_argument("job", nargs="?", choices=jobs)
+        parser.add_argument("--all", action="store_true", help="reship every stage of this task whose code pins are still unfilled")
         parser.add_argument("--add", action="append", default=[], metavar="PATH")
         parser.add_argument("--allow-unpushed", action="store_true", help="debug only")
         opts = parser.parse_args(rest)
-        j = opts.job
-        if not t.get("code"):
-            message, needed = _m_code_shipping.reship_unneeded(j, jobs[j]["manifest"])
-            if needed:
-                sys.exit(message)
-            print(message)
+        if bool(opts.job) == bool(opts.all):
+            sys.exit("nrp-task reship: give one JOB, or --all for every stage with unfilled code pins")
+
+        def reship_job(j):
+            if not t.get("code"):
+                message, needed = _m_code_shipping.reship_unneeded(j, jobs[j]["manifest"])
+                if needed:
+                    sys.exit(message)
+                print(message)
+                return 0
+            job_state = _m_cluster.job_state(j, ns)
+            if job_state == "error":
+                sys.exit("could not verify Job %s has stopped" % j)
+            if job_state in ("running", "pending"):
+                sys.exit("Job %s is still running or pending; reship only for a finished, failed or deleted Job" % j)
+            manifest = jobs[j]["manifest"]
+            try:
+                adapter = _m_code_shipping.shipping_adapter(t["code"], manifest)
+                if adapter:
+                    if opts.add:
+                        sys.exit("--add requires the generic code shipping adapter")
+                    return adapter.reship(n, j, manifest, t["code"], _m_code_shipping.upload_code_archive)
+                return _m_code_shipping.reship_code(t, j, manifest, allow_unpushed=opts.allow_unpushed, additions=opts.add)
+            except (_m_state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                sys.exit("reship refused: %s" % exc)
+
+        if opts.job:
+            return reship_job(opts.job)
+        targets = [s["job"] for s, _ in _m_code_shipping.unfilled_stages(t)]
+        if not targets:
+            print("no stage of task %s has unfilled code pins: nothing to reship" % n)
             return 0
-        job_state = _m_cluster.job_state(j, ns)
-        if job_state == "error":
-            sys.exit("could not verify Job %s has stopped" % j)
-        if job_state in ("running", "pending"):
-            sys.exit("Job %s is still running or pending; reship only for a finished, failed or deleted Job" % j)
-        manifest = jobs[j]["manifest"]
-        try:
-            adapter = _m_code_shipping.shipping_adapter(t["code"], manifest)
-            if adapter:
-                if opts.add:
-                    sys.exit("--add requires the generic code shipping adapter")
-                return adapter.reship(n, j, manifest, t["code"], _m_code_shipping.upload_code_archive)
-            return _m_code_shipping.reship_code(t, j, manifest, allow_unpushed=opts.allow_unpushed, additions=opts.add)
-        except (_m_state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            sys.exit("reship refused: %s" % exc)
+        failed = []
+        for j in targets:
+            try:
+                reship_job(j)
+            except SystemExit as exc:
+                failed.append(j)
+                print("%s: %s" % (j, exc.code), file=sys.stderr)
+        print("reship --all: %d of %d stage(s) filled%s" % (len(targets) - len(failed), len(targets),
+              "; FAILED: " + ", ".join(failed) if failed else ""))
+        return 1 if failed else 0
     if c == "commit":
         if not t.get("code") or not rest:
             sys.exit("nrp-task commit MESSAGE (task needs a code clone)")

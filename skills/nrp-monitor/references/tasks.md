@@ -39,7 +39,13 @@ Required: `name` (lowercase letters, digits and `-`, at most 40), `goal`, `appro
   `~`, or relative to the task file's folder); `task add` validates it and copies it into the task's folder, where the
   fix and continue agents read it. Missing, empty or thin (a `## Registrar` of under 200 characters) is a warning, or a
   refusal with `NRP_MONITOR_REQUIRE_HANDOFF=1`. It is usually written after the task is registered, so
-  `nrp-monitor task handoff NAME FILE` attaches it later. Format and ownership: [handoff](handoff.md).
+  `nrp-monitor task handoff NAME FILE` attaches it later. A handoff named here whose Registrar does not say how failures are handled
+  (the monitor's subagents first, this chat as a last resort, then the owner: the words `subagent`, `coordinator`, `escalat` or `last resort`)
+  is refused with the wording to add, before anything is cloned, copied or registered; a continuation registered by the plan agent is
+  only warned. Format and ownership: [handoff](handoff.md).
+- Stage fields read by the previews and `task add` warnings: `ramp_seconds` (0-900, the warm-up the stage's pods skip; also read from
+  `--ramp-seconds N` in a container's command or args) and `input_bytes` / `input_gb` (the input each pod reads). Relative `manifest`
+  paths resolve beside the task file (then the current directory), in `task add` and in `--stage-json` previews alike.
 
 Util flags: a util fix agent may answer `UTIL_OK: evidence` for a healthy Job flagged only by the lab floor; the script accepts it
 a limited number of times per task (utilization.md, "Util waiver"). Task-level settings `util_waiver_max` and
@@ -76,9 +82,18 @@ branch uses the source repo's existing access settings, including public visibil
    changes in those directories on the task branch and packs the selected regular files directly from that
    commit. Untracked files require a repeatable `--add PATH`. Credential-like paths
    are refused before a push or upload, even when declared. Symlinks and excluded caches stay out of the archive.
+   **Exclusion rules** (applied to every path in the archive, relative to the repo root, so a parent folder counts): any path with a component
+   named `.git`, `__pycache__`, `.pytest_cache`, `results`, `node_modules`, `.aws`, `.env`, `.ssh` or `.netrc`; and any file ending `.pt`, `.npz`,
+   `.npy`, `.pth`, `.safetensors`, `.h5`, `.nwb`, `.fasta`, `.fa`, `.gz`, `.tgz` or `.zip`. These are left out silently, so `task add` refuses a task whose
+   manifest command or args name an existing file (or tracked folder) inside `code.repo` that a rule excludes (e.g. `python results/NUP/pod.py`):
+   the message names the path and the rule. Move the file to a path the rules do not exclude, keep it outside the checkout and read it from S3,
+   or set `code.subdir` / `code.dirs` to ship from a folder that holds it under an allowed path. Paths that do not exist in the checkout
+   (an output the job writes) and S3 URIs are not references.
    `task add` fills the pins itself: for a task with a code clone it runs the reship synchronously for every stage whose manifest declares
    `NRP_CODE_URI` with unfilled pins, before it returns, and prints `reshipped JOB at task add: ...`. If that reship fails, `task add` says
    so (stderr, and a task event), the task stays registered, and the hold below applies until `nrp-task reship JOB` succeeds.
+   The hold covers the whole task: its reason (and `task show`) lists every stage whose pins are unfilled, with `NRP_TASK=<task> nrp-task reship --all`,
+   which reships each of them.
    A stage whose manifest declares `NRP_CODE_URI` but whose `NRP_CODE_URI`, `NRP_CODE_SHA256` or `NRP_CODE_COMMIT` is not filled (empty, a
    placeholder such as `TBD`, `<sha>`, `${SHA}` or all zeros, or not a hash), or whose other declared `NRP_CODE_*` pins are, is never
    submitted by any path (first submit, retry, resubmit, OOM bump, restart, `nrp-task submit`): the check runs before any Job is deleted or
@@ -187,6 +202,16 @@ second task that borrows its sizing and its code:
 - Preview before registering: `nrp-monitor task sizing-gate NEWNAME --stage-json production/TASK.json` (or one file per stage). It answers HELD
   ("a completed measuring Job with a sizing record is required") until the canary is done and its record is written, exactly as the registered
   stages will, then PASS. The record is written automatically when the canary task's Jobs finish; production stages submit in waves after that.
+
+Preview details: a relative `manifest` resolves beside the JSON file (then the current directory), as in `task add`. A missing manifest prints
+`ERROR: manifest not found: PATH` and exits 3 (1 means HELD). `sizing-gate` and `task add` also warn (never refuse) when a stage's ramp is too short
+for its start phase: its `--ramp-seconds` (or `ramp_seconds` field) is below the sizing record's `time_to_band`, or there is no record yet, the ramp is
+under 600 s and the declared `input_bytes` / `input_gb` is 5 GB or more per pod. The ramp window the record derives for the monitor stays clamped to 5-15 minutes.
+
+Short items: when a canary pod's batch ends before the ramp, `memory_peak.py` uses the measured `time_to_band` as the ramp (the row says
+`ramp_source: time_to_band`) and, with at least 60 s left after it, reports a short run. A pod that never reaches the band is refused, with the
+numbers (run time, ramp, time to band). Pods whose items are short need more items per pod or a `--ramp-seconds` below the item runtime, and production
+must use the same `items_per_pod` as the canary (`sizing.items_per_pod`; a longer production batch is refused).
 
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs

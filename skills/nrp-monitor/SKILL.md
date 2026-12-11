@@ -161,7 +161,10 @@ the whole canary. A canary registered alone is used as `sizing.canary: "TASK/STA
 sizing-declare TASK STAGE --input-tier T --process-count N`; several one-pod stages may share one `sizing.record` and count as one
 fan-out; a GPU stage of 30 GPU-minutes or less is `small_gpu_stage: true` + `gpu_minutes` (one pod, no record). Mark profile/smoke stages
 `purpose: "smoke"` or `"profile"` as before (`smoke_max_jobs` still caps them). All of it is in the nrp-cluster "Sizing" section; shadow-mode
-rules: [Utilization](references/utilization.md). 
+rules: [Utilization](references/utilization.md). A canary whose items are short needs more items per pod or a ramp below the item runtime (a run that ends inside
+the fixed ramp uses its measured time to band instead, `ramp_source: time_to_band`), and production must use the same `items_per_pod` as the canary. Previews and
+`task add` warn when a stage's ramp is shorter than the record's time to band; code under excluded paths (`results/`, `.npz`, ...) is refused at `task add`
+(the rules are listed under "Shipping code" in [tasks](references/tasks.md)). 
 
 When the user has already specified per-tier backends/models, the agent applies them directly with
 `nrp-monitor setup --non-interactive --triage ... --fixer ...`; do not ask the user to run setup.
