@@ -15,12 +15,12 @@ def installed_runners():
 
 
 def suggest_tiers(have):
-    """The suggested ordered backends per tier for the runners `have` (installed AND subscribed). Gemini flash with the lowest thinking for
+    """The suggested ordered backends per tier for the runners `have` (installed AND subscribed). Gemini 4 Hydrogen (Low) for
     triage when available (its only tier), Sonnet for the fixer; the other available runner is listed after as the failover."""
     tiers = {}
     tri = []
     if "agy" in have:
-        tri.append({"runner": "agy", "model": "gemini-3.8-flash-low"})
+        tri.append({"runner": "agy", "model": _m_agents.AGY_DEFAULT_MODEL})
     for r in ("claude", "codex"):
         if r in have:
             tri.append({"runner": r, "model": _m_state.SETUP_DEFAULT_MODEL[(r, "triage")]})
@@ -135,7 +135,7 @@ def cmd_setup(a):
             print("\n%s\n  suggested, in order (the next is used only when the one before is unavailable):" % title)
             for i, b in enumerate(default, 1):
                 print("   %d. %s" % (i, backend_label(b)))
-            print("  Enter to accept, or type backends as runner[:model],... (e.g. agy:gemini-3.8-flash-low,claude:haiku).")
+            print(f"  Enter to accept, or type backends as runner[:model],... (e.g. agy:{_m_agents.AGY_DEFAULT_MODEL},claude:haiku).")
             while True:
                 ans = setup_ask("%s backends" % ("Tier 1" if tier == "triage" else "Tier 2"), "")
                 try:

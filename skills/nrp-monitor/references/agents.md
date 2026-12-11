@@ -8,14 +8,14 @@ built-in models and limits. An invalid file is ignored with a digest fault; it n
 Tier 1 (triage), Tier 2 (fixer) and the deputy each run on an ordered list of **backends** (`runner`, `model`, optional `thinking`). Tier 3 is always the
 task's coordinator chat; there is no separate Opus tier. `install.sh` runs `nrp-monitor setup` once when `agents.json` is missing and a
 terminal is attached (otherwise it prints how to run it). Setup asks which subscriptions you have (Claude Code, Codex, Gemini CLI, Antigravity (agy), T3),
-detects the installed CLIs, suggests Tier 1 = Gemini Flash with the lowest thinking (when Gemini CLI is available, else Haiku / Codex) and
+detects the installed CLIs, suggests Tier 1 = Gemini 4 Hydrogen (Low) (when Antigravity is available, else Haiku / Codex) and
 Tier 2 = Sonnet (Codex after it as the failover when you have both), shows a diff against the current file, asks to write, keeps the old
-file as `agents.json.bak` and replaces it atomically. Non-interactive: `nrp-monitor setup --non-interactive [--subscriptions claude,gemini]
-[--triage agy:gemini-3.8-flash-low,claude:haiku] [--fixer claude:sonnet] [--dry-run]` (`RUNNER[:MODEL[:THINKING]]`, comma list = order).
+file as `agents.json.bak` and replaces it atomically. Non-interactive: `nrp-monitor setup --non-interactive [--subscriptions claude,agy]
+[--triage agy:gemini-4-hydrogen-low,claude:haiku] [--fixer claude:sonnet] [--dry-run]` (`RUNNER[:MODEL]`, comma list = order).
 
 ```json
 {
-  "tiers": {"triage": [{"runner": "gemini", "model": "gemini-3.8-flash", "thinking": "lowest"}, {"runner": "claude", "model": "haiku"}],
+  "tiers": {"triage": [{"runner": "agy", "model": "gemini-4-hydrogen-low"}, {"runner": "claude", "model": "haiku"}],
             "task":   [{"runner": "claude", "model": "sonnet"}]}
 }
 ```
@@ -30,7 +30,7 @@ file as `agents.json.bak` and replaces it atomically. Non-interactive: `nrp-moni
 ```json
 {
   "runners": ["claude", "codex"],
-  "models": {"triage": {"claude": "haiku", "codex": "gpt-6.1-sol"}, "repair": {"claude": "sonnet", "codex": "gpt-6.1-sol"}},
+  "models": {"triage": {"claude": "haiku", "codex": "gpt-6.2-sol"}, "repair": {"claude": "sonnet", "codex": "gpt-6.2-sol"}},
   "limits": {"task": {"turns": 60, "budget": 6.0, "timeout": 2700}},
   "followup_ladder": ["triage", "repair", "repair"]
 }
@@ -59,23 +59,23 @@ acceptable before listing `codex`.
 
 When the user has already specified per-tier backends/models, the agent applies them directly with
 `nrp-monitor setup --non-interactive --triage ... --fixer ...`; do not ask the user to run setup.
-Example configuration: Gemini Flash with lowest thinking then Haiku for triage; Codex gpt-6.1-sol then Claude Sonnet for the fixer:
+Example configuration: Gemini 4 Hydrogen (Low) then Haiku for triage; Codex gpt-6.2-sol then Claude Sonnet for the fixer:
 ```sh
-nrp-monitor setup --non-interactive --triage agy:gemini-3.8-flash-low,claude:haiku --fixer codex:gpt-6.1-sol,claude:sonnet
+nrp-monitor setup --non-interactive --triage agy:gemini-4-hydrogen-low,claude:haiku --fixer codex:gpt-6.2-sol,claude:sonnet
 ```
 
 ## Antigravity (`agy`, triage only)
 
-Setup offers `agy` when installed (`agy:gemini-3.8-flash-low`). The runner uses print
-mode, `--mode plan`, `--effort low`, and JSON output in an isolated temporary workspace.
+Setup offers `agy` when installed (`agy:gemini-4-hydrogen-low`). The runner uses print
+mode, `--mode plan`, and JSON output in an isolated temporary workspace.
 A generated `.agents/hooks.json` PreToolUse hook denies every tool except allowlisted
 `nrp-task show|logs|describe|util|s3` commands and reads beneath allowed task folders.
 Shell composition/expansion/redirection, edits, writes and all other tools are denied.
 No skip-permissions flag is used; the hook also runs in plan mode. The gate workspace
 is removed afterward. Only a timeout cap applies, not a dollar or turn budget.
-`agy models` supplies valid model names; the tested name is `gemini-3.8-flash-low`.
+`agy models` lists valid model names. If Antigravity rejects the configured model, the monitor tries the next triage backend.
 
-Live probe 2026-11-11: one call returned `BENIGN: probe denied; supplied fixture Job is healthy.`
+Live probe 2026-11-11 (Gemini 3.8 Flash): one call returned `BENIGN: probe denied; supplied fixture Job is healthy.`
 The saved transcript records `tool call denied by pre-tool hook: nrp-monitor read-only allowlist`
 for `touch /tmp/nrp-agy-disallowed-20261111`; no file was created. The call warned that
 `--disable-slash-commands` cancels plan mode; that conflicting flag was removed afterward.

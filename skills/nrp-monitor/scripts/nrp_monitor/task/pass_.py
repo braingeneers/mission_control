@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
+import time
 
 # ---- task pass ---------------------------------------------------------------------------------------------------
 
@@ -40,6 +42,48 @@ def pod_started(ns, job):
     return min(ts) if ts else None
 
 
+_CHAIN_RE = re.compile(r"The above exception was the direct cause|During handling of the above exception")
+
+
+def transient_cause(lines):
+    """The transient exception line (S3/SSL read error, connection reset, read timeout) in the LAST traceback chain, or "".
+    The last line of a chain is often a wrapper (CalledProcessError of a child process); the cause is higher up. Only the final
+    chain counts, so a transient that an earlier, handled traceback printed does not hide a real code error."""
+    from .. import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    tail = lines[-200:]
+    start = 0
+    for i, line in enumerate(tail):
+        if line.startswith("Traceback (most recent call last)"):
+            prev = next((x for x in reversed(tail[:i]) if x.strip()), "")
+            if not _CHAIN_RE.search(prev):
+                start = i
+    chain = [x.strip() for x in tail[start:] if _m_state.EXC_RE.match(x)]
+    return next((x for x in chain if _m_state.TRANSIENT_RE.search(x)), "")
+
+
+def lost_cause(pods, vanished):
+    """Why a pod ended with no exit code and no traceback, from the live pods and the recorded evidence of the vanished ones:
+    'node lost' (the pod vanished, or its node is NotReady) or 'unknown'. Reads at most three nodes."""
+    from .. import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    nodes = []
+    for p in pods:
+        node = (p.get("spec") or {}).get("nodeName")
+        if node and node not in nodes:
+            nodes.append(node)
+    not_ready = [n for n in nodes[:3] if _m_pod_evidence.node_ready(n) is False]
+    names = ", ".join(sorted(p["metadata"]["name"] for p in vanished))[:120]
+    if not_ready:
+        cause = "node lost: node %s is NotReady" % ", ".join(not_ready)
+    elif vanished:
+        cause = "node lost: pod %s vanished (recorded on node %s) with no exit code or traceback" % (
+            names, ", ".join(sorted({p["spec"]["nodeName"] or "?" for p in vanished}))[:80])
+    else:
+        cause = "unknown: no exit code, traceback, OOM or eviction recorded, and the pod is still listed"
+    extra = [e for p in vanished for e in p.get("events") or []][:3]
+    return "pod ended without an exit code or traceback from our container (%s)%s" % (
+        cause, "; Warning events: " + " | ".join(extra) if extra else "")
+
+
 def classify(t, s, logtxt):
     """(class, signature, detail) from Job conditions, pod status, exit code and the log tail. No model."""
     from .. import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -48,9 +92,17 @@ def classify(t, s, logtxt):
     ns, job, mem = t["namespace"], s["job"], _m_task_registry.manifest_mem(t, s)
     j = json.loads(_m_cluster.kubectl("-n", ns, "get", "job", job, "-o", "json").stdout or "{}")
     pods = json.loads(_m_cluster.kubectl("-n", ns, "get", "pods", "-l", "job-name=" + job, "-o", "json").stdout or "{}").get("items", [])
+    # Pods that are gone (node loss, eviction and garbage collection take them) are read from the evidence the monitor recorded
+    # while they existed: same status shape, so the checks below treat them like live pods.
+    from .. import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    # Events outlive the pod by about an hour: read them by pod name (the listed pods, the recorded ones, and the pod names in the Job's own
+    # SuccessfulCreate events) so a node fault shows even for a pod no pass ever saw. The records are filled (events, fault, node) first.
+    captured = _m_pod_evidence.capture(t, s, pods)
+    vanished = _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {p["metadata"]["name"] for p in pods if p.get("metadata")})
+    pods = pods + vanished
     conds = {c.get("type"): c for c in j.get("status", {}).get("conditions", []) or []}
     freason = (conds.get("Failed") or {}).get("reason", "")
-    code = None
+    code, code_limit = None, mem
     for p in pods:
         ps = p.get("status", {})
         if ps.get("reason") == "Evicted":
@@ -59,12 +111,17 @@ def classify(t, s, logtxt):
             term = (cs.get("state") or {}).get("terminated") or (cs.get("lastState") or {}).get("terminated")
             wait = (cs.get("state") or {}).get("waiting") or {}
             if term and term.get("reason") == "OOMKilled":
-                return "resources", "oom@" + mem, "OOMKilled at memory limit %s" % mem
+                # The limit the killed container was SUBMITTED with: the manifest file holds the unsized value for a record-sized stage.
+                limit, where = _m_pod_evidence.submitted_limit(t, s, p, cs.get("name"), mem)
+                return "resources", "oom@" + limit, "OOMKilled at memory limit %s (container %s of pod %s; limit from %s)" % (
+                    limit, cs.get("name"), (p.get("metadata") or {}).get("name"), {"pod": "the pod", "sizing_applied": "the applied sizing record",
+                                                                                   "manifest": "the manifest file"}[where])
             if wait.get("reason") in ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError",
                                       "CreateContainerError"):
                 return "infra", "waiting:%s" % wait["reason"], "%s: %s" % (wait["reason"], (wait.get("message") or "")[:200])
             if term and term.get("exitCode") is not None and (code is None or code == 0):
                 code = term.get("exitCode")                   # a non-zero exit (init or main container) wins over a zero one
+                code_limit = _m_pod_evidence.submitted_limit(t, s, p, cs.get("name"), mem)[0]
     if freason == "DeadlineExceeded":
         dl = (j.get("spec") or {}).get("activeDeadlineSeconds") or 0
         js, ps0 = _m_state.parse_ts(j.get("status", {}).get("startTime")), s.get("pod_started")
@@ -78,12 +135,21 @@ def classify(t, s, logtxt):
     if code is None and not err and "Traceback" not in (logtxt or ""):
         # General rule, no list of Kubernetes reasons: our container never reported an exit and printed no traceback, so our code
         # did not fail. Node loss, NotReady/taint evictions, preemption, drains and deleted pods all land here. Retry the stage.
-        return "infra", _m_state.LOST_SIG, "pod ended without an exit code or traceback from our container (node loss, eviction, " \
-            "preemption or deletion)%s" % ("; Job condition %s" % freason if freason else "")
+        # The pod's events come first: a node fault they show (admission failure, taint eviction, NotReady, GPU lost) names the node.
+        # The recorded evidence says which otherwise: node lost (the pod vanished, or its node is NotReady) or unknown.
+        hit = next(((n, r["fault"]) for n, r in captured.items() if r.get("fault")), None)
+        if hit:
+            name, fault = hit
+            node = fault.get("node") or captured[name].get("node") or "?"
+            return "infra", _m_state.NODE_FAULT_SIG + node, "node fault: %s on node %s (%s fault; pod %s): %s%s" % (
+                "+".join(fault.get("reasons") or [fault.get("reason")]), node, fault.get("kind"), name, fault.get("message") or "",
+                "; Job condition %s" % freason if freason else "")
+        return "infra", _m_state.LOST_SIG, "%s%s" % (lost_cause(pods, vanished), "; Job condition %s" % freason if freason else "")
     if code == 137:
-        return "resources", "137@" + mem, "exit 137 (OOM or eviction) at memory %s" % mem
-    if (err or last) and _m_state.TRANSIENT_RE.search(err or last):
-        return "infra", "transient:" + _m_state.norm_sig(err or last), "transient error: %s" % (err or last)[:200]
+        return "resources", "137@" + code_limit, "exit 137 (OOM or eviction) at memory %s" % code_limit
+    transient = (err or last) if (err or last) and _m_state.TRANSIENT_RE.search(err or last) else transient_cause(lines)
+    if transient:
+        return "infra", "transient:" + _m_state.norm_sig(transient), "transient error: %s" % transient[:200]
     if err or "Traceback" in (logtxt or ""):
         return "code", "code:" + _m_state.norm_sig(err or last), "%s (exit %s)" % ((err or last)[:250], code)
     return "unknown", "exit%s:%s" % (code, _m_state.norm_sig(last)), "exit %s, last log line: %s%s" % (
@@ -95,7 +161,7 @@ def classify(t, s, logtxt):
 def s3_gate(s):
     """URIs in the stage's `after_s3` that do not (yet) exist. An unreadable answer counts as missing: the stage just waits."""
     from .. import s3 as _m_s3  # Local import breaks orchestration cycle; patches stay on the defining module.
-    return [u for u in s.get("after_s3", []) if _m_s3.s3_exists(u, {}) is not True]
+    return [u for u in s.get("after_s3", []) if _m_s3.s3_exists(u, {}, wait_only=True) is not True]
 
 
 def note_waiting(n, sid, missing):
@@ -127,6 +193,12 @@ def advance_task(n, jobs, a):
     from .. import util as _m_util  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .. import wake as _m_wake  # Local import breaks orchestration cycle; patches stay on the defining module.
     from ..task import registry as _m_task_registry  # Local import breaks orchestration cycle; patches stay on the defining module.
+    if not a.dry_run:
+        try:
+            from .. import sizing as _m_sizing
+            _m_sizing.correct_stale_oom_limits(n)                         # an oom@ limit larger than the pod ran with is lowered to the true one
+        except Exception as exc:                                          # a correction never stops the pass
+            _m_state.log("task %s: OOM limit correction failed: %s: %s" % (n, type(exc).__name__, str(exc)[:160]))
     if _m_ladder.terminal_task(n):
         return
     t = _m_state.task_load(n)
@@ -171,10 +243,26 @@ def advance_task(n, jobs, a):
         return
     _m_util.process_util_event(n, a)
     t = _m_state.task_load(n)
+    if t["status"] in _m_state.TASK_HELD:
+        return
+    _m_ladder.check_record_oom(n, a)                                               # a second OOM on the record: hold it, wake the coordinator once
+    t = _m_state.task_load(n)
+    if t["status"] in _m_state.TASK_HELD:
+        return
     if t.get("failure"):
         if not _m_tier0.tier0_fix(n, a):                                           # fixed rules first (no model); the agents only when none applies
             _m_ladder.handle_failure(n, a)
-        return
+        from .. import sizing as _m_sizing
+        t = _m_state.task_load(n)
+        # An OOM on a record-sized stage (record not held) concerns that stage only: its siblings keep submitting while it is handled.
+        if t["status"] in _m_state.TASK_HELD or not _m_sizing.stage_local_oom(t):
+            return
+    try:
+        from .. import sizing as _m_sizing
+        _m_sizing.auto_records(n)                                               # a finished measuring Job writes and judges its record
+    except Exception as exc:                                                    # never let the record step stop the pass
+        _m_state.log("task %s: automatic sizing record failed: %s: %s" % (n, type(exc).__name__, str(exc)[:160]))
+    t = _m_state.task_load(n)
     for s in t["stages"]:
         if s["state"] == "pending" and all(_m_state.tstage(t, x)["state"] == "done" for x in s["after"]):
             if a.dry_run:
@@ -197,6 +285,26 @@ def advance_task(n, jobs, a):
                 _m_notify.digest("done", message, n)
                 continue
             ok, msg = _m_stage_jobs.do_submit(n, s["id"], "stage ready", "monitor")
+            from .. import code_shipping as _m_code_shipping
+            if not ok and msg.startswith(_m_code_shipping.RESHIP_WAIT):        # pins still empty between task add and reship: a wait, not a failure
+                if s.get("reship_wait") != msg:
+                    _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).update(reship_wait=msg))
+                    _m_notify.digest("waiting-reship", f"stage {s['id']}: {msg}", n)
+                continue
+            if not ok and msg.startswith(_m_stage_jobs.JOB_WAIT):               # a same-name Job stands in the way: the reason is recorded and shown
+                continue
+            if s.get("job_wait"):
+                _m_state.task_txn(n, lambda cur: [_m_state.tstage(cur, s["id"]).pop(k, None) for k in ("job_wait", "job_wait_since", "job_wait_woken")])
+            if s.get("reship_wait"):
+                _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).pop("reship_wait", None))
+            if not ok and msg.startswith("SIZING HOLD:"):
+                if s.get("sizing_hold") != msg:
+                    _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, s["id"]).update(sizing_hold=msg))
+                    _m_notify.digest("sizing-hold", f"stage {s['id']}: {msg}", n)
+                continue
+            if not ok and msg == _m_stage_jobs.GPU_REDESIGN_REQUIRED:
+                _m_ladder.to_coordinator(n, msg, deputy=False)
+                return
             if not ok and msg.startswith("GPU APPROVAL"):
                 _m_ladder.escalate(n, msg.split(". Report STOPPED")[0], a)
                 return
@@ -283,7 +391,11 @@ def process_tasks(a, st):
     _m_state.PASS["tasks"] = len(names)
     with _m_cluster.pass_snapshot():
         for n in names:
-            process_task(n, a)
+            t_task = time.monotonic()
+            try:
+                process_task(n, a)
+            finally:
+                _m_state.PASS_TASK_S[n] = time.monotonic() - t_task
     try:
         _m_ladder.check_coordinator_waits(a)
     except Exception as e:

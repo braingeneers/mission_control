@@ -44,8 +44,7 @@ def red_alert_text(cur, n, mine, unknown):
     from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     return ("NRP RED ALERT: NRP is refusing new pods on the account (namespace %s, since %s): %s. This needs action now, no exceptions. "
-            "Pods listed as task %s's: %s. Resize or delete your low pods now: request = ceil(NRP Thanos whole-life working-set peak x 1.5), "
-            "limit within 20%% of request (never size from a cgroup memory.peak / profile peak: it counts page cache); delete a pod that "
+            "Pods listed as task %s's: %s. Use a passing program-memory sizing record to resize a Job; delete a pod that "
             "cannot be resized (resubmits wait until NRP accepts again, then the monitor sends them). If a pod listed as yours is not yours, "
             "find the real owner (Job spec S3 paths, `nrp-monitor task list` and the task registries, the registering T3 thread) and hand it "
             "off with `t3 thread send`; \"not mine\" alone is not an acceptable answer. Pods with no known owning task: %s. Every task's "

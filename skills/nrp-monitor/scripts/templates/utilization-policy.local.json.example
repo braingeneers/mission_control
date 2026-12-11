@@ -1,5 +1,4 @@
 {
-  "max_concurrent_jobs": 40,
   "lab_floor": 0.4,
   "cpu_band": [0.2, 2.0],
   "memory_band": [0.2, 1.5],

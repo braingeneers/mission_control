@@ -3,7 +3,7 @@ import json
 import re
 from pathlib import Path
 
-from . import cluster as _m_cluster, config as _m_config, decisions as _m_decisions, notify as _m_notify, sizing as _m_sizing, state as _m_state
+from . import cluster as _m_cluster, config as _m_config, decisions as _m_decisions, notify as _m_notify, pod_evidence as _m_pod_evidence, sizing as _m_sizing, state as _m_state
 from .task import model as _m_task_model, registry as _m_task_registry
 
 
@@ -18,12 +18,13 @@ def vanished_nodes(t, s):
 
 def tier0_oom(t, s, f):
     """(manifest doc, reason, record) raising the OOMKilled container's memory to observed peak x1.3, or None to leave it to the agents."""
-    cname = None
-    for p in _m_cluster.job_pods(t["namespace"], s["job"]):
-        for cs in (p.get("status") or {}).get("containerStatuses") or []:
-            term = (cs.get("state") or {}).get("terminated") or (cs.get("lastState") or {}).get("terminated") or {}
-            if term.get("reason") == "OOMKilled":
-                cname = cs.get("name")
+    # The killed container and the limit it was SUBMITTED with come from the pods: live ones, and the recorded ones of pods that are gone.
+    live = _m_cluster.job_pods(t["namespace"], s["job"])
+    pods = live + _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {(p.get("metadata") or {}).get("name") for p in live})
+    victims = _m_pod_evidence.oom_victims(pods)
+    cname = victims[-1][1] if victims else None
+    killed_text = max((v[2] for v in victims if v[1] == cname and _m_sizing.mem_bytes(v[2])), key=_m_sizing.mem_bytes, default="")
+    killed = _m_sizing.mem_bytes(killed_text) or 0
     try:
         doc = _m_task_registry.manifest_doc(s["manifest"])
         cs_ = doc["spec"]["template"]["spec"]["containers"]
@@ -34,6 +35,13 @@ def tier0_oom(t, s, f):
         return None
     res = c.setdefault("resources", {})
     lim = _m_sizing.mem_bytes((res.get("limits") or {}).get("memory") or (res.get("requests") or {}).get("memory") or "")
+    applied = s.get("sizing_applied") or {}
+    tested = applied.get("resources", {}).get(c["name"], {})
+    if tested:
+        # Recorded sizes were applied to the submitted copy, not the source YAML.
+        lim = _m_sizing.mem_bytes(tested["limits"]["memory"])
+    if killed:
+        lim = killed                                           # the pod's own limit wins: it is what was killed
     true_peak = _m_sizing.container_memory_peak(t, s, c["name"], single=len(cs_) == 1)
     peak = _m_sizing.thanos_peak_mem(t["namespace"], s["job"], c["name"], s.get("submitted") or _m_state.now() - 3600)
     if peak is None:
@@ -50,10 +58,23 @@ def tier0_oom(t, s, f):
     new_b = _m_sizing.mem_bytes(new_text)
     old_req = _m_sizing.mem_bytes((res.get("requests") or {}).get("memory") or "") or lim
     req_b = new_b if old_req >= lim else min(new_b, max(old_req, new_b / (1 + tol)))        # limit stays within the shared tolerance of the request
+    if new_b > cap:
+        return None
+    if tested:
+        from . import sizing_health
+        ledger = _m_sizing.account_ledger(t["namespace"])
+        if sizing_health.breaker_active() or ledger is None or ledger["missing"]:
+            return None
+        equal = max(ledger["jobs"], ledger["pods"]) + 1 >= _m_sizing.EQUAL_RESOURCES_AT
+        req_b = new_b if equal else new_b / (1 + tol)
+        mean = applied.get("means", {}).get(c["name"])
+        if not _m_sizing.positive_number(mean) or mean < .2 * _m_sizing.mem_bytes(_m_sizing.mem_text(req_b)):
+            _m_state.log(f"{s['job']}: OOM raise would be spiky or RSS evidence is unavailable")
+            return None
     res.setdefault("limits", {})["memory"] = new_text
     res.setdefault("requests", {})["memory"] = _m_sizing.mem_text(req_b)
     return doc, "OOM at %s (observed peak %.1fGi) -> memory %s (base x%g, Tier 0 rule)" % (
-        _m_sizing.mem_text(lim), peak / 2 ** 30, new_text, new / base), {"rule": "oom", "memory": new_text}
+        killed_text if killed else _m_sizing.mem_text(lim), peak / 2 ** 30, new_text, new / base), {"rule": "oom", "memory": new_text}
 
 
 def node_fault_of(t, s, f):
@@ -108,7 +129,61 @@ def exclude_node(doc, node):
             e["values"] = list(e.get("values", [])) + [node]
 
 
+def doc_wants_gpu(doc):
+    """True when any container of the Job's pod template requests nvidia.com/gpu."""
+    try:
+        for c in doc["spec"]["template"]["spec"]["containers"]:
+            r = c.get("resources") or {}
+            if any(int(str((r.get(k) or {}).get("nvidia.com/gpu", 0)) or 0) > 0 for k in ("requests", "limits")):
+                return True
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return False
+
+
+def quarantine_fault(t, s, sig):
+    """Put the node of a `node-fault:<node>` failure on the account-wide quarantine (24 h, cap 10, one digest line when new), whatever
+    the task's mode: a watch-mode task goes to its owner, but its next resubmit and every other task's submits stay off the node.
+    Never raises."""
+    try:
+        node = str(sig).split(":", 1)[1]
+        if not node or node == "?":
+            return False
+        fault = _m_pod_evidence.stage_fault(t, s) or {}
+        return _m_cluster.record_bad_node(node, "%s: %s" % (fault.get("reason") or "node fault", fault.get("message") or ""),
+                                          "%s/%s/%s" % (t["name"], s["id"], s.get("submitted")), kind=fault.get("kind") or "node", task=t["name"])
+    except Exception as e:
+        _m_state.log("task %s: node quarantine not recorded: %s: %s" % (t.get("name"), type(e).__name__, str(e)[:150]))
+        return False
+
+
+def _tier0_node_fault(t, s, f):
+    """Rule for a failure classified `node-fault:<node>` from the pod's events: exclude that node in the stage's manifest copy (the account
+    quarantine holds it too), then do_submit deletes our own failed Job and resubmits. At most NODE_FAULT_RETRY_MAX of these per stage
+    (and NODE_EXCLUDE_MAX excluded nodes); the next one, a repeat on the same node, or a fault with no node named goes to the coordinator."""
+    node = str(f.get("sig")).split(":", 1)[1]
+    if not node or node == "?":
+        return None
+    fault = _m_pod_evidence.stage_fault(t, s) or {}
+    done = [x for x in t.get("tier0") or [] if x.get("stage") == s["id"] and x.get("rule") == "node"]
+    by_events = [x for x in done if x.get("source") == "events"]
+    quarantine_fault(t, s, f["sig"])
+    if len(by_events) >= _m_state.NODE_FAULT_RETRY_MAX or len(done) >= _m_state.NODE_EXCLUDE_MAX or any(x.get("node") == node for x in done):
+        return None
+    try:
+        doc = _m_task_registry.manifest_doc(s["manifest"])
+    except Exception:
+        return None
+    exclude_node(doc, node)
+    why = "%s%s" % (fault.get("reason") or "node fault", ": " + fault["message"][:80] if fault.get("message") else "")
+    return doc, "node fault on %s (%s) -> node excluded, failed Job replaced (Tier 0 rule, node-fault retry %d of %d)" % (
+        node, why, len(by_events) + 1, _m_state.NODE_FAULT_RETRY_MAX), {
+        "rule": "node", "node": node, "source": "events", "kind": fault.get("kind") or "node"}
+
+
 def tier0_node(t, s, f):
+    if str((f or {}).get("sig") or "").startswith(_m_state.NODE_FAULT_SIG):
+        return _tier0_node_fault(t, s, f)
     hit = node_fault_of(t, s, f)
     if not hit:
         return None
@@ -119,9 +194,11 @@ def tier0_node(t, s, f):
         return None
     try:
         doc = _m_task_registry.manifest_doc(s["manifest"])
-        # The shared expiring list is applied by do_submit, not persisted here.
     except Exception:
         return None
+    # The failed stage itself always avoids its faulted node (a GPU-kind quarantine entry is skipped by CPU stages in do_submit, so the
+    # stage's own copy carries it); the shared expiring list is applied by do_submit as well.
+    exclude_node(doc, node)
     return doc, "known node fault on %s (%s) -> node excluded, resubmitted (Tier 0 rule)" % (node, why[:60]), {"rule": "node", "node": node}
 
 

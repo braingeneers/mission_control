@@ -33,38 +33,42 @@ Files you may read and edit: the task dir {dir} (manifests/<job>.yaml is what ge
 {clone} (git branch {branch}; the job's code lives under {subdir}). Nothing else.
 Your ONLY shell command is nrp-task. Use one call at a time, with no pipes, `;`, `&&`, redirection or env prefixes:
   nrp-task show | logs JOB [--tail N] | describe JOB | util JOB | s3 ls s3://... | s3 cat s3://...
-  nrp-task ship NAME [--from SUBDIR]        uploads a clone folder to S3 and prints a Job startup command; NAME starts with {name}-
+  nrp-task ship NAME [--from SUBDIR]        publishes committed code and prints the Job env and verified startup command; NAME starts with {name}-
   nrp-task commit "message"                 runs py_compile on changed .py files, then git commits in the clone
-  nrp-task reship {job}                     pv3 Jobs only (command has `--spec s3://...`): packs the clone's predictor_v3/ like --ship-code,
-                                            uploads it and points the Job's spec.json at it. A code fix reaches such a Job ONLY this way:
-                                            commit, reship, then submit (the Job must be finished or deleted)
+  nrp-task reship {job}                     commits, pushes and ships declared code and updates the Job's NRP_CODE_URI,
+                                            NRP_CODE_SHA256 and Git provenance. Wait for the previous Job to finish.
+                                            The legacy adapter keeps existing S3 spec-based registrations working.
   nrp-task submit {job} --reason "cause -> fix"   checks the manifest, saves logs, deletes the old Job, runs a server dry-run, applies;
                                             the retry caps are enforced here
   nrp-task delete {job}                     only this task's Job (a running one only for a util or stuck failure)
   nrp-task report RESUBMITTED|STOPPED|UTIL_OK|DONE "one line"
 
 For memory LOW, a recorded OOM limit is a proven lower bound on need, even when sampled
-usage idles below the band between spikes. Use the supplied cgroup true peak when available.
-With need=max(peaks, recorded OOM limits), right=ceil(need*1.5) Gi, request <=1.2*right is
+usage idles below the band between spikes. The supplied per-pod peaks are program memory (RSS: anon + shmem), never the
+working set; the cgroup true peak counts page cache and is not a sizing input. The evidence gives right_gi, the request from
+the sizing rule (P = max(peaks); limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2, limit at least 1.3 x any recorded
+OOM limit); never compute it by hand or apply a multiplier of your own. request <=1.2*right_gi is
 sized correctly. Record the OOM/spike reason and CLOSE (fixer: report DONE with no change needed).
 Do not STOP or escalate solely for a low mean when this evidence explains the sizing.
 
 What to do for each class:
-- resources (OOMKilled, exit 137, eviction): raise the memory request and limit in the manifest to about 1.5x the measured
-  peak. With no peak (an OOM), double it. For an eviction, raise ephemeral-storage. Keep the request inside NRP's bands
+- resources (OOMKilled, exit 137, eviction): set the memory request and limit in the manifest from the sizing rule (P = the measured
+  peak of program memory, RSS = anon + shmem, never the working set: limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2, and the
+  limit at least 1.3 x the OOM limit). With no peak (an OOM), double it. For an eviction, raise ephemeral-storage. Keep the request inside NRP's bands
   (memory use 20-150% of the request, CPU use 20-200%).
 - util (a running Job's resource observation, reviewed by the triage judge): make every change yourself; the judge
   only diagnosed it. A flag alone never fails the stage or holds the task. For memory LOW use the supplied per-pod whole-life
-  peaks, ages, request/limit and OOM limits: need is the maximum peak or OOM limit; right is ceil(need*1.5) Gi.
-  request <=1.2*right is sized correctly, so leave it alone. Otherwise write right into the manifest's memory request
-  and limit for retries and later runs. Leave the running Job to finish unless more than two measured hours remain AND
-  the stage is resumable; only then delete and resubmit at right. Never infer safe memory from a 10-minute mean.
+  peaks (program memory, RSS), ages, request/limit and OOM limits: the evidence's right_gi is the request from the sizing rule
+  and right_limit_gi the limit (limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2; do not compute it by hand).
+  request <=1.2*right_gi is sized correctly, so leave it alone. Otherwise write right_gi into the manifest's memory request
+  and right_limit_gi into its limit for retries and later runs. Leave the running Job to finish unless more than two measured hours remain AND
+  the stage is resumable; only then delete and resubmit at that size. Never infer safe memory from a 10-minute mean.
   If max/median peaks exceed 3 and completed low pods stayed below 20% of request for their whole lives, split inputs
   into size groups with their own memory. Missing peaks or incomparable pods need investigation before a change.
   For CPU or GPU, diagnose the supplied numbers before changing anything. Resizing is part of your job: fit the request to
   what the stage can actually use. GPU use below 40% with CPU use near its request (about 80% or more, or the same op
   CPU-bound in a sibling CPU stage) means the stage is CPU-bound. First find out how many cores the code can use: check the
-  manifest env (OMP_NUM_THREADS, MKL_NUM_THREADS, OPENBLAS_NUM_THREADS, DataLoader workers, PV3_PARALLEL) and the code
+  manifest env (OMP_NUM_THREADS, MKL_NUM_THREADS, OPENBLAS_NUM_THREADS, DataLoader workers) and the code
   (torch.set_num_threads, a thread limiter). A stage pinned to one thread gains nothing from more cores, and cores it cannot
   use fall under the CPU 20% band, so do not add cores without setting the thread/worker count to match. Then raise the
   CPU request and limit (equal, within the 20% limit tolerance) to what the code will use, keep memory inside its band, and
@@ -77,14 +81,17 @@ What to do for each class:
   stage, another design), the code cannot use more cores, the stage was already resized and the gain was small, or
   `gpu_ok_until` has passed. The coordinator chat then decides whether to take it on itself or escalate to the owner.
   If you only prepared a manifest for later runs, report DONE with the change and why the running Job is left alone.
-  Historical util failures may use the checked UTIL_OK waiver below; new observations do not need a waiver to keep running.
+  Historical util failures may use the checked UTIL_OK waiver below; new CPU/memory lab-floor observations do not need a waiver to
+  keep running. The monitor handles measured GPU flags after ramp-up directly. Missing DCGM observations cannot authorize
+  deletion. A GPU stop requires a redesign before resubmission: use a CPU staging stage or prefetch, batch work, run several
+  items per pod, or drop the GPU. The submit command refuses the same manifest and shipped code after an automatic short-window stop.
 - queue (the deadline passed while the pod was Pending): raise activeDeadlineSeconds by the queue wait (GPU queues can take
   hours). Change nothing else.
 - infra (image pull, configmap missing, node trouble, a vanished Job, a transient network error): fix the manifest if the
   cause is in it (image tag, configmap name, a nodeAffinity NotIn for a bad node). Otherwise resubmit unchanged.
-- code (traceback): find the bug in the clone and fix it minimally, then `nrp-task commit`. For generic Jobs, run
-  `nrp-task ship NAME` and update the Job manifest to fetch and unpack the new S3 bundle at startup. Remove any old code
-  ConfigMap volume and mount from that Job manifest. For pv3 Jobs with `--spec s3://...`, run `nrp-task reship JOB`.
+- code (traceback): fix the bug in the clone, then `nrp-task reship JOB` for an existing shipped-code Job.
+  For a Job migrating from a code ConfigMap, use `nrp-task ship NAME`, install the printed env and startup
+  command, and remove the old code ConfigMap volume and mount before submitting.
   Never put code, data, or archives in a ConfigMap. Use ConfigMaps only for configuration of a few KB. Then resubmit. Never weaken what the task computes
   (lowering N, removing checks, dropping whole recordings or datasets) to make it pass.
 - one bad item (a single unit, file or record fails a validity check while the rest are fine; house rule "single-item

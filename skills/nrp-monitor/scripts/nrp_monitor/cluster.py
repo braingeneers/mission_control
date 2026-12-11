@@ -35,17 +35,53 @@ def _cached(key, read):
     return SNAPSHOT[key]
 
 
-def kubectl(*args, timeout=120):
+def kubectl(*args, timeout=120, **kwargs):
     """The only way the monitor runs kubectl. A call that changes a namespace drops that namespace from the pass snapshot."""
     if SNAPSHOT and args[:1] == ("-n",) and len(args) > 2 and args[2] in MUTATING:
         for key in [k for k in SNAPSHOT if k[1] == args[1]]:
             del SNAPSHOT[key]
-    return subprocess.run(["kubectl", *args], capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(["kubectl", "--context", _m_state.KUBE_CONTEXT, *args], capture_output=True, text=True, timeout=timeout, **kwargs)
+
+
+def delete_owned_job(ns, name, *, wait=False):
+    """Delete only the authenticated owner's exact Job instance."""
+    def refusal(reason):
+        return subprocess.CompletedProcess([], 1, "", "refused to delete Job %s: %s" % (name, reason))
+
+    identity = _m_state.nrp_identity()
+    if not identity:
+        return refusal("configure nrp_username and, if different, nrp_user_annotation in config.json")
+    result = kubectl("-n", ns, "get", "job", name, "-o", "json", "--ignore-not-found")
+    if result.returncode or not result.stdout.strip():
+        return result
+    try:
+        metadata = json.loads(result.stdout)["metadata"]
+        uid = metadata["uid"]
+        owner = (metadata.get("annotations") or {}).get("nrp.ai/username")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return refusal("could not verify ownership and UID")
+    if owner != identity or not isinstance(uid, str) or not uid:
+        return refusal("nrp.ai/username does not match the configured NRP identity, or the Job has no UID")
+    # The UID precondition prevents deletion of a replacement created after the read.
+    path = "/apis/batch/v1/namespaces/%s/jobs/%s" % tuple(urllib.parse.quote(x, safe="") for x in (ns, name))
+    options = {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid},
+               "propagationPolicy": "Foreground" if wait else "Background"}
+    result = kubectl("-n", ns, "delete", "--raw", path, "-f", "-", input=json.dumps(options))
+    if wait and not result.returncode:
+        return kubectl("-n", ns, "wait", "--for=delete", "job/" + name, "--timeout=180s", timeout=240)
+    return result
+
+
+def owner_label(metadata):
+    """Display attribution for jobs with either generation of owner label."""
+    labels = metadata.get("labels") or {}
+    return labels.get(_m_state.OWNER_LABEL_KEY) or labels.get("pv3/user") or ""
 
 
 def my_pods():
     """{name: owner_job_or_None} for the owner's pods that are Running, Pending or Failed (by annotation)."""
-    if not _m_state.USER_ANN:
+    identity = _m_state.nrp_identity()
+    if not identity:
         raise RuntimeError("nrp_user_annotation is not set (config.json or NRP_MONITOR_USER_ANNOTATION): cannot tell which pods are yours")
     r = kubectl("-n", _m_state.NS, "get", "pods", "-o", "json")
     if r.returncode:
@@ -53,7 +89,7 @@ def my_pods():
     out = {}
     for p in json.loads(r.stdout)["items"]:
         m = p["metadata"]
-        if m.get("annotations", {}).get("nrp.ai/username") != _m_state.USER_ANN or m.get("deletionTimestamp"):
+        if m.get("annotations", {}).get("nrp.ai/username") != identity or m.get("deletionTimestamp"):
             continue
         if p["status"].get("phase") not in ("Running", "Pending", "Failed"):
             continue
@@ -70,20 +106,33 @@ def jobs_in(ns):
 def job_state(name, ns):
     """'ok' | 'FAILED' | 'running' | 'pending' | 'missing' | 'error'"""
     r = kubectl("-n", ns, "get", "job", name, "-o", "jsonpath={.status.succeeded}/{.status.failed}/{.status.active}/{.spec.completions}"
-                "/{.status.conditions[?(@.type==\"Complete\")].status}")
+                "/{.status.conditions[?(@.type==\"Complete\")].status}/{.status.conditions[?(@.type==\"Failed\")].status}")
     if r.returncode:
         return "missing" if "NotFound" in r.stderr else "error"
-    ok, fail, act, comp, done = (r.stdout.split("/") + ["", "", "", "", ""])[:5]
+    ok, fail, act, comp, done, failed_cond = (r.stdout.split("/") + ["", "", "", "", "", ""])[:6]
     if job_complete(int(ok) if ok.isdigit() else 0, int(comp) if comp.isdigit() else None, bool(act), done == "True"):
         return "ok"
-    if fail.isdigit() and int(fail) >= 1 and not act:
+    if not act and (failed_cond == "True" or (fail.isdigit() and int(fail) >= 1)):   # a Failed condition ends the Job even with no failed pod counted
         return "FAILED"
     return "running" if act else "pending"
 
 
+def job_object(name, ns):
+    """(Job as a dict, "") when it exists; (None, "") when it is gone; (None, error text) when kubectl could not tell."""
+    r = kubectl("-n", ns, "get", "job", name, "-o", "json", "--ignore-not-found")
+    if r.returncode:
+        return (None, "") if "NotFound" in r.stderr else (None, r.stderr.strip()[:150] or "kubectl failed")
+    if not r.stdout.strip():
+        return None, ""
+    try:
+        return json.loads(r.stdout), ""
+    except ValueError:
+        return None, "unreadable kubectl output"
+
+
 def job_complete(succeeded, completions, active, complete_cond):
     """A Job is finished successfully only when ALL its completions succeeded. `status.succeeded >= 1` is NOT that: an Indexed Job
-    (pv3 --parallel N, completions=N) has succeeded >= 1 as soon as its first shard exits, while the other shards still run; treating
+    (completions=N) has succeeded >= 1 as soon as its first shard exits, while the other shards still run; treating
     that as success made the monitor check a root marker too early and delete the Job's pods (finch-feature-followup, 2026-11-06).
     Complete=True is authoritative; else succeeded >= spec.completions; completions unset (work-queue Job) = one success and no pod active."""
     if complete_cond:
@@ -112,8 +161,8 @@ def fetch_jobs(ns):
     for j in json.loads(r.stdout).get("items", []):
         m = j["metadata"]
         out[m["name"]] = {"state": classify_job(j), "start": _m_state.parse_ts(j.get("status", {}).get("startTime")),
-                          "deadline": (j.get("spec") or {}).get("activeDeadlineSeconds"),
-                          "ours": m.get("annotations", {}).get("nrp.ai/username") == _m_state.USER_ANN}
+                          "deadline": (j.get("spec") or {}).get("activeDeadlineSeconds"), "succeeded": j.get("status", {}).get("succeeded"),
+                          "ours": m.get("annotations", {}).get("nrp.ai/username") == (_m_state.USER_ANN or _m_state.OWNER.get("nrp_username"))}
     return out
 
 
@@ -170,11 +219,24 @@ def apply_manifest(ns, path):
         return _m_task_registry.manifest_error(path, e)
     if problems:
         return "; ".join(problems)
+    from . import code_shipping
+    try:
+        empty = code_shipping.unshipped_pins(_m_task_registry.manifest_doc(path))
+    except Exception:                                               # not a readable Job: kubectl rejects it below, it cannot carry pins
+        empty = []
+    if empty:                                                       # last line of defence: the bytes about to be created, checked right here
+        return "%s %s: the manifest's %s %s not filled; nothing was created" % (
+            code_shipping.RESHIP_WAIT, code_shipping.HOLD_REASON, ", ".join(empty), "is" if len(empty) == 1 else "are")
     for extra in (["--dry-run=server"], []):
-        r = kubectl("-n", ns, "apply", *extra, "-f", path, timeout=180)
+        r = kubectl("-n", ns, "create", *extra, "-f", path, timeout=180)
         if r.returncode:
             msg = (r.stderr.strip() or r.stdout.strip())[:400]
             if _m_state.BLOCK_RE.search(msg):
+                from . import sizing_health
+                try:
+                    sizing_health.on_refusal(ns, msg)
+                except Exception as exc:        # accounting must never keep the RED ALERT from being entered
+                    _m_state.log(f"refusal accounting failed: {exc}")
                 _m_state.LAST_BLOCK["msg"] = msg
                 _m_red_alert.red_alert_enter(ns, msg, "submit refused")
                 return "blocked"
@@ -224,13 +286,13 @@ def namespace_offenders(ns):
         for pct, gi in _m_state.GPU_USE_RE.findall(line):
             usage["gpu"] = {"pct": int(pct), "request": pod_gpu_request(p)}
         out.append({"pod": m.group(2), "owner": "%s/%s" % (ref.get("kind"), ref.get("name")) if ref else "", "username": user,
-                    "service_account": p.get("spec", {}).get("serviceAccountName") or "", "ours": bool(_m_state.USER_ANN) and user == _m_state.USER_ANN,
+                    "owner_label": owner_label(meta), "service_account": p.get("spec", {}).get("serviceAccountName") or "", "ours": bool(_m_state.USER_ANN) and user == _m_state.USER_ANN,
                     "usage": usage, "line": line.strip()[:300]})
     return sorted(out, key=lambda o: o["pod"])
 
 
 def offender_text(o):
-    who = ", ".join(x for x in (o["owner"], ("user " + o["username"]) if o["username"] else "", ("service account " + o["service_account"])
+    who = ", ".join(x for x in (o["owner"], ("user " + o["username"]) if o["username"] else (o.get("owner_label") or ""), ("service account " + o["service_account"])
                                 if o["service_account"] and not o["username"] else "") if x) or "owner unknown"
     use = "; ".join("%s %s" % (k, ("%g/%g (%d%%)" % (v["use"], v["request"], v["pct"])) if "use" in v else
                                ("%d%% of %d GPU" % (v["pct"], v["request"]))) for k, v in o["usage"].items())
@@ -335,24 +397,48 @@ def thanos_query(expr):
         return []
 
 
-def bad_nodes():
+def bad_nodes(gpu=None):
+    """The live account-wide quarantine (bad-nodes.json). `gpu=False` (a CPU-only stage) leaves out entries of kind "gpu": a GPU-lost
+    fault says nothing about CPU pods. An entry without a kind (written before kinds existed) applies to every stage."""
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
-    return {n: r for n, r in _m_notify.read_json(_m_state.STATE / "bad-nodes.json", {}).items() if r.get("expires", 0) > _m_state.now()}
+    rows = {n: r for n, r in _m_notify.read_json(_m_state.STATE / "bad-nodes.json", {}).items() if r.get("expires", 0) > _m_state.now()}
+    return {n: r for n, r in rows.items() if r.get("kind") != "gpu"} if gpu is False else rows
 
 
-def record_bad_node(node, why, fault=None):
+def record_bad_node(node, why, fault=None, kind=None, task=None):
+    """Quarantine `node` for BAD_NODE_TTL_S after its last fault. `kind` is "gpu" (GPU lost / Xid / device plugin: CPU stages skip it) or
+    "node" (NotReady, taint eviction, sandbox failures: every stage); default from the text. At most BAD_NODES_MAX live entries (the
+    oldest fault is dropped for a new node). A new entry writes one digest line. True when the node was not quarantined before."""
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
+    kind = kind if kind in ("gpu", "node") else ("gpu" if _m_state.GPU_FAULT_RE.search(why or "") else "node")
+    now = _m_state.now()
     with _m_state.state_lock():
         nodes = _m_notify.read_json(_m_state.STATE / "bad-nodes.json", {})
         if fault and (nodes.get(node) or {}).get("fault") == fault:
-            return
-        nodes[node] = {"last_fault": _m_state.now(), "expires": _m_state.now() + 86400, "reason": why[:200], "fault": fault}
+            return False
+        old = nodes.get(node) or {}
+        new = old.get("expires", 0) <= now
+        if not new and old.get("kind") != kind:
+            kind = "node"                                   # a node-level fault covers every stage; a GPU fault never narrows it
+        nodes[node] = {"last_fault": now, "expires": now + _m_state.BAD_NODE_TTL_S, "reason": why[:200], "fault": fault, "kind": kind}
+        live = sorted((n for n, r in nodes.items() if r.get("expires", 0) > now and n != node), key=lambda n: nodes[n].get("last_fault", 0))
+        dropped = live[:max(0, len(live) + 1 - _m_state.BAD_NODES_MAX)]
+        for n in dropped:
+            nodes.pop(n, None)                              # expired entries stay: they stop a stale fault from refreshing its node
         _m_notify.write_json(_m_state.STATE / "bad-nodes.json", nodes)
+    if new:
+        _m_notify.digest("node-quarantine", "quarantined node %s for %dh after a %s fault (%s): every task's submit and resubmit now excludes it%s%s" % (
+            node, _m_state.BAD_NODE_TTL_S // 3600, kind, " ".join((why or "").split())[:160],
+            "" if kind == "node" else " (GPU stages only; CPU stages ignore GPU faults)",
+            "; list is capped at %d, dropped the oldest entry %s" % (_m_state.BAD_NODES_MAX, ", ".join(dropped)) if dropped else ""),
+            (fault or "-").split("/")[0] if task is None else task)
+    return new
 
 
 def bad_node_lines():
-    return ["excluded node %s until %s (last fault %s)" % (n, _m_state.iso_at(r["expires"]), _m_state.iso_at(r["last_fault"]))
-            for n, r in sorted(bad_nodes().items())]
+    return ["excluded node %s until %s (last fault %s; %s fault%s)" % (
+            n, _m_state.iso_at(r["expires"]), _m_state.iso_at(r["last_fault"]), r.get("kind") or "node",
+            ", CPU stages exempt" if r.get("kind") == "gpu" else "") for n, r in sorted(bad_nodes().items())]
 
 
 def job_pods(ns, job):

@@ -38,6 +38,8 @@ class Cluster:
 
     def run(self, cmd, **kw):
         assert cmd[0] == 'nrp-util-check', cmd
+        if '--sizing-ledger' in cmd:        # the submit path's ledger read is not an offender probe
+            return SimpleNamespace(returncode=2, stdout='', stderr='ledger unavailable')
         self.util_calls.append(cmd)
         if self.fail_util:
             return SimpleNamespace(returncode=2, stdout='ERROR thanos down', stderr='')

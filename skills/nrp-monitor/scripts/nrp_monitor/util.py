@@ -1,6 +1,7 @@
 """NRP monitor util (mechanical extraction; R3a)."""
 import json
 import re
+import subprocess
 from . import sizing as _m_sizing
 from datetime import datetime, timezone
 
@@ -136,23 +137,115 @@ def util_waive(n, f, claim, a):
     return True, ""
 
 
+def gpu_flag_action(n, sid, pod, line):
+    """Handle a measured GPU flag. Return False for observations without a usable measurement."""
+    from . import cluster as _m_cluster
+    from . import config as _m_config
+    from . import ladder as _m_ladder
+    from . import notify as _m_notify
+    from . import stage_jobs as _m_stage_jobs
+    from . import state as _m_state
+    from . import wake as _m_wake
+    from .task import registry as _m_registry
+
+    readings = re.findall(r"\bgpu (\d+(?:\.\d+)?)% \(gpu [^,]+, ([^)]*)\)", line)
+    if not readings or "no DCGM series" in line:
+        return False
+    pct, model = min(readings, key=lambda item: float(item[0]))
+    if float(pct) >= 100 * _m_config.gpu_floor():                       # only NRP's own floor authorizes a stop; a stricter lab floor goes to review
+        return False
+    t = _m_state.task_load(n)
+    stage = _m_state.tstage(t, sid)
+    if stage["state"] != "running":
+        return True
+    age_match = _m_state.AGE_RE.search(line)
+    age = int(age_match.group(1)) * 60 if age_match else _m_sizing.job_pod_ages(t, stage).get(pod)
+    ramp_up = 60 * _m_config.gpu_ramp_up_minutes()
+    if age is None or age < ramp_up:
+        def log_wait(cur):
+            seen = _m_state.tstage(cur, sid).setdefault("gpu_ramp_up_logged", [])
+            if pod not in seen:
+                seen.append(pod)
+                age_text = "unknown age" if age is None else "%gm old" % (age / 60)
+                _m_state.tev(cur, "GPU ramp-up wait for %s (%s, %gm required): %s" % (pod, age_text, ramp_up / 60, line))
+        _m_state.task_txn(n, log_wait)
+        return True
+
+    cpu = next((value + "%" for key, _, _, value, _ in _m_state.FLAG_RES.findall(line) if key == "cpu"), "unreported")
+    evidence = "pod %s at %gm: GPU %s%% (%s), CPU %s" % (pod, age / 60, pct, model, cpu)
+    logs = None
+    try:
+        saved = _m_stage_jobs.save_task_logs(t, stage, "NRP GPU safety stop: " + evidence)
+        logs = saved[0] if saved else None
+    except OSError as exc:
+        _m_state.log("GPU safety stop %s: could not save diagnostics: %s" % (pod, exc))
+    try:
+        result = _m_cluster.delete_owned_job(t["namespace"], stage["job"])
+        error = result.stderr.strip() if result.returncode and "NotFound" not in result.stderr else ""
+        if result.returncode and not result.stderr.strip():
+            error = "delete exited %s" % result.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        error = str(exc)
+    detail = ("NRP GPU safety stop for Job %s: %s. Redesign with a CPU staging stage or prefetch, batching, "
+              "several items per pod, or drop the GPU." % (stage["job"], evidence))
+    if error:
+        detail = "GPU safety stop DELETE FAILED (%s); stop Job now. " % error[:120] + detail
+    else:
+        fingerprint = stage.get("submitted_job_fingerprint")
+        if not fingerprint:
+            try:
+                fingerprint = _m_stage_jobs.job_fingerprint(_m_registry.manifest_doc(stage["manifest"]))
+            except Exception as exc:  # The Job is already gone; record the stop even when its manifest is unreadable.
+                _m_state.log("GPU safety stop %s: could not fingerprint manifest: %s" % (pod, exc))
+                fingerprint = None
+        _m_ladder.task_fail(n, sid, "util", "util:gpu", detail, logs, extra={"rule": "gpu", "pod": pod})
+
+    newly_notified = False
+
+    def record(cur):
+        nonlocal newly_notified
+        s = _m_state.tstage(cur, sid)
+        if not error:
+            s.update(state="failed", util_deleted=detail, gpu_stopped_fingerprint=fingerprint)
+            if (cur.get("util_event") or {}).get("stage") == sid:
+                cur.pop("util_event")
+        if s.get("gpu_stop_notified"):
+            return False if error else None
+        s["gpu_stop_notified"] = newly_notified = True
+        _m_state.tev(cur, detail)
+        cur.setdefault("util", []).append("%s [gpu] %s" % (_m_state.iso(), line))
+        del cur["util"][:-10]
+        if cur["status"] in _m_state.TASK_HELD:
+            _m_wake.queue_task_webhook(cur, "gpu_stop", summary=detail)
+    _m_state.task_txn(n, record)
+    if newly_notified:
+        _m_ladder.to_coordinator(n, detail, deputy=False)
+        _m_notify.digest("util-stop", detail, n)
+    return True
+
+
 def task_pod_flag(st, n, sid, pod, kind, line):
-    """Utilization is a judge event, never a stage failure. STUCK remains an infrastructure failure."""
+    """Route measured GPU and NRP band flags to safety rules, and other util flags to review."""
     from . import ladder as _m_ladder  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     if kind == "STUCK":
         _m_ladder.task_fail(n, sid, "infra", "stuck:" + _m_state.norm_sig(line.split(" ", 2)[-1])[:60], "pod %s STUCK: %s" % (pod, line[:200]))
         return
     rule = flag_rule(line)
+    if rule == "lab":
+        current_task = _m_state.task_load(n)
+        shadow_utilization(current_task, _m_state.tstage(current_task, sid), pod, line, "legacy utilization review")
     if rule == "lab" and active_waiver(_m_state.task_load(n), sid):               # the owner-side lab floor only, and the fix agent showed the Job is healthy
         st["strikes"].pop(pod, None)
         return
     t = _m_state.task_load(n)
     stage = _m_state.tstage(t, sid)
+    if rule == "gpu" and gpu_flag_action(n, sid, pod, line):
+        return
     if rule == "nrp":
         utilization_band_action(n, sid, pod, line)
         return
-    evidence = _m_sizing.memory_low_evidence(t, stage, pod, working_set_only=rule == "nrp") if kind == "LOW" and any(k == "mem" and int(pct) < 20 for k, use, req, pct, mx in _m_state.FLAG_RES.findall(line)) else None
+    evidence = _m_sizing.memory_low_evidence(t, stage, pod) if kind == "LOW" and any(k == "mem" and int(pct) < 20 for k, use, req, pct, mx in _m_state.FLAG_RES.findall(line)) else None
     if evidence and evidence["ramp_up"]:
         return
     if stage["state"] != "running":
@@ -166,8 +259,8 @@ def task_pod_flag(st, n, sid, pod, kind, line):
             t["util_event"] = event
             _m_state.tev(t, "utilization observation (stage keeps running): " + line)
             if evidence:
-                _m_state.tev(t, "memory request=%gGi limit=%gGi need=%gGi right=%dGi spread=%s: %s" % (
-                    evidence["request_gi"], evidence["limit_gi"], evidence["need_gi"], evidence["right_gi"],
+                _m_state.tev(t, "memory request=%gGi limit=%gGi need=%gGi right=%sGi spread=%s: %s" % (
+                    evidence["request_gi"], evidence["limit_gi"], evidence["need_gi"], "%.2f" % evidence["right_gi"] if evidence["right_gi"] is not None else "n/a",
                     evidence["spread"], evidence["suggested_verdict"]))
     _m_state.task_txn(n, record)
 
@@ -192,6 +285,9 @@ def process_util_event(n, a):
     if event.get("rule") == "nrp":                                        # below NRP's own floor: the review may not end in "no change"
         _m_state.task_txn(n, lambda cur: cur.pop("util_event", None))
         return utilization_band_action(n, event["stage"], event.get("pod", ""), event["detail"])
+    if event.get("rule") == "gpu" and gpu_flag_action(n, event["stage"], event.get("pod", ""), event["detail"]):
+        _m_state.task_txn(n, lambda cur: cur.pop("util_event", None))
+        return
     prompt = _m_ladder.triage_prompt(context) + "\nMemory evidence (GiB): " + numbers + "\n" + _m_state.MEMORY_RULE
     line, _ = _m_task_agents.run_task_agent(n, prompt, a, kind="triage")
     if _m_agents.is_unavailable(line):
@@ -227,8 +323,9 @@ def util_nrp_review(n, t, event, context, numbers, a):
     s = _m_state.tstage(cur, sid)
     acted = s.get("submitted") != before or s["state"] != "running" or (cur.get("failure") or {}).get("stage") == sid
     text = ("NRP task %s: Job %s is below NRP's 20%% utilization floor (an NRP violation: NRP refuses new pods on the whole account when "
-            "pods stay below it). %s Resize now: request = ceil(NRP Thanos whole-life working-set peak x 1.5), limit within 20%% of request "
-            "(never from a cgroup memory.peak / profile peak: it counts page cache); restart only if the stage resumes from saved progress, "
+            "pods stay below it). %s Resize now with the sizing rule: P = whole-life peak of program memory (RSS, anon + shmem), "
+            "limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2 (equal to the limit at 100 pods or more); never from the working set or a cgroup "
+            "memory.peak / profile peak (they count page cache); restart only if the stage resumes from saved progress, "
             "otherwise decide now whether to delete it. \"No change\" is not an allowed answer. Evidence (GiB): %s. Look: `nrp-monitor task show %s`."
             % (n, event["job"], event["detail"][:200], numbers[:900], n))
 
@@ -272,7 +369,37 @@ def check_orphans(a, st):
 
 
 
-def utilization_band_action(n, sid, pod, line):
+def _first_floor(t, s, cs, fleet, evidence):
+    """memory_floor for the first container: the largest memory its pods have shown (live peaks, stored per-pod peaks, memory.peak),
+    its OOM limits and the stage's recorded size."""
+    peaks = list((evidence.get("peaks_gi") or {}).values()) + list((s.get("memory_rss_peaks_gi") or {}).values())
+    return _m_sizing.memory_floor(t, s, cs[0]["name"], fleet, rss_peaks=peaks,
+                                  oom_gi=max(list(evidence.get("oom_limits_gi") or []) + [0]), single=len(cs) == 1)
+
+
+def large_input_hint(s):
+    """A stage that declares 5 GB or more of input per pod reads low while it downloads: say so on the stop."""
+    size = _m_sizing.declared_input_bytes(s)
+    if size is None or size < _m_sizing.LARGE_INPUT_BYTES:
+        return ""
+    return ("; declared input %.1f GB per pod: likely its low-memory download phase; raise --ramp-seconds, prestage Job or stream inputs "
+            "(spec C3)" % (size / 1e9))
+
+
+def canary_stop_plan(t, s, pod):
+    """(sizes, text) for a sizing canary flagged at the stop: its exempt-size restart when it fits, else the numbers. Never raises."""
+    from .task import registry as _m_task_registry
+    try:
+        doc = _m_task_registry.manifest_doc(s["manifest"])
+        cs = doc["spec"]["template"]["spec"]["containers"]
+        evidence = _m_sizing.memory_low_evidence(t, s, pod)
+        floors = {cs[0]["name"]: _first_floor(t, s, cs, _m_sizing.pod_count(doc), evidence)}
+        return _m_sizing.canary_exempt_plan(doc, floors)
+    except Exception as exc:
+        return None, "peak evidence unavailable (%s: %s); no restart was attempted" % (type(exc).__name__, str(exc)[:120])
+
+
+def utilization_band_action(n, sid, pod, line, scheduled=False):
     """An NRP band flag always has a bounded lifetime, even for watch-only tasks."""
     from . import stage_jobs as _m_stage_jobs
     from . import cluster as _m_cluster
@@ -291,6 +418,8 @@ def utilization_band_action(n, sid, pod, line):
         return
     runtime = s.get("measured_runtime_seconds")
     ramp_up = min(float(runtime) * .25, 900) if runtime else 600
+    if s.get("sizing_applied"):                                     # measured time-to-band from the sizing record (5-15 min)
+        ramp_up = _m_sizing.stage_ramp(s)
     m_age = _m_state.AGE_RE.search(line)          # nrp-util-check's own age first; the pod list only when the line has none
     if m_age:
         age = int(m_age.group(1)) * 60
@@ -301,7 +430,7 @@ def utilization_band_action(n, sid, pod, line):
             age = None
         if age is None:                           # unknown age never holds a band action back (it would wait forever)
             age = ramp_up
-    if age < ramp_up:
+    if not scheduled and age < ramp_up:
         def record_ramp_up(cur):
             stage = _m_state.tstage(cur, sid)
             seen = stage.setdefault("nrp_ramp_up_logged", [])
@@ -314,18 +443,42 @@ def utilization_band_action(n, sid, pod, line):
     first = s.get("nrp_flag_since", _m_state.now())
     _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).setdefault("nrp_flag_since", first))
     grace = float(_m_state.OWNER.get("nrp_violation_grace_minutes", 30)) * 60
+    if not scheduled:
+        _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).setdefault(
+            "nrp_stop_observation", {"deadline": first + grace, "pod": pod, "line": line}))
+
     try:
         count = sum(1 for o in _m_cluster.namespace_offenders(t["namespace"]) if o["ours"])
     except Exception:
         count = 0
-    stop = _m_state.now() - first >= grace or count >= int(_m_config.util_policy().get("account_block_after_violating_pods", 4)) - 1
+    stop = scheduled or _m_state.now() - first >= grace or count >= int(_m_config.util_policy().get("account_block_after_violating_pods", 4)) - 1
+    canary_note = ""
+    if stop and s.get("sizing_canary") and not s.get("coordinator_sized"):
+        # A canary is never shrunk below what it needed: it restarts at NRP's exempt size when its peak fits there, otherwise it is
+        # stopped as before and the coordinator gets the numbers and the way out (nothing restarts smaller).
+        exempt_sizes, canary_note = canary_stop_plan(t, s, pod)
+        if exempt_sizes:
+            ok, why = _m_stage_jobs.utilization_restart(n, sid, container_resources=exempt_sizes)
+            if ok:
+                _m_state.task_txn(n, lambda cur: _m_state.tev(
+                    cur, "sizing canary %s: NRP band stop replaced by a restart at exempt size (%s)" % (sid, canary_note)))
+                return
+            canary_note += "; the exempt-size restart failed: " + why
     if stop:
+        shadow_utilization(t, s, pod, line, "NRP safety stop")
         r = _m_stage_jobs.delete_stage_job(t, s, "NRP violation safety stop")
-        reason = "NRP band violation safety stop: " + line
+        hint = large_input_hint(s)
+        reason = "NRP band violation safety stop: " + line + hint
+        if canary_note:
+            reason += "; sizing canary: " + canary_note
+        if hint or canary_note:        # the stop event is cut at 300 characters: the numbers and the way out get their own line
+            _m_state.task_txn(n, lambda cur: _m_state.tev(cur, "stop note" + (" (sizing canary %s): %s" % (sid, canary_note) if canary_note else "") + hint))
         if r.returncode and "NotFound" not in r.stderr:
             reason += " DELETE FAILED: " + r.stderr[:150]
         else:
             _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).update(state="pending", util_deleted=True))
+            from . import sizing_health
+            sizing_health.event("stop", age_s=age, job=s.get("job"))
         if not s.get("nrp_stopped"):
             _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).update(nrp_stopped=True))
             _m_ladder.to_coordinator(n, reason, deputy=False)
@@ -335,35 +488,254 @@ def utilization_band_action(n, sid, pod, line):
         return
     doc = _m_task_registry.manifest_doc(s["manifest"])
     cs = doc["spec"]["template"]["spec"]["containers"]
-    evidence = _m_sizing.memory_low_evidence(t, s, pod, working_set_only=True)
-    peak_cpu = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], cs[0]["name"], s.get("submitted", first))
-    small = _m_config.util_policy().get("small_pod_exempt") or {"cpu": 1, "memory_bytes": 2000000000}
-    cpu = _m_sizing.cpu_request(peak_cpu, small)
-    mem = str(max(int(small.get("memory_bytes", 2000000000)), evidence["right_gi"] * 2**30)) if (evidence["need_gi"] or evidence.get("peaks_gi") or evidence.get("true_peak_gi") is not None) else None
-    details = '"No change" is not an allowed answer. mean/request: %s; memory peak=%sGi proposed=%s bytes; CPU peak=%s proposed=%s; grace deadline=%s' % (line, evidence["need_gi"], mem, peak_cpu, cpu, _m_state.iso(first + grace))
+    evidence = _m_sizing.memory_low_evidence(t, s, pod)
+    fleet = _m_sizing.pod_count(doc)
+    mean_cpu = _m_sizing.thanos_mean_cpu(t["namespace"], s["job"], cs[0]["name"], s.get("submitted", first))
+    cpu, cpu_limit = _m_sizing.cpu_request(mean_cpu, fleet) or (None, None)
+    right, right_limit = evidence["right_gi"], evidence["right_limit_gi"]
+    mem = "%dMi" % round(right * 1024) if right is not None else None
+    mem_limit = "%dMi" % round(right_limit * 1024) if right_limit is not None else None
+    floors = {cs[0]["name"]: _first_floor(t, s, cs, fleet, evidence)}
+    mem, mem_limit, raised = _m_sizing.raise_to_floor(mem, mem_limit, floors[cs[0]["name"]])
+    details = '"No change" is not an allowed answer. mean/request: %s; memory peak=%sGi proposed request=%s limit=%s; CPU mean=%s proposed=%s; grace deadline=%s' % (line, evidence["need_gi"], mem, mem_limit, mean_cpu, cpu, _m_state.iso(first + grace))
+    if raised:
+        details += "; memory never goes below the largest peak seen so far (P=%.2fGi, memory.peak and the recorded size count too)" % (floors[cs[0]["name"]][2] / 2**30)
     for key, use, req, pct, mx in _m_state.FLAG_RES.findall(line):
-        proposed = float(cpu) if key == "cpu" and cpu else float(mem) / 2**30 if key == "mem" and mem else None
+        proposed = _m_sizing.cpu_quantity(cpu) if key == "cpu" and cpu else _m_sizing.mem_bytes(mem) / 2**30 if key == "mem" and mem else None
         band = _m_config.util_policy().get("cpu_band" if key == "cpu" else "memory_band", [.2, 1.5])
         if key == "mem":   # judged on the lower of working set and RSS (nrp-util-check), so the spiky check uses it too
             rss = re.search(r"\brss ([\d.]+)Gi", line)
             use = min(float(use), float(rss.group(1))) if rss else use
         if proposed and float(use) < band[0] * proposed:
             details += "; spiky: constant request cannot fit this band; use smaller shards or make the stage resumable"
-    sizes = {cs[0]["name"]: {"cpu": cpu, "memory": mem}}
+    sizes = {cs[0]["name"]: {"cpu": cpu, "memory": mem, "cpu_limit": cpu_limit, "memory_limit": mem_limit}}
     for c in cs[1:]:
         peak = _m_sizing.thanos_peak_mem(t["namespace"], s["job"], c["name"], s.get("submitted", first))
-        if peak is None:
-            peak = _m_sizing.saved_memory_peak(t, s, c["name"], all_attempts=True)
         oom = max(s.get("oom_limits_gi", []) or [0]) * 2**30
-        cp = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], c["name"], s.get("submitted", first))
-        sizes[c["name"]] = {
-            "cpu": _m_sizing.cpu_request(cp, small),
-            "memory": str(max(int(small.get("memory_bytes", 2000000000)), math.ceil(max(peak or 0, oom) * 1.5 / 2**30) * 2**30)) if peak is not None or oom else None}
-        details += "; container %s peak memory=%s CPU=%s proposed=%s" % (c["name"], peak, cp, sizes[c["name"]])
-    if not s.get("coordinator_sized") and _m_timeouts.stage_resumable(s) and all(v["cpu"] and v["memory"] for v in sizes.values()):
-        ok, why = _m_stage_jobs.utilization_restart(n, sid, cpu, mem) if len(cs) == 1 else _m_stage_jobs.utilization_restart(n, sid, container_resources=sizes)
+        cmean = _m_sizing.thanos_mean_cpu(t["namespace"], s["job"], c["name"], s.get("submitted", first))
+        ccpu, ccpu_limit = _m_sizing.cpu_request(cmean, fleet) or (None, None)
+        cmem = cmem_limit = None
+        if peak is not None or oom:
+            cmem_mib, cmem_limit_mib = _m_sizing.memory_sizing(peak or 0, fleet, math.ceil(oom * _m_state.OOM_FACTOR) if oom else 0)
+            cmem, cmem_limit = "%dMi" % cmem_mib, "%dMi" % cmem_limit_mib
+            floors[c["name"]] = _m_sizing.memory_floor(t, s, c["name"], fleet, peak_bytes=peak or 0, oom_gi=oom / 2**30)
+            cmem, cmem_limit, _ = _m_sizing.raise_to_floor(cmem, cmem_limit, floors[c["name"]])
+        sizes[c["name"]] = {"cpu": ccpu, "memory": cmem, "cpu_limit": ccpu_limit, "memory_limit": cmem_limit}
+        details += "; container %s peak memory=%s CPU mean=%s proposed=%s" % (c["name"], peak, cmean, sizes[c["name"]])
+    may_restart = (not s.get("coordinator_sized") and _m_timeouts.stage_resumable(s)
+                   and all(v["cpu"] and v["memory"] for v in sizes.values()))
+    canary = bool(s.get("sizing_canary"))
+    if canary:       # a canary is never resized from its evidence: exempt size when its peak fits there, else the coordinator decides
+        exempt_sizes, canary_text = _m_sizing.canary_exempt_plan(doc, floors)
+        details += "; sizing canary: " + canary_text
+        sizes = exempt_sizes or sizes
+        may_restart = bool(exempt_sizes) and not s.get("coordinator_sized")
+    shadow_utilization(t, s, pod, line, "legacy resize/restart" if may_restart else "coordinator review")
+    live_resources = {c["name"]: c.get("resources", {}) for c in cs}
+    proposed_resources = {name: {k: {field: values.get(field if k == "requests" else field + "_limit") for field in ("cpu", "memory")
+                                     if values.get(field if k == "requests" else field + "_limit")}
+                                 for k in ("requests", "limits")} for name, values in sizes.items()}
+    if canary and may_restart and not restart_changes_size(live_resources, proposed_resources):
+        may_restart = False             # already at the exempt size: nothing to restart into
+    unsettled = [why for why, hit in (("the pod is still in ramp-up", evidence.get("ramp_up")),
+                                      ("pods without a peak yet: " + ", ".join(evidence.get("missing_peak_pods") or [])[:200],
+                                       evidence.get("missing_peak_pods"))) if hit]
+    if may_restart and not canary and unsettled and restart_shrinks_memory(live_resources, proposed_resources):
+        # A peak taken before the pod reached its real peak would size it too small (the problem 19 OOMs): no automatic shrink then.
+        may_restart = False
+        details += "; automatic memory shrink refused (%s): the coordinator decides" % "; ".join(unsettled)
+    if may_restart and not restart_changes_size(live_resources, proposed_resources):
+        _m_notify.digest("sizing-shadow", f"{sid} {pod}: would refuse the legacy no-op restart", n)
+    from . import sizing_health
+    if may_restart and not sizing_health.breaker_active():
+
+        ok, why = _m_stage_jobs.utilization_restart(n, sid, container_resources=sizes)
         if ok: return
         details += "; restart failed: " + why
     if not s.get("nrp_woken"):
-        _m_state.task_txn(n, lambda cur: (_m_state.tstage(cur, sid).update(nrp_woken=True), _m_wake.queue_task_webhook(cur, "util_nrp", summary=details), _m_state.tev(cur, details)))
+        try:
+            pods = _m_cluster.job_pods(t["namespace"], s["job"])
+        except (OSError, subprocess.TimeoutExpired):
+            pods = []
+        uid = next((meta.get("uid") for item in pods
+                    if (meta := item.get("metadata", {})).get("name") == pod), None)
+
+        def queue_review(cur):
+            stage = _m_state.tstage(cur, sid)
+            if stage["state"] != "running" or stage.get("submitted") != s.get("submitted") or stage.get("nrp_woken"):
+                return
+            observed = f"{pod} (UID {uid})" if uid else pod
+            check = (f"Before acting on this warning, confirm pod {observed} is still running in {cur['namespace']} "
+                     f"for stage {sid}. If the pod is gone, replaced, or no longer running, record this as a stale wake "
+                     "and end this wake without changing the stage or its replacement.")
+            stage["nrp_woken"] = _m_wake.queue_task_webhook(
+                cur, "util_nrp", summary=check + "\n" + details,
+                observation={"stage": sid, "submitted": s.get("submitted"), "pod": pod, "uid": uid},
+            ) or True
+            _m_state.tev(cur, details)
+
+        _m_state.task_txn(n, queue_review)
         _m_notify.digest("util-review", details, n)
+
+
+def restart_changes_size(current, proposed):
+    """Compare all CPU and memory requests and limits against the running size."""
+    for name, kinds in proposed.items():
+        for kind, resources in kinds.items():
+            for key, value in resources.items():
+                old = current.get(name, {}).get(kind, {}).get(key)
+                if old is None:
+                    continue
+                read = _m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes
+                previous = read(old)
+                if previous and abs(read(value) - previous) >= previous * .2 - 1e-9:
+                    return True
+    return False
+
+
+def restart_shrinks_memory(current, proposed):
+    """True when any proposed memory request or limit is below the running one."""
+    for name, kinds in proposed.items():
+        for kind, resources in kinds.items():
+            old = current.get(name, {}).get(kind, {}).get("memory")
+            if old and resources.get("memory") and _m_sizing.mem_bytes(resources["memory"]) < _m_sizing.mem_bytes(old):
+                return True
+    return False
+
+
+def shadow_window(progress, observed, now, duration):
+    """Accumulate consecutive observations; overlapping windows cannot count twice."""
+    if not observed:
+        return {}
+    if progress and 0 <= now - progress["last"] <= 600:
+        return {"first": progress["first"], "last": now, "ready": now - progress["first"] >= duration}
+    return {"first": now, "last": now, "ready": False}
+
+
+def shadow_utilization(task, stage, pod, line, live):
+    """Shadow logging never touches the live path: any failure here is logged and swallowed."""
+    try:
+        _shadow_utilization(task, stage, pod, line, live)
+    except Exception as exc:
+        from . import state
+        state.log(f"shadow decision failed for {stage.get('id')}/{pod}: {exc}")
+
+
+def _shadow_utilization(task, stage, pod, line, live):
+    from . import notify, sizing, state, timeouts
+    rule = flag_rule(line)
+    age_match = state.AGE_RE.search(line)
+    runtime = stage.get("measured_runtime_seconds")
+    ramp = min(.25 * runtime, 900) if runtime else 600
+    if stage.get("sizing_applied"):
+        ramp = sizing.stage_ramp(stage)
+    if not age_match or int(age_match.group(1)) * 60 < ramp + 600 or "10m mean:" not in line:
+        return
+    replacement = stage.get("sizing_replacement")
+    if replacement and stage.get("sizing_reflagged") != replacement:
+        from . import sizing_health
+        sizing_health.event("reflag", replacement=replacement)       # D8 input: a restarted stage is flagged again
+        state.task_txn(task["name"], lambda cur: state.tstage(cur, stage["id"]).update(sizing_reflagged=replacement))
+    stats = stage.get("sizing_applied") or {}
+    previous = (stage.get("sizing_windows") or {}).get(pod, {})
+    current = shadow_window(previous if previous.get("rule") == rule else {}, True, state.now(), 600 if rule == "nrp" else 1800)
+    current["rule"] = rule
+    if rule == "nrp":
+        ledger = _m_sizing.account_ledger(task["namespace"])
+        offenders = ledger["nrp"] if ledger else []
+        newest = max(offenders, key=lambda o: o["created"])["pod"] if len(offenders) >= 2 else None
+        proposed = ("stop newest offender" if newest == pod else "stop after second ten-minute window" if current["ready"]
+                    else "wake coordinator once for redesign; no qualifying measured resize")
+    elif current["ready"]:
+        if runtime and 0 <= runtime - int(age_match.group(1)) * 60 < 1800:
+            proposed = "let finish within 30 minutes"
+        elif timeouts.stage_resumable(stage) and stats and not stage.get("sizing_shadow_restart"):
+            proposed = "stop for redesign; record locks current size, so restart would be a no-op"
+        else:
+            proposed = "stop and block for redesign"
+    else:
+        proposed = "observe the lab floor"
+    if current["ready"] and rule == "lab" and previous.get("ready") and stats:
+        proposed += "; invalidate sizing record on repeated flag"
+    def record(cur):
+        observations = state.tstage(cur, stage["id"]).setdefault("sizing_windows", {})
+        observations[pod] = dict(current, proposed=proposed, live=live)
+        for name in list(observations)[:-400]:
+            del observations[name]
+    state.task_txn(task["name"], record)
+    if (previous.get("proposed"), previous.get("live")) != (proposed, live):
+        notify.digest("sizing-shadow", f"{stage['id']} {pod}: would {proposed}; live: {live}", task["name"])
+
+
+STOP_OUTAGE_GRACE_S = 1800
+
+
+def pod_running(namespace, pod):
+    """True/False from a successful kubectl read, None when the read failed."""
+    import json as _json
+    from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
+    r = _m_cluster.kubectl("-n", namespace, "get", "pod", pod, "-o", "json")
+    if r.returncode:
+        return False if "NotFound" in (r.stderr or "") else None
+    try:
+        doc = _json.loads(r.stdout)
+    except ValueError:
+        return None
+    return doc.get("status", {}).get("phase") == "Running" and not doc.get("metadata", {}).get("deletionTimestamp")
+
+
+def due_nrp_stops():
+    """Scheduled NRP safety stops (D7). At the deadline a successful read decides: still out of band stops, in band or gone
+    releases. While metrics are down the deadline is kept and re-checked every pass; the stop then happens only once a read
+    works, or 30 minutes past the deadline if a pod read still shows it Running. Missing data alone never deletes."""
+    from . import state
+    from . import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
+    for name in state.task_names():
+        task = state.task_load(name)
+        if not task or task.get("status") in ("done", "cancelled"):
+            continue
+        for stage in task["stages"]:
+            observation = stage.get("nrp_stop_observation") or {}
+            if stage.get("state") != "running" or observation.get("deadline", float("inf")) > state.now():
+                continue
+            pod, line = observation["pod"], observation["line"]
+            def release(cur, sid=stage["id"]):
+                live = state.tstage(cur, sid)
+                live.pop("nrp_stop_observation", None)
+                live.pop("nrp_flag_since", None)
+            try:
+                flagged = {o["pod"]: o["line"] for o in _m_cluster.namespace_offenders(task["namespace"])}
+            except Exception:
+                flagged = None
+            if flagged is not None:
+                if pod in flagged:
+                    utilization_band_action(name, stage["id"], pod, flagged[pod], scheduled=True)
+                else:
+                    state.task_txn(name, release)               # back in band, finished or gone
+                continue
+            if state.now() - observation["deadline"] < STOP_OUTAGE_GRACE_S:
+                continue                                        # metrics are down: keep the deadline, look again next pass
+            running = pod_running(task["namespace"], pod)
+            if running:
+                utilization_band_action(name, stage["id"], pod, line, scheduled=True)
+            elif running is False:
+                state.task_txn(name, release)
+
+
+def reset_recovered(mine, band_flagged):
+    """A successful read in which a task's pods are not outside NRP's bands ends their flag clock and any scheduled stop,
+    so a later re-flag starts a fresh grace period instead of stopping at once. mine: {pod: owner Job}."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    stages = {}
+    for pod, owner in mine.items():
+        located = _m_state.task_of_job(owner) if owner else None
+        if located:
+            stages.setdefault(located, []).append(pod)
+    for (name, sid), pods in stages.items():
+        if any(p in band_flagged for p in pods):
+            continue
+        task = _m_state.task_load(name)
+        stage = next((x for x in (task or {}).get("stages", []) if x["id"] == sid), None)
+        if stage and stage.get("state") == "running" and (stage.get("nrp_flag_since") or stage.get("nrp_stop_observation")):
+            _m_state.task_txn(name, lambda cur, sid=sid: [_m_state.tstage(cur, sid).pop(k, None)
+                                                            for k in ("nrp_flag_since", "nrp_stop_observation", "nrp_ramp_up_logged")])

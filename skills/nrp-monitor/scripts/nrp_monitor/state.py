@@ -1,7 +1,8 @@
 """NRP monitor state (mechanical extraction; R3a)."""
 import contextlib
 import fcntl
-import getpass
+import subprocess
+from functools import lru_cache
 import json
 import os
 import re
@@ -29,6 +30,7 @@ STATE = Path(os.environ.get("NRP_MONITOR_STATE") or default_state_dir())   # env
 
 def _owner_cfg():
     """Who this installation works for: <state>/config.json, each key overridable by an environment variable. Keys:
+    nrp_username (NRP username for name prefixes), kube_context (default nautilus),
     nrp_user_annotation (the nrp.ai/username annotation value on your pods, e.g. http://cilogon.org/serverE/users/NNNN),
     slack_user_id (the Slack user who gets the one DM), owner_label (label value on the monitor's own check Jobs), owner_name (how messages and agent prompts name you),
     skip_limit_fraction (optional; the share of skipped items above which a failure goes to you; default 0.05),
@@ -46,7 +48,36 @@ OWNER = _owner_cfg()
 
 USER_ANN = os.environ.get("NRP_MONITOR_USER_ANNOTATION") or OWNER.get("nrp_user_annotation") or ""
 
-OWNER_LABEL = os.environ.get("NRP_MONITOR_OWNER_LABEL") or OWNER.get("owner_label") or getpass.getuser()
+OWNER_LABEL_KEY = "nrp-monitor/owner"
+KUBE_CONTEXT = os.environ.get("NRP_MONITOR_KUBE_CONTEXT") or OWNER.get("kube_context") or "nautilus"
+
+
+@lru_cache(maxsize=1)
+def kube_username():
+    try:
+        result = subprocess.run(["kubectl", "--context", KUBE_CONTEXT, "auth", "whoami", "-o", "json"],
+                                capture_output=True, text=True, timeout=15, check=True)
+        return json.loads(result.stdout)["status"]["userInfo"]["username"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def nrp_identity():
+    """Return the exact cluster annotation value, which can be a CILogon URI."""
+    return USER_ANN or os.environ.get("NRP_MONITOR_NRP_USERNAME") or OWNER.get("nrp_username") or kube_username()
+
+
+def nrp_username():
+    """Return the NRP username used in DNS names, Git refs and S3 prefixes."""
+    name = os.environ.get("NRP_MONITOR_NRP_USERNAME") or OWNER.get("nrp_username") or nrp_identity()
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", name):
+        raise ChainError("set nrp_username in %s/config.json to your NRP username "
+                         "(and nrp_user_annotation to the exact annotation if it differs)" % STATE)
+    return name
+
+
+OWNER_LABEL = (os.environ.get("NRP_MONITOR_OWNER_LABEL") or OWNER.get("owner_label")
+               or os.environ.get("NRP_MONITOR_NRP_USERNAME") or OWNER.get("nrp_username") or "nrp-monitor")
 
 OWNER_NAME = os.environ.get("NRP_MONITOR_OWNER_NAME") or OWNER.get("owner_name") or OWNER_LABEL      # how messages and agent prompts name the person
 
@@ -106,11 +137,12 @@ AUTH_TURNS, AUTH_BUDGET, AUTH_TIMEOUT = "45", "4.00", 2400   # authorized (debug
 
 APPROVED = STATE / "approved"                                # per task: manifest.yaml, code/, code.orig/, PATCH.diff
 
-CODE_SNAPSHOT_MAX = 30 * 1024 * 1024
+CODE_SNAPSHOT_MAX = 128 * 1024 * 1024   # unpacked tracked source (large curated CSVs are normal)
+CODE_ARCHIVE_MAX = 30 * 1024 * 1024     # compressed bundle uploaded to S3
 
 CODE_SKIP = (".git", "__pycache__", ".pytest_cache", "results", "node_modules")
 
-CLONE_SUFFIXES = frozenset({".py", ".yaml", ".yml", ".json", ".lock", ".txt", ".csv", ".ini", ".md", ".R", ".sh"})   # source and config; same idea as pv3 --ship-code
+CLONE_SUFFIXES = frozenset({".py", ".yaml", ".yml", ".json", ".lock", ".txt", ".csv", ".ini", ".md", ".R", ".sh"})   # source and config
 
 CLONE_MAX_FILE = 2 * 1024 * 1024
 CLONE_FULL_MAX = int(os.environ.get("NRP_CLONE_FULL_MAX_MB") or 200) << 20     # whole-repo task clone refused above this unless code.full_checkout
@@ -199,7 +231,7 @@ def slack_esc(s):
 # user has. The next entry is used ONLY when the one before it is unavailable (usage/rate limit, not signed in, CLI missing); a bad
 # answer never fails over. Every failover is a line in the task's events and the digest. Without "tiers" the old `runners` x `models`
 # form still loads and means the same ordered list per tier.
-#   "tiers": {"triage": [{"runner": "agy", "model": "gemini-3.8-flash-low"}, {"runner": "claude", "model": "haiku"}],
+#   "tiers": {"triage": [{"runner": "agy", "model": "gemini-4-hydrogen-low"}, {"runner": "claude", "model": "haiku"}],
 #             "task":   [{"runner": "claude", "model": "sonnet"}]}
 # Tier 3 is always the task's coordinator chat (no entry); there is no separate Opus tier.
 # Codex runs `codex exec` with approvals off, a workspace-write sandbox (no network, writes only to the agent's own
@@ -323,6 +355,11 @@ def parse_ts(s):
 
 
 S3_PASS = None            # {uri: True|False} resolved earlier in THIS pass (s3_prepass); None outside a pass
+PASS_TASK_S = {}          # {task: seconds its process_task took} in THIS pass, for the one-line pass timing summary
+S3_PASS_AT = None         # {uri: time} each S3_PASS answer was taken; a cached False is trusted only for S3_NEG_TTL_S
+S3_NEG_TTL_S = 60         # a cached "missing" older than this is re-asked (passes run for minutes; markers appear meanwhile)
+S3_RECHECK_N = 3                                          # before an outputs failure: this many more exact HEADs ...
+S3_RECHECK_GAP_S = int(os.environ.get("NRP_MONITOR_S3_RECHECK_GAP_S", "20"))   # ... this many seconds apart (tests set 0)
 
 S3_JOB_IMAGE = "amazon/aws-cli:2.22.35"
 
@@ -403,6 +440,8 @@ def failure_class(cls):
 
 SYSTEMIC_STAGES = 3                                   # ... on this many distinct stages (or 10% of a fan-out, whichever is larger)
 
+NODE_FAULT_SIG = "node-fault:"                       # signature prefix: the pod's events show a node fault; the rest is the node ("?" when unnamed)
+
 LOST_SIG = "lost-pod"                                 # the container never reported an exit and there is no traceback: our code did not fail
 
 
@@ -437,7 +476,11 @@ LAST_BLOCK = {}             # the raw text of the most recent admission refusal 
 BLOCK_RE = re.compile(r"utilization (is )?too low|exceeded quota|forbidden:.*quota|denied the request.*utiliz", re.I)
 
 TRANSIENT_RE = re.compile(r"ConnectionError|EndpointConnectionError|ReadTimeout|timed out|Temporary failure in name resolution|"
-                          r"SlowDown|503 Service|Connection reset|BrokenPipe|Name or service not known|urlopen error", re.I)
+                          r"SlowDown|503 Service|Connection reset|BrokenPipe|Name or service not known|urlopen error|"
+                          r"ConnectionResetError|IncompleteRead|RemoteDisconnected|ResponseStreamingError|"
+                          # in-cluster S3 / TLS read errors that clear on a retry (certificate and hostname failures are not listed)
+                          r"DECRYPTION_FAILED_OR_BAD_RECORD_MAC|BAD_RECORD_MAC|UNEXPECTED_EOF_WHILE_READING|"
+                          r"EOF occurred in violation of protocol", re.I)
 
 EXC_RE = re.compile(r"^\s*([A-Za-z_][\w.]*(Error|Exception|Interrupt))(:.*)?$")
 
@@ -471,10 +514,15 @@ def task_txn(n, fn):
     from . import plan_wakes as _m_plan_wakes  # Local import breaks orchestration cycle; patches stay on the defining module.
     def modify(t):
         previous = t.get("status")
-        completed = set(t.get("completed_stages", [])) | {s["id"] for s in t.get("stages", []) if s["state"] == "done"}
+        previously_done = {s["id"] for s in t.get("stages", []) if s["state"] == "done"}
+        completed = set(t.get("completed_stages", [])) | previously_done
         r = fn(t)
         if r is False:
             return False
+        for stage in t.get("stages", []):
+            if (stage["state"] == "done" and stage["id"] not in previously_done
+                    and stage.get("done_ts") and stage.get("submitted_code")):
+                stage.setdefault("done_code", stage["submitted_code"])
         t["completed_stages"] = sorted(completed | {s["id"] for s in t.get("stages", []) if s["state"] == "done"})
         if t.get("status") != previous and t.get("status") in ("done", "failed", "cancelled"):
             t["terminal_at"] = now()
@@ -545,15 +593,53 @@ def tev(t, msg):
     log("task %s: %s" % (t["name"], msg[:300]))
 
 
+def stage_label(s):
+    """The state shown in `task list`, `status` and the digest: a pending stage whose code pins are still empty is waiting for reship,
+    and one blocked by a same-name Job is waiting for that Job."""
+    if s["state"] == "pending" and s.get("reship_wait"):
+        return "waiting for reship"
+    return "waiting for Job" if s["state"] == "pending" and s.get("job_wait") else s["state"]
+
+
+def stage_wait_reason(t, s):
+    """Why a pending stage has not been submitted, in words ("" when it is not pending). Every reason the pass can have for leaving a
+    pending stage alone is named here, so `task show` never has to say "pending" without one."""
+    if s["state"] != "pending":
+        return ""
+    if s.get("job_wait"):
+        return s["job_wait"]
+    if s.get("reship_wait"):
+        text = s["reship_wait"]
+        return text[len("WAITING FOR RESHIP:"):].lstrip() if text.startswith("WAITING FOR RESHIP:") else text
+    if s.get("sizing_hold"):
+        return s["sizing_hold"]
+    undone = [x for x in s.get("after", []) if tstage(t, x)["state"] != "done"]
+    if undone:
+        return "waiting for stage(s) %s to finish" % ", ".join(undone)
+    if s.get("waiting_on"):
+        return "waiting for %d S3 key(s): %s" % (len(s["waiting_on"]), ", ".join(s["waiting_on"])[:200])
+    if t.get("status") in TASK_HELD:
+        return "task is %s: nothing is submitted until it is resumed%s" % (
+            t["status"], " (%s)" % t["reason"][:150] if t.get("reason") else "")
+    if t.get("failure"):
+        from . import sizing as _m_sizing
+        f = t["failure"]
+        if not _m_sizing.stage_local_oom(t):                      # an OOM on a record-sized stage concerns that stage only
+            return "stage %s has an open failure [%s] being handled; pending stages submit after it" % (f["stage"], f["cls"])
+    if t.get("status") == "blocked":
+        return "the task's submit is blocked (%s)" % ((t.get("pending") or {}).get("refusal") or "NRP refused or held it")[:150]
+    return "queued: the next monitor pass submits it"
+
+
 def tstage(t, sid):
     return next(s for s in t["stages"] if s["id"] == sid)
 
 
-def task_of_job(job):
+def task_of_job(job, namespace=None):
     """(task name, stage id) of a live task whose stage runs Job `job`."""
     for n in task_names():
         t = task_load(n)
-        if t and t["status"] in TASK_LIVE + TASK_HELD:
+        if t and t["status"] in TASK_LIVE + TASK_HELD and (namespace is None or t["namespace"] == namespace):
             for s in t["stages"]:
                 if s["job"] == job and s["state"] in ("running", "failed"):
                     return n, s["id"]
@@ -608,6 +694,14 @@ OOM_MAX_GI_DEFAULT = 128
 
 NODE_EXCLUDE_MAX = 3                       # nodes excluded per stage by Tier 0; a fourth fault goes to the agents
 
+NODE_FAULT_RETRY_MAX = 2                   # node-fault (events-confirmed) rule retries per stage; the next one goes to the coordinator
+
+BAD_NODES_MAX = 10                         # account-wide quarantine list (bad-nodes.json): at most this many live entries
+
+BAD_NODE_TTL_S = 24 * 3600                 # a quarantined node is excluded for this long after its last fault
+
+ARCHIVE_FORMAT = 2                         # saved failure-log archive: line 1 is "nrp-monitor-archive-format: 2" (format 1 had no such line)
+
 PENDING_REPORT_S = 30 * 60
 
 PENDING_REREPORT_S = 3600
@@ -617,6 +711,9 @@ THANOS_URL = os.environ.get("NRP_MONITOR_THANOS_URL") or "https://thanos.nrp-nau
 NODE_FAULT_RE = re.compile(r"uncorrectable ECC|\bXid\b\W*\d+|no CUDA-capable device is detected|nvidia-container-cli|"
                            r"failed to create (?:pod )?sandbox|FailedMount|MountVolume\.\w+ failed|OCI runtime create failed|"
                            r"\bNodeLost\b|ContainerStatusUnknown", re.I)
+
+GPU_FAULT_RE = re.compile(r"GPU is lost|\bXid\b\W*\d+|nvlink|device.?plugin|no CUDA-capable device|uncorrectable ECC|nvidia-container-cli|"
+                          r"fallen off the bus", re.I)
 
 _MEM_UNITS = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "Ki": 2 ** 10, "Mi": 2 ** 20, "Gi": 2 ** 30, "Ti": 2 ** 40}
 
@@ -633,24 +730,30 @@ UTIL_OK_REASON_MAX = 400
 
 
 NRP_UTIL_RULE = """NRP VIOLATION (rule=nrp: below NRP's 20% floor, which NRP enforces by refusing new pods on the whole account). "No change
-needed" is NOT an allowed outcome. Size from NRP's measured working-set peak (peaks_gi above, Thanos whole-life per pod), never from a
-cgroup memory.peak / profile peak, which counts reclaimable page cache: request = ceil(peak x 1.5), limit within 20% of request. Write it
+needed" is NOT an allowed outcome. Size from the measured peak of program memory (peaks_gi above: Thanos whole-life RSS = anon + shmem, per pod),
+never from the working set or a cgroup memory.peak / profile peak, which count reclaimable page cache. The one rule: P = that peak,
+limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2 (request = limit at 100 pods or more). The evidence gives it ready-made as
+right_gi (request) and right_limit_gi (limit); do not compute it by hand or apply a multiplier of your own. Write it
 into the manifest; if the stage resumes from saved progress, `nrp-task delete` the running Job and `nrp-task submit` it at the new size now.
 If it cannot be restarted safely, say why in one line: the monitor then wakes the coordinator chat."""
 
 
 MEMORY_RULE = """Memory NRP band is 20–150% of request. Tier 1 is judge only: CLOSE with numbers or ESCALATE with numbers and what looks wrong.
-The fixer alone changes resources. need=max(stage whole-life per-pod peaks, recorded OOM limits); right=ceil(need*1.5) Gi.
+The fixer alone changes resources. peaks_gi are whole-life per-pod peaks of program memory (RSS: anon + shmem), never the working set. The sizing rule is
+P = max(peaks_gi): limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2 (request = limit at 100 pods or more), and the limit is
+at least 1.3 x any recorded OOM limit; the evidence gives it as right_gi (request) and right_limit_gi (limit). Never compute a size by
+hand and never apply a multiplier of your own.
 A recorded OOM limit is a proven lower bound even when sampled usage idles below the band between spikes.
-CLOSE with that reason when request <= 1.2*right; never STOP or escalate solely for that low mean.
-request <= 1.2*right is sized correctly; above it is oversized. If max/median >3 and low pods remain below 20% of request
+CLOSE with that reason when request <= 1.2*right_gi; never STOP or escalate solely for that low mean.
+request <= 1.2*right_gi is sized correctly; above it is oversized. If max/median >3 and low pods remain below 20% of request
 through their whole life, split inputs into size groups. Missing peaks or incomparable pods require explicit review.
 Fixer: edit manifests structurally (load YAML, change, dump), never by text substitution; every edit is validated. Write right into the manifest for retries/later runs. Leave running work to finish unless measured time remaining >2h
 AND the stage is resumable; only then resubmit at right. Never shrink below OOM evidence. UTIL flags alone never hold a task.
-GPU (rule gpu) is different: NRP deletes GPU pods whose ~3 h average is under 40% and records a violation (three strikes suspend the
-account). For a GPU flag, judge the trend, not one sample: `nrp-util-check --window 60 POD`. If the 1 h mean is under 40%, the fixer
-stops the Job (`nrp-task delete`) and restructures before any resubmit (parallel items per pod, CPU phases in a CPU Job); the
-"leave running work to finish" rule does not apply to GPU flags. The monitor itself deletes a GPU Job whose 90-min mean is under 40%, 30 min after the 1 h warning."""
+GPU (rule gpu): at or after pod ramp-up (10 minutes by default, at most 20), the monitor stops a measured GPU flag and wakes
+the coordinator directly. Missing DCGM measurements require investigation and cannot authorize deletion. For a stopped stage,
+diagnose the GPU duty cycle (GPU seconds per item vs wall seconds per item) and redesign: CPU staging or prefetch, batching,
+several items per pod, or a CPU-only request. Submission refuses the same manifest and shipped code. The 1 h warning and
+90 min auto-delete are backstops for jobs that alternate phases."""
 
 # ---- plans: on_done continuation (feature flag, default OFF; design docs/agents/plan-run/WATCHDOG_ON_DONE.md) ----
 # A task may carry  "on_done": {"plan": "path/to/PLAN.md#plan-id", "from_step": "2"}.  `task add` copies that plan section

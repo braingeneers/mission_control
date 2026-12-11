@@ -19,8 +19,8 @@ Flags (a pod is LOW if any holds):
   - lab rule: CPU, memory or GPU under --frac (40 %, from the skill's policy file) of the request;
   - NRP policy bands (nrp.ai policies page): CPU outside 20-200 % of request, memory outside 20-150 %, GPU under 40 %.
     NRP says its CPU / memory restrictions "do not apply to pods requesting 1 CPU core and 2GB memory" (its wording; it does not say Gi or "up to").
-    The optional local `small_pod_exempt` models that; the lab rule still applies to such pods and the line says so).
-    NRP blocks new submissions once a user has more than 4 violating pods: the summary counts the account's
+    The shared `small_pod_exempt` models that; the lab rule still applies to such pods and the line says so).
+    NRP blocks new submissions once a user has 4 violating pods: the summary counts the account's
     running pods in the namespace outside NRP's bands (all sessions, by the nrp.ai username annotation).
 kubectl is used only for pod state (FAILED, STUCK on a node, queued), which metrics show late.
 Only a GPU pod with no DCGM series (some nodes publish none) falls back to nvidia-smi exec (max of 3 samples);
@@ -30,7 +30,7 @@ exit 3: --watch hit max wait with all OK (RUNNING) exit 5: no pods match (NONE);
 exit 2: kubectl or thanos error
 --watch: re-check every -i seconds; exit as soon as a pod is flagged, or no pods are left after some were seen.
 """
-import argparse, json, os, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,27 +49,24 @@ def _user_annotation():
     if v:
         return v
     try:
-        return str(json.loads((STATE / "config.json").read_text()).get("nrp_user_annotation") or "")
-    except (OSError, ValueError):
-        return ""
+        owner = json.loads((STATE / "config.json").read_text())
+        return str(owner.get("nrp_user_annotation") or os.environ.get("NRP_MONITOR_NRP_USERNAME") or owner.get("nrp_username") or "")
+    except (OSError, ValueError, AttributeError):
+        return os.environ.get("NRP_MONITOR_NRP_USERNAME", "")
 
 
 USER = _user_annotation()
 
-# The numbers. The SHARED policy is the nrp-cluster skill's references/utilization-policy.json and holds only numbers that
-# skill states: GPU utilization above 40 %, limits within 20 % of requests, at most 400 concurrent jobs. It is read from the
-# first place below that has one; the built-in copy is only a fallback (tests/test_util_policy.py checks it equals the
-# shared file). A person or lab may add stricter rules in an OPTIONAL local override, <state dir>/utilization-policy.local.json
-# (env NRP_UTIL_POLICY_LOCAL): lab_floor, cpu_band, memory_band, small_pod_exempt, account_block_after_violating_pods, and
-# lower values of the shared numbers. A key that is in neither file means that check is OFF. A local value that would loosen
-# a shared number is ignored with a warning. `nrp-util-check --policy` prints what is in force and where each key came from.
-POLICY_BUILTIN = {"gpu_floor": 0.40, "limit_to_request_tolerance": 0.20, "max_concurrent_jobs": 400, "smoke_max_jobs": 3}
+# The shared NRP rules are also built in for installations without a readable skill.
+POLICY_BUILTIN = {"gpu_floor": 0.40, "limit_to_request_tolerance": 0.20, "max_concurrent_jobs": 400,
+                  "smoke_max_jobs": 3, "cpu_band": [0.2, 2.0], "memory_band": [0.2, 1.5],
+                  "small_pod_exempt": {"cpu": 1, "memory_bytes": 2_000_000_000},
+                  "account_block_after_violating_pods": 4}
 POLICY_FILES = [os.environ.get("NRP_UTIL_POLICY")] + [f"~/{d}/skills/nrp-cluster/references/utilization-policy.json"
                                                        for d in (".claude", ".agents", ".codex")] + [str(STATE / "utilization-policy.json")]
 # The last entry is install.sh's copy: launchd cannot read ~/.claude/skills when it links into ~/Desktop (macOS privacy).
 POLICY_LOCAL_FILE = os.environ.get("NRP_UTIL_POLICY_LOCAL") or str(STATE / "utilization-policy.local.json")
-SHARED_KEYS = ("gpu_floor", "limit_to_request_tolerance", "max_concurrent_jobs", "smoke_max_jobs")
-LOCAL_ONLY_KEYS = ("lab_floor", "cpu_band", "memory_band", "small_pod_exempt", "account_block_after_violating_pods")
+SHARED_KEYS = tuple(POLICY_BUILTIN)
 META_KEYS = ("version", "description")
 
 
@@ -97,14 +94,17 @@ VALID = {"smoke_max_jobs": _count, "gpu_floor": _frac, "limit_to_request_toleran
          "cpu_band": _band, "memory_band": _band, "small_pod_exempt": _small, "account_block_after_violating_pods": _count}
 # a local value may only be stricter than the shared one: (key, True) = must be >= shared, (key, False) = must be <= shared
 STRICTER = {"smoke_max_jobs": lambda loc, sh: loc <= sh, "gpu_floor": lambda loc, sh: loc >= sh, "limit_to_request_tolerance": lambda loc, sh: loc <= sh,
-            "max_concurrent_jobs": lambda loc, sh: loc <= sh}
+            "max_concurrent_jobs": lambda loc, sh: loc <= sh,
+            "cpu_band": lambda loc, sh: loc[0] >= sh[0] and loc[1] <= sh[1],
+            "memory_band": lambda loc, sh: loc[0] >= sh[0] and loc[1] <= sh[1],
+            "small_pod_exempt": lambda loc, sh: all(loc[k] <= sh[k] for k in ("cpu", "memory_bytes")),
+            "account_block_after_violating_pods": lambda loc, sh: loc <= sh}
 
 
 def valid_policy(p):
-    """A usable SHARED file: a JSON object whose gpu_floor and max_concurrent_jobs are valid (tolerance too, if present)."""
-    return (isinstance(p, dict) and VALID["gpu_floor"](p.get("gpu_floor")) and VALID["max_concurrent_jobs"](p.get("max_concurrent_jobs"))
-            and ("limit_to_request_tolerance" not in p or VALID["limit_to_request_tolerance"](p["limit_to_request_tolerance"]))
-            and ("smoke_max_jobs" not in p or _count(p["smoke_max_jobs"])))
+    """Validate shared values, allowing older files to inherit newly shared defaults."""
+    return (isinstance(p, dict) and "gpu_floor" in p and "max_concurrent_jobs" in p
+            and all(VALID[k](p[k]) for k in SHARED_KEYS if k in p))
 
 
 def load_policy():
@@ -136,7 +136,8 @@ def load_policy():
     if sfile == "built-in" and unreadable:
         warnings.append("WARNING: no readable utilization policy (%s); using the built-in numbers" % "; ".join(unreadable))
     info["shared"] = sfile
-    policy, sources = dict(shared), {k: ("shared file" if sfile != "built-in" else "built-in") for k in shared}
+    policy = dict(POLICY_BUILTIN, **shared)
+    sources = {k: "shared file" if k in shared and sfile != "built-in" else "built-in" for k in policy}
     lf = Path(POLICY_LOCAL_FILE).expanduser()
     if lf.is_file():
         info["local"] = str(lf)
@@ -154,8 +155,8 @@ def load_policy():
                 warnings.append(f"WARNING: local policy {lf}: unknown key {k}; ignored")
             elif not VALID[k](v):
                 warnings.append(f"WARNING: local policy {lf}: {k} {json.dumps(v)} is not a valid value; ignored")
-            elif k in STRICTER and k in shared and not STRICTER[k](v, shared[k]):
-                warnings.append(f"WARNING: local policy {lf}: {k} {v} would loosen the shared {shared[k]}; ignored "
+            elif k in STRICTER and not STRICTER[k](v, policy[k]):
+                warnings.append(f"WARNING: local policy {lf}: {k} {v} would loosen the shared {policy[k]}; ignored "
                                 f"(a local override can only be stricter)")
             else:
                 policy[k], sources[k] = v, "local override"
@@ -175,6 +176,14 @@ def small_pod(rc, rm):
 
 
 def q(cmd):
+    if cmd[0] == "kubectl":
+        try:
+            owner = json.loads((STATE / "config.json").read_text())
+        except (OSError, ValueError):
+            owner = {}
+        owner = owner if isinstance(owner, dict) else {}
+        context = os.environ.get("NRP_MONITOR_KUBE_CONTEXT") or owner.get("kube_context") or "nautilus"
+        cmd = ["kubectl", "--context", context, *cmd[1:]]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if r.returncode:
         raise RuntimeError(r.stderr.strip()[:200])
@@ -304,7 +313,12 @@ def pod_lines(a, n, age, m, w):
     tag = "NRP violation" if nb else (f"{lab}; NRP-exempt size" if small_pod(rc, rm) else lab)
     # which rule flagged the pod, for scripts: gpu (any GPU flag), nrp (a CPU/memory band NRP counts), lab (the lab floor only)
     rule = "gpu" if any(b.startswith("gpu") for b in bad) else ("nrp" if nb else "lab")
-    return f"LOW {n} age {age/60:.0f}m, {w}m mean: " + ", ".join(bad) + f" [{tag}] rule={rule}"
+    age_minutes = round(age / 60)
+    if rule == "gpu":
+        age_minutes = int(age // 60)  # A safety stop cannot use an age rounded up across the ramp-up threshold.
+        if rc and not any(item.startswith("cpu ") for item in bad):
+            bad.insert(0, f"cpu {m['cpu']:.2f}/{rc:.2f} ({100*m['cpu']/rc:.0f}%)")
+    return f"LOW {n} age {age_minutes}m, {w}m mean: " + ", ".join(bad) + f" [{tag}] rule={rule}"
 
 
 def check(a):
@@ -371,7 +385,7 @@ def check(a):
             nv, ny, nrun = account_violations(a.n, a.window, ages, a.min_age)
             acct = (f"; account: {nv} of {nrun} running pods outside NRP bands"
                     + (f", +{ny} started under {a.min_age / 60:g} min ago (not judged yet)" if ny else "")
-                    + (f" (NRP blocks submits past {ACCT_MAX})" if nv > ACCT_MAX else ""))
+                    + (f" (NRP blocks submits at {ACCT_MAX})" if nv >= ACCT_MAX else ""))
         except Exception as e:
             acct = f"; account check skipped ({str(e)[:60]})"
     summ = (f"{'LOW' if low else 'OK'} checked {ok + len(low)} pods ({len(low)} low/stuck/failed, "
@@ -381,7 +395,7 @@ def check(a):
 
 def policy_text():
     """The effective policy, key by key, with where each value came from."""
-    names = list(SHARED_KEYS) + list(LOCAL_ONLY_KEYS)
+    names = list(SHARED_KEYS) + ["lab_floor"]
     lines = [f"shared policy: {POLICY_INFO['shared']}",
              f"local override: {POLICY_INFO['local'] or 'none'} ({POLICY_LOCAL_FILE})"]
     for k in names:
@@ -394,9 +408,99 @@ def policy_text():
     return "\n".join(lines)
 
 
+def kube_quantity(text):
+    """A Kubernetes quantity as a float (cpu cores, memory bytes): decimal and binary suffixes, exponent, milli."""
+    match = re.fullmatch(r"([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|Ei|k|K|M|G|T|P|E|m)?", str(text))
+    if not match:
+        raise ValueError(f"unreadable quantity {text!r}")
+    scale = {"Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50, "Ei": 2**60, "k": 1e3, "K": 1e3, "M": 1e6,
+             "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18, "m": 1e-3, None: 1}[match.group(2)]
+    return float(match.group(1)) * scale
+
+
+def account_snapshot(namespace):
+    """Classify pods using exact account identity, including identity inherited from the Job."""
+    import math
+    if not USER:
+        raise RuntimeError("nrp_user_annotation not set")
+    objects = json.loads(q(["kubectl", "-n", namespace, "get", "jobs,pods", "-o", "json"]))["items"]
+    def username(meta):
+        return meta.get("annotations", {}).get("nrp.ai/username") or meta.get("labels", {}).get("nrp.ai/username")
+    jobs = {j["metadata"]["uid"]: j for j in objects if j["kind"] == "Job"}
+    mine = {uid for uid, j in jobs.items() if username(j["metadata"]) == USER}
+    active, running, unknown_workflows = {}, [], 0
+    for pod in objects:
+        if pod["kind"] != "Pod":
+            continue
+        meta, status = pod["metadata"], pod["status"]
+        if meta.get("deletionTimestamp") or status.get("phase") not in ("Running", "Pending"):
+            continue
+        owner = next((o for o in meta.get("ownerReferences", []) if o["kind"] == "Job"), {})
+        account = username(meta)
+        if not account and owner.get("uid") in jobs:
+            account = username(jobs[owner["uid"]]["metadata"])
+        if account != USER:
+            if not account and (meta["name"].startswith(("workflows-", "nf-")) or owner.get("name", "").startswith(("workflows-", "nf-"))):
+                unknown_workflows += 1
+            continue
+        active[meta["name"]] = (pod, owner.get("uid"))
+        if status.get("phase") == "Running":
+            running.append(meta["name"])
+    snapshot = {"running": len(running), "pods": len(active), "jobs": 0, "starting": 0,
+                "nrp": [], "lab": [], "missing": unknown_workflows, "measured": 0, "ramping": []}
+    for uid in mine | {owner for _, owner in active.values() if owner in jobs}:
+        j = jobs[uid]
+        if not any(c["type"] in ("Complete", "Failed") and c.get("status") == "True"
+                   for c in j.get("status", {}).get("conditions", [])):
+            snapshot["jobs"] += 1
+    now = datetime.now(timezone.utc)
+    for name, (pod, _) in active.items():
+        requests = [c.get("resources", {}).get("requests", {}) for c in pod["spec"]["containers"]]
+        if any(not r.get("cpu") or not r.get("memory") for r in requests):
+            snapshot["missing"] += 1
+            continue
+        try:
+            cpu = sum(kube_quantity(r["cpu"]) for r in requests)
+            memory = sum(kube_quantity(r["memory"]) for r in requests)
+        except ValueError:
+            snapshot["missing"] += 1                    # an unreadable quantity blocks fan-outs instead of failing the ledger
+            continue
+        began = pod["status"].get("startTime")
+        age = (now - datetime.fromisoformat(began.replace("Z", "+00:00"))).total_seconds() if began else 0
+        # NRP's rules only look at Running pods, so only a Running non-exempt pod can be "ramping"; the monitor applies each
+        # stage's own ramp window (default 15 minutes) to these ages.
+        if name in running and age < 900 and not (cpu <= 1 and memory <= 2_000_000_000):
+            owner = next((o["name"] for o in pod["metadata"].get("ownerReferences", []) if o["kind"] == "Job"), None)
+            snapshot["ramping"].append({"pod": name, "job": owner, "age": age})
+            snapshot["starting"] += 1
+    for i in range(0, len(running), 150):
+        for name, m in metrics(namespace, running[i:i + 150], 10).items():
+            pod = active[name][0]
+            began = pod["status"].get("startTime")
+            age = (now - datetime.fromisoformat(began.replace("Z", "+00:00"))).total_seconds() if began else 0
+            if age < 900:
+                continue
+            rc, rm, rg = (m["req"].get(k, 0) for k in ("cpu", "memory", "nvidia_com_gpu"))
+            if (not rc or not rm or any(k not in m or not math.isfinite(m[k]) for k in ("cpu", "rss", "mem"))
+                    or (rg and len({index for index, _, gpu in m["gpus"] if math.isfinite(gpu)}) < rg)):
+                snapshot["missing"] += 1
+                continue
+            snapshot["measured"] += 1
+            exempt = rc <= 1 and rm <= 2_000_000_000
+            nrp = ((not exempt and (not .2 <= m["cpu"] / rc <= 2 or not .2 <= m["rss"] / rm <= 1.5))
+                   or any(gpu < 100 * NRP_GPU for _, _, gpu in m["gpus"]))
+            lab = min(m["rss"] / rm, m["cpu"] / rc) < max(.4, POLICY.get("lab_floor") or 0)
+            if nrp:
+                snapshot["nrp"].append({"pod": name, "created": pod["metadata"]["creationTimestamp"]})
+            elif lab:
+                snapshot["lab"].append(name)
+    return snapshot
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", default="braingeneers")
+    ap.add_argument("--sizing-ledger", action="store_true", help="print account sizing observations as JSON")
     ap.add_argument("--min-age", type=int, default=300)
     ap.add_argument("--frac", type=float, default=POLICY.get("lab_floor"),
                     help="lab floor for CPU, memory and GPU (default: lab_floor of a local override; none = off)")
@@ -410,6 +514,9 @@ def main():
     a = ap.parse_args()
     for w in POLICY_WARNINGS:
         print(w, file=sys.stderr)
+    if a.sizing_ledger:
+        print(json.dumps(account_snapshot(a.n)))
+        return 0
     if a.policy:
         print(policy_text())
         return 0

@@ -18,7 +18,8 @@ from . import notify as _m_notify, state as _m_state
 # ---- headless agents -----------------------------------------------------------------------------------------
 def clean_env():
     keep = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL", "KUBECONFIG", "XDG_CONFIG_HOME",
-            "NRP_MONITOR_STATE", "NRP_MONITOR_TESTING", "NRP_MONITOR_NO_WAKE", "NRP_MONITOR_T3_BIN",
+            "NRP_MONITOR_STATE", "NRP_MONITOR_KUBE_CONTEXT", "NRP_MONITOR_NRP_USERNAME", "NRP_MONITOR_USER_ANNOTATION",
+            "NRP_PREFLIGHT_PATH", "NRP_MONITOR_TESTING", "NRP_MONITOR_NO_WAKE", "NRP_MONITOR_T3_BIN",
             "NRP_MONITOR_CLAUDE_BIN", "NRP_MONITOR_CODEX_BIN", "NRP_TASK_CACHE", "NRP_MONITOR_NO_PUSH", "NRP_MONITOR_S3_ENDPOINT", "NRP_TASK_PYTHON")
     return {k: v for k, v in os.environ.items() if k in keep}
 
@@ -348,10 +349,13 @@ def codex_parse(spec, r, text):
     return text or (r.stdout if r.returncode else "")
 
 
+AGY_DEFAULT_MODEL = "gemini-4-hydrogen-low"
+
+
 def agy_command(spec, prompt, cwd, home, env):
     agy_workspace(home, spec["allowed"])
-    return (["agy", "--print", prompt, "--mode", "plan", "--effort", "low", "--output-format", "json",
-             "--model", (spec.get("backend") or {}).get("model") or "gemini-3.8-flash-low"], None, home, env)
+    return (["agy", "--print", prompt, "--mode", "plan", "--output-format", "json",
+             "--model", (spec.get("backend") or {}).get("model") or AGY_DEFAULT_MODEL], None, home, env)
 
 
 def agy_parse(spec, r, text):
@@ -392,7 +396,7 @@ def scratch_home(prefix):
 
 
 def exec_backend(runner, spec, prompt, cwd, timeout, env):
-    """(status, out, err, rc) of one backend run. status: ok | timeout | limit | auth (the last two set the runner aside) | error."""
+    """(status, out, err, rc) of one backend run. status: ok | timeout | limit | auth (limit and auth set the runner aside) | model | error."""
     b = BACKENDS[runner]
     refused = b["refuse"](spec)
     if refused:
@@ -407,6 +411,10 @@ def exec_backend(runner, spec, prompt, cwd, timeout, env):
         for status, hit in (("limit", limit_hit), ("auth", auth_hit)):
             if hit(r.returncode, out, r.stderr):
                 return status, out, r.stderr, r.returncode
+        if runner == "agy":
+            failed, answer = _answer(r.returncode, out)
+            if failed and re.search(r"(?im)^(?:error: )?invalid model selection \(--model ", answer + "\n" + r.stderr):
+                return "model", out, r.stderr, r.returncode
         return "ok", b["parse"](spec, r, out), r.stderr, r.returncode
 
 
@@ -449,6 +457,9 @@ def dispatch_agent(spec, prompt, cwd, timeout=None, env=None, on_failover=None):
         if status in ("limit", "auth"):
             block_runner(runner, out, err, status)
             note_failover(spec, backends, i, "usage limit" if status == "limit" else "not signed in", on_failover)
+            continue
+        if status == "model":
+            note_failover(spec, backends, i, "configured model rejected", on_failover)
             continue
         if spec.get("json"):
             try:
@@ -506,8 +517,7 @@ def auth_allowed(k, job, ns, adir):
     task's own files under approved/<task>/, and register the replacement (the script enforces the attempt cap and the
     same-failure rule there). It cannot touch secrets, other namespaces or other people's Jobs."""
     a = str(_m_state.APPROVED).rstrip("/")                    # all task dirs: a next-stage task needs its own manifest dir
-    pats = [k + " apply:*", k + " delete job %s:*" % job,
-            "kubectl apply:*", "kubectl delete job %s:*" % job,
+    pats = [k + " create:*", "nrp-monitor delete-owned-job %s --namespace %s" % (job, ns),
             "nrp-monitor add:*", "nrp-monitor list", "nrp-watchdog add:*", "nrp-watchdog list", "tar czf:*", "tar tzf:*", "diff:*", "ls:*", "cat %s/:*" % a, "python3 -m py_compile:*"]
     out = ["Bash(%s)" % p for p in pats]
     out += ["Read(/%s/**)" % a, "Edit(/%s/**)" % a]     # leading // = absolute path; Edit rules cover Write too
@@ -520,7 +530,7 @@ def pod_allowed(pod, owner_job):
          "Bash(%s exec %s -- nvidia-smi:*)" % (k, pod), "Bash(%s delete pod %s)" % (k, pod),
          "Bash(nrp-util-check:*)"]
     if owner_job:
-        a += ["Bash(%s get job %s:*)" % (k, owner_job), "Bash(%s delete job %s)" % (k, owner_job)]
+        a += ["Bash(%s get job %s:*)" % (k, owner_job), "Bash(nrp-monitor delete-owned-job %s --namespace %s)" % (owner_job, _m_state.NS)]
     return a
 
 

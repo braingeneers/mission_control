@@ -304,6 +304,25 @@ def handoff_attach(t, text, thin, source):
     _m_state.tev(t, "handoff accepted (%d characters in the Registrar%s)" % (handoff_chars(handoff_body(handoff_split(text), "Registrar")), ", thin" if thin else ""))
 
 
+def handoff_replace(t, text, thin, source):
+    """Replace the Registrar of an attached handoff (a person, after a code fix); the agents' Fix log, Continuation and For the owner
+    sections stay. handoff.orig.md (the restore source) and the stored hash follow the new Registrar. Inside task_txn."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    d = _m_state.task_dir(t["name"])
+    current = d / "handoff.md"
+    new_secs = handoff_split(text)
+    if current.exists():
+        secs = handoff_set(handoff_split(current.read_text()), "Registrar", handoff_body(new_secs, "Registrar"))
+        merged = handoff_join(secs)
+    else:
+        merged = text
+    handoff_write(current, merged)
+    handoff_write(d / "handoff.orig.md", text)
+    t["handoff"].update(registrar_sha256=handoff_sha(handoff_split(merged)), thin=thin, replaced=_m_state.now(), source=str(source))
+    _m_state.tev(t, "handoff Registrar replaced by a person (%d characters%s); agent sections kept"
+                 % (handoff_chars(handoff_body(new_secs, "Registrar")), ", thin" if thin else ""))
+
+
 def handoff_clean(s, limit):
     """Agent text for the file: control characters out, nothing that can open a heading, a fence or a comment (an entry must not
     be able to start a new section or hide the rest of the file)."""
@@ -581,7 +600,7 @@ def wake_text(t, event, harness="claude"):
         return ("[NRP monitor GPU ALARM: automated, from the monitor script, not from the owner. Highest priority: handle this before anything "
                 "else in this chat.]\n%s\nThis is not a judgment call: stopping the Job is required. After you have deleted it and recorded what "
                 "must change (LOG/PLAN beside the work), run `nrp-monitor wake-review %s --by coordinator --why TEXT`. Resubmit only with the "
-                "changed design and inside the plan's approval; if the redesign is a decision that is Hunter's, say so in one line and use "
+                "changed design and inside the plan's approval; if the redesign is the owner's decision, say so in one line and use "
                 "`nrp-monitor task needs-owner`." % (body, n))[:3000]
     if kind == "red_alert":
         return ("[NRP monitor RED ALERT: automated, from the monitor script, not from the owner. Highest priority: handle this before "
@@ -592,8 +611,8 @@ def wake_text(t, event, harness="claude"):
     tail = ("\nUse your judgment on what to do next. "
             "Usually you can and should keep going now, in this turn: no later turn follows this message, so work you defer will not happen "
             "until someone asks. After handling this wake, record `nrp-monitor wake-review %s --by rule|agent|coordinator --why TEXT`. Continue the plan's next steps inside its approved range and the task's approval (review outputs, fix, "
-            "resume, register the next step). Stop only at a stop_for_hunter step, a decision that is Hunter's, or a fix that needs "
-            "tools you do not have here; then say in one line what is needed, and use `nrp-monitor task needs-owner` only if he must act.\n" % n) + (
+            "resume, register the next step). Stop only at a stop_for_owner step, the owner's decision, or a fix that needs "
+            "tools you do not have here; then say in one line what is needed, and use `nrp-monitor task needs-owner` only if the owner must act.\n" % n) + (
                "This wake is a visible turn in the owner's T3 chat with this chat's normal tools: finish the whole fix yourself (rebuild and "
                "upload pinned code, edit the manifest, resume). If you still cannot finish, put \"NEEDS YOU:\" and the one thing needed at the "
                "top of your reply; the owner sees this chat." if harness == "t3-cli" else
@@ -703,6 +722,45 @@ def wake_t3(target, text):
 WAKE_EXEC = {"claude": wake_session, "codex": wake_session, "t3-cli": wake_t3}     # tests replace these; the T3 relay is the webhook path below
 
 
+def stale_util_wake(task, event):
+    """Return a reason only when a pod-specific NRP warning is no longer current."""
+    from . import cluster
+
+    if event.get("event_type") != "util_nrp":
+        return None
+    observation = event.get("observation")
+    if observation:
+        stage = next((s for s in task.get("stages", []) if s["id"] == observation["stage"]), {})
+        if stage.get("state") != "running" or stage.get("submitted") != observation["submitted"]:
+            return "stage %s is no longer running the observed submission" % observation["stage"]
+        pod = observation["pod"]
+    else:
+        # Older band warnings carried only the checker output in the summary.
+        legacy = re.search(r"mean/request: LOW ([a-z0-9][a-z0-9.-]*)\b", event.get("summary") or "")
+        if not legacy:
+            return None
+        pod = legacy.group(1)
+
+    try:
+        result = cluster.kubectl("-n", task["namespace"], "get", "pod", pod, "-o", "json",
+                                 "--ignore-not-found", timeout=10)
+        if result.returncode:
+            raise WakeError("could not verify observed pod %s (kubectl rc %d)" % (pod, result.returncode))
+        if not result.stdout.strip():
+            return "observed pod %s no longer exists" % pod
+        doc = json.loads(result.stdout)
+        metadata = doc["metadata"]
+        phase = doc["status"]["phase"]
+        uid = metadata["uid"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        raise WakeError("could not verify observed pod %s (%s)" % (pod, type(exc).__name__)) from exc
+    if observation and observation.get("uid") and uid != observation["uid"]:
+        return "observed pod %s was replaced" % pod
+    if metadata.get("deletionTimestamp") or phase != "Running":
+        return "observed pod %s is no longer running" % pod
+    return None
+
+
 def process_task_webhooks(a, st):
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -715,13 +773,28 @@ def process_task_webhooks(a, st):
         target = wake_target(t) or {"harness": "t3"}                   # no target: the webhook path fails and is counted like any failed wake
         for event in (t.get("webhook_outbox") or [])[:10]:
             current = _m_state.task_load(n) or {}
-            if (current.get("status") == "cancelled" and event.get("event_type") != "plan-fallback") or (current.get("status") == "done" and event.get("event_type") not in ("done", "plan-fallback")):
+            if not any(e["event_id"] == event["event_id"] for e in current.get("webhook_outbox", [])):
+                continue
+            terminal = (
+                (current.get("status") == "cancelled" and event.get("event_type") != "plan-fallback")
+                or (current.get("status") == "done" and event.get("event_type") not in ("done", "plan-fallback"))
+            )
+            try:
+                stale = "terminal task" if terminal else stale_util_wake(current, event)
+            except WakeError as exc:
+                _m_state.log("task %s wake delayed: %s" % (n, exc))
+                wake_failed(n, event, str(exc))
+                continue
+            if stale:
                 def discard(cur):
                     cur["webhook_outbox"] = [e for e in cur.get("webhook_outbox", []) if e.get("event_id") != event["event_id"]]
                     (cur.get("wake_tries") or {}).pop(event["event_id"], None)
-                    _m_state.tev(cur, "ignored queued %s wake for terminal task" % event.get("event_type"))
+                    for stage in cur.get("stages", []):
+                        if stage.get("nrp_woken") == event["event_id"]:
+                            stage.pop("nrp_woken")
+                    _m_state.tev(cur, "ignored queued %s wake: %s" % (event.get("event_type"), stale))
                 _m_state.task_txn(n, discard)
-                _m_notify.digest("wake-ignored", "queued %s wake for terminal task" % event.get("event_type"), n)
+                _m_notify.digest("wake-ignored", "queued %s wake: %s" % (event.get("event_type"), stale), n)
                 continue
             try:
                 usage = None

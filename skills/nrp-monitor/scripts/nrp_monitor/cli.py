@@ -1,8 +1,11 @@
 """nrp-monitor: agent-free NRP monitoring, approved tasks (no model runs unless something needs a decision)."""
 import fcntl
+import os
+import shlex
 import re
 import shutil
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -37,7 +40,39 @@ def origin_ids(origin):
     return ids
 
 
+def cmd_delete_owned_job(args):
+    result = _m_cluster.delete_owned_job(args.namespace, args.job, wait=True)
+    if result.stdout:
+        print(result.stdout.rstrip())
+    if result.stderr:
+        print(result.stderr.rstrip(), file=sys.stderr)
+    return result.returncode
+
+
+def warn_version_mismatch():
+    binary = os.environ.get("NRP_MONITOR_BINARY_VERSION")
+    try:
+        recorded = (_m_state.STATE / "SKILL_VERSION_PATH").read_text().strip()
+    except OSError:
+        recorded = ""
+    candidates = [Path.home() / directory / "skills/nrp-monitor/VERSION"
+                  for directory in (".claude", ".agents", ".codex")]
+    if recorded:
+        candidates.insert(0, Path(recorded))
+    for path in candidates:
+        try:
+            skill = path.read_text().strip()
+        except OSError:
+            continue
+        if binary and skill and skill != binary:
+            update = path.parent / "scripts/install.sh"
+            print("WARNING: nrp-monitor binary %s differs from skill %s. Update with %s" %
+                  (binary, skill, shlex.quote(str(update))))
+        break
+
+
 def cmd_status(a):
+    warn_version_mismatch()
     # --quiet is the session-start hook. Global notices (bad nodes, owner waits, runner usage) go to the one main chat
     # (`nrp-monitor main-chat`); any other chat sees its own items and a pointer to the digest. Plain `status` shows everything.
     here = session_ids()
@@ -64,6 +99,12 @@ def cmd_status(a):
     # counts are registrations, not Kubernetes Jobs: a task covers many Jobs (its stages), a legacy `add` covers one
     n_stage_jobs = sum(1 for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if s["state"] == "running")
     desc = "%d task(s) (%d running stage Job(s)) and %d legacy watched job(s) active" % (len(tasks), n_stage_jobs, len(watching))
+    n_reship = sum(1 for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if _m_state.stage_label(s) == "waiting for reship")
+    if n_reship:
+        desc += "; %d stage(s) waiting for reship (`nrp-task reship JOB`)" % n_reship
+    job_waits = [(n, s) for n in tasks for s in (_m_state.task_load(n) or {}).get("stages", []) if _m_state.stage_label(s) == "waiting for Job"]
+    if job_waits:
+        desc += "; %d stage(s) waiting for a same-name Job" % len(job_waits)
     if active and (age is None or age > _m_state.HEART_WARN_S):
         print("WARNING: nrp-monitor %s but %s; nothing is being submitted, checked or notified. Start: "
               "sh -c 'while :; do nrp-monitor run; sleep 300; done'" %
@@ -103,6 +144,9 @@ def cmd_status(a):
                   "; NO runner left, agent work is waiting" if no_runner else "; work uses the next runner"))
         else:
             hidden.append("runner usage")
+    if job_waits and main:
+        for n, s in job_waits[:5]:
+            print("nrp-monitor: task %s stage %s is pending: %s" % (n, s["id"], s["job_wait"]))
     pointer()
     if not a.quiet:
         print("ok: heartbeat %s, %s" % ("none" if age is None else _m_state.ago(hb) + " ago", desc))
@@ -129,6 +173,7 @@ def cmd_run(a):
         return cmd_run_pass(a)
     finally:
         _m_state.S3_PASS = None
+        _m_state.S3_PASS_AT = None
 
 
 def cmd_run_pass(a):
@@ -145,35 +190,53 @@ def run_pass(a):
         return 0                                                              # another pass is running
     st = _m_state.load()
     _m_state.PASS.clear()
+    _m_state.PASS_TASK_S.clear()
     t0 = _m_state.now()
-    try:
-        _m_s3.s3_prepass(a)                                                         # success markers/gates checked once; in-cluster fallback if S3 is unreachable from here
-    except Exception as e:
-        _m_state.log("s3_prepass error: %s: %s" % (type(e).__name__, str(e)[:150]))
+    steps = []                                                                # (step name, seconds) in run order, for the one-line pass summary
+
+    def timed(name, fn, *args, typed=False):
+        t1 = time.monotonic()
+        try:
+            fn(*args)
+        except Exception as e:
+            _m_state.log("%s error: %s" % (name, ("%s: %s" % (type(e).__name__, str(e)[:150])) if typed else str(e)[:150]))
+        steps.append((name, time.monotonic() - t1))
 
     def beat(tag):
         if not a.dry_run:
             _m_state.write_heartbeat("%s %s" % (tag, " ".join("%s=%s" % kv for kv in sorted(_m_state.PASS.items())) or "idle"))
-    try:
-        _m_red_alert.process_red_alert(a, st)                                          # NRP's admission verdict first: it gates every submit below
-    except Exception as e:
-        _m_state.log("process_red_alert error: %s: %s" % (type(e).__name__, str(e)[:150]))
+    timed("s3_prepass", _m_s3.s3_prepass, a, typed=True)                                  # success markers/gates checked once; in-cluster fallback if S3 is unreachable from here
+    timed("process_red_alert", _m_red_alert.process_red_alert, a, st, typed=True)         # NRP's admission verdict first: it gates every submit below
     rest = (_m_task_pass_.process_tasks, _m_task_cleanup.prune_clones, _m_plan_wakes.process_continuations, _m_wake.process_task_webhooks) if a.tasks_only else (_m_legacy.check_pods, _m_task_pass_.process_tasks, _m_task_cleanup.prune_clones, _m_plan_wakes.process_continuations, _m_wake.process_task_webhooks, _m_legacy.check_jobs,
                                                                          _m_util.check_orphans)
-    for fn in (_m_cluster.check_namespace_configmaps, *rest):
-        try:
-            fn(a, st)
-        except Exception as e:
-            _m_state.log("%s error: %s" % (fn.__name__, str(e)[:150]))
+    from . import sizing, sizing_health
+    for fn in (_m_cluster.check_namespace_configmaps, sizing_health.observe_account, sizing.advance_waves,
+               lambda a_, st_: None if a_.dry_run else _m_util.due_nrp_stops(), *rest):
+        name = "due_nrp_stops" if fn.__name__ == "<lambda>" else fn.__name__
+        timed(name, fn, a, st)
         beat("after-" + fn.__name__)
+    summary = pass_timing_line(steps, time.time() - t0)
     if not a.dry_run:
         save_merged(st)
         beat("pass-ok %ds" % (_m_state.now() - t0))
+        _m_state.log(summary)
         try:
             _m_notify.daily_digest(a)
         except Exception as e:
             _m_state.log("digest error: %s" % str(e)[:150])
+    else:
+        print(summary)
     return 0
+
+
+def pass_timing_line(steps, total, top=3):
+    """One monitor.log line per pass: the total, the pass counters and the slowest steps (then the slowest tasks inside process_tasks)."""
+    slow = sorted(steps, key=lambda x: -x[1])[:top]
+    line = "pass-ok %ds tasks=%s; slowest steps: %s" % (round(total), _m_state.PASS.get("tasks", 0), ", ".join("%s %.0fs" % (n, v) for n, v in slow))
+    tasks = sorted(_m_state.PASS_TASK_S.items(), key=lambda x: -x[1])[:top]
+    if tasks:
+        line += "; slowest tasks: " + ", ".join("%s %.0fs" % (n, v) for n, v in tasks)
+    return line
 
 
 def cmd_add(a):

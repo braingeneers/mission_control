@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def cmd_task_list(a):
         print("no tasks")
     for n in names:
         t = _m_state.task_load(n)
-        print("%-12s %-28s %s  retries %d/%d  %s  <%s>" % (t["status"], n, ", ".join("%s=%s" % (s["id"], s["state"]) for s in t["stages"])[:70],
+        print("%-12s %-28s %s  retries %d/%d  %s  <%s>" % (t["status"], n, ", ".join("%s=%s" % (s["id"], _m_state.stage_label(s)) for s in t["stages"])[:70],
               len(t["attempts"]), t["max_retries"], (t.get("reason") or "")[:80],
               (t.get("origin") or {}).get("title") or _m_state.ORIGIN_MISSING))
     return 0
@@ -49,13 +50,21 @@ def cmd_task_watch(a):
 
 
 def cmd_task_code(a):
-    """`task code NAME [--pkg-dir D] [--extra-pkg-dir D ...] [--replace]`: declare the code dirs `nrp-task reship` packs for a task registered
-    without them (for example finetune/ from another repo). Relative = inside the task's clone (added to its sparse checkout), absolute = another checkout."""
-    from . import nrp_task as _m_nrp_task  # Local import breaks orchestration cycle; patches stay on the defining module.
+    """Declare clone-relative shipping directories or update legacy adapter paths."""
+    from . import code_shipping
     t = _m_state.task_load(a.name)
     if not t or not t.get("code"):
         sys.exit("no task %s with a code clone" % a.name)
     code = dict(t["code"])
+    if a.dir and (a.pkg_dir or a.extra_pkg_dir):
+        sys.exit("declare generic directories with --dir or legacy directories with the adapter flags")
+    if a.dir:
+        code.pop("pkg_dir", None)
+        code.pop("extra_pkg_dirs", None)
+        code["dirs"] = list(dict.fromkeys(([] if a.replace else code.get("dirs", [])) + a.dir))
+        code["adapter"] = "generic"
+    if a.bundle_prefix:
+        code["bundle_prefix"] = a.bundle_prefix
     if a.pkg_dir:
         code["pkg_dir"] = a.pkg_dir
     new = list(a.extra_pkg_dir or [])
@@ -64,28 +73,68 @@ def cmd_task_code(a):
     if bad:
         sys.exit("task code refused: " + "; ".join(bad))
     clone = Path(code["clone"])
-    for x in code["extra_pkg_dirs"]:
+    for x in code.get("dirs", []) + code["extra_pkg_dirs"]:
         if not os.path.isabs(os.path.expanduser(x)) and not (clone / x).is_dir() and code.get("subdir"):
             _m_task_registry.git("sparse-checkout", "add", x, cwd=str(clone))
             _m_task_registry.git("checkout", "-q", cwd=str(clone))
+        if x in code.get("dirs", []) and ((clone / x).is_symlink() or (clone / x).exists()) and not code_shipping.dir_ok(clone, x):
+            sys.exit("task code refused: " + code_shipping.dir_error(x) + code_shipping.DIR_HINT)
         if not os.path.isabs(os.path.expanduser(x)) and not (clone / x).is_dir():
-            sys.exit("task code refused: %s is not in the task's code clone %s (it must be committed in %s)" % (x, clone, code["repo"]))
+            sys.exit("task code refused: %s is not in the task's code clone %s (it must be committed in %s)%s"
+                     % (x, clone, code["repo"], code_shipping.DIR_HINT if x in code.get("dirs", []) else ""))
     try:
-        _m_nrp_task.reship_dirs(code)
+        adapter = code_shipping.shipping_adapter(code, t["stages"][0]["manifest"])
+        if adapter:
+            pkg, extras = adapter.reship_dirs(code)
+            dirs = [pkg, *extras]
+        else:
+            _, dirs = code_shipping.code_dirs(code)
     except _m_state.ChainError as e:
         sys.exit("task code refused: %s" % e)
-    if not _m_state.task_txn(a.name, lambda t: (t["code"].update({k: code[k] for k in ("pkg_dir", "extra_pkg_dirs") if code.get(k)}),
-                                      _m_state.tev(t, "code dirs declared by operator: pkg %s, extra %s" % (code.get("pkg_dir") or "default", ", ".join(code["extra_pkg_dirs"]) or "none")))):
+    fields = ("adapter", "dirs", "bundle_prefix", "pkg_dir", "extra_pkg_dirs")
+    declared = ", ".join(map(str, dirs))
+    def update(t):
+        for key in fields:
+            if key in code:
+                t["code"][key] = code[key]
+            else:
+                t["code"].pop(key, None)
+        _m_state.tev(t, "code dirs declared by operator: " + declared)
+
+    if not _m_state.task_txn(a.name, update):
         sys.exit("no task %s" % a.name)
-    print("task %s: reship packs %s%s" % (a.name, code.get("pkg_dir") or "predictor_v3 (default)", " + " + ", ".join(code["extra_pkg_dirs"]) if code["extra_pkg_dirs"] else ""))
+    print("task %s: reship packs %s" % (a.name, declared))
+    return 0
+
+
+def cmd_task_code_cleanup(a):
+    from . import code_shipping
+
+    task = _m_state.task_load(a.name)
+    if not task:
+        sys.exit("no task %s" % a.name)
+    try:
+        code_shipping.cleanup_task_code(task, dry_run=a.dry_run)
+    except (_m_state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit("code cleanup refused: %s" % exc)
     return 0
 
 
 def cmd_task_stage(a):
-    """Update a registered stage's resumability, node exclusions or exact S3 done marker."""
+    """Update a registered stage's resumability, node exclusions or exact S3 done marker, or its batch-size declarations (input_bytes,
+    input_gb, sizing.work_unit: see stage_sizing.py), one stage or many from a TASK.json (--from-task)."""
     t = _m_state.task_load(a.name)
     if not t:
         sys.exit("no task %s" % a.name)
+    sizing_flags = [k for k in ("input_bytes", "input_gb", "work_unit", "from_task") if getattr(a, k, None)]
+    if sizing_flags:
+        from . import stage_sizing as _m_stage_sizing
+        if a.resumable or getattr(a, "exclude_node", None) or getattr(a, "done_s3", None) is not None:
+            sys.exit("give the sizing options (--input-bytes, --input-gb, --work-unit, --from-task) in their own command, apart from "
+                     "--resumable / --exclude-node / --done-s3")
+        return _m_stage_sizing.cmd_stage_sizing(a)
+    if not a.stage:
+        sys.exit("give a STAGE (or --from-task FILE for the sizing fields of many stages)")
     if not any(s["id"] == a.stage for s in t["stages"]):
         sys.exit("task %s has no stage %s (stages: %s)" % (a.name, a.stage, ", ".join(s["id"] for s in t["stages"])))
     nodes = getattr(a, "exclude_node", None) or []
@@ -97,7 +146,7 @@ def cmd_task_stage(a):
         if done_s3 in (_m_state.tstage(t, a.stage).get("after_s3") or []):
             sys.exit("done_s3 repeats one of the stage's after_s3 URIs (it would never be submitted)")
     if not a.resumable and not nodes and done_s3 is None:
-        sys.exit("nothing to change: pass --resumable, --exclude-node NODE or --done-s3 URI")
+        sys.exit("nothing to change: pass --resumable, --exclude-node NODE, --done-s3 URI, --input-bytes N, --input-gb X, --work-unit items|bytes or --from-task FILE")
     for node in nodes:
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", node):
             sys.exit("invalid node name")
@@ -136,7 +185,9 @@ def cmd_task_show(a):
         print("previous origin (%s): %s" % (old.get("replaced_at", "?"), _m_wake.origin_plain(old)))
     if t.get("reason"):
         print("reason: " + t["reason"])
-    if (t.get("code") or {}).get("extra_pkg_dirs") or (t.get("code") or {}).get("pkg_dir"):
+    if (t.get("code") or {}).get("dirs"):
+        print("code dirs reship packs: " + ", ".join(t["code"]["dirs"]))
+    elif (t.get("code") or {}).get("extra_pkg_dirs") or (t.get("code") or {}).get("pkg_dir"):
         print("code dirs reship packs: pkg %s; extra %s" % (t["code"].get("pkg_dir") or "default", ", ".join(t["code"].get("extra_pkg_dirs") or []) or "none"))
     print("postcheck: " + json.dumps(t.get("postcheck_result")))
     print("stage outputs: " + json.dumps({s["id"]: s.get("outputs", {}) for s in t["stages"]}))
@@ -152,10 +203,18 @@ def cmd_task_show(a):
             print("  util waiver %s %s until %s (given %s): %s" % ("ACTIVE" if _m_util.waiver_active(t, w) else "ended", w.get("job", "?"), _m_state.iso(w["until"]) if w.get("until") else "?",
                   _m_state.iso(w["at"]) if w.get("at") else "?", (w.get("reason") or "")[:200]))
     for s in t["stages"]:
-        print("  %-14s %-8s %s attempt %d  %s" % (s["id"], s["state"], s["job"], s.get("attempt", 1), s["manifest"]))
+        print("  %-14s %-8s %s attempt %d  %s" % (s["id"], _m_state.stage_label(s), s["job"], s.get("attempt", 1), s["manifest"]))
+        provenance = s.get("done_code") or s.get("submitted_code")
+        if provenance:
+            unpushed = provenance.get("NRP_CODE_PUSHED") == "false"
+            print("    code commit %s%s" % (provenance.get("NRP_CODE_COMMIT", "?"),
+                                             " (unpushed, debug only)" if unpushed else ""))
         if s["state"] == "pending" and s.get("after_s3"):                 # gate on another task's success marker
             for u in (s["waiting_on"] if "waiting_on" in s else s["after_s3"]):
                 print("      waiting-on %s" % u)
+        why = _m_state.stage_wait_reason(t, s)
+        if why:
+            print("      pending because: %s" % why)
     for x in t["attempts"]:
         print("  retry: %s [%s] %s -> %s" % (x["job"], x["cls"], x["detail"][:100], x["fix"][:120] + " fp=" + str(x.get("fingerprint"))))
     for r in t.get("agent_runs", [])[-3:]:
@@ -193,6 +252,11 @@ def cmd_task_resume(a):
             return False
         who[0] = "the coordinator chat" if t["status"] == "WITH_COORDINATOR" else "a person"
         t.pop("queue_hold", None)
+        if getattr(a, "release_record_hold", False):
+            for digest in list(t.get("sizing_oom_holds") or {}):
+                t["sizing_oom_holds"].pop(digest)
+                t.setdefault("sizing_oom_released", {})[digest] = _m_state.now()
+                _m_state.tev(t, "sizing record hold released by %s (OOM events up to now no longer count)" % who[0])
         for s in t["stages"]:
             if s.get("nrp_stopped") or s.get("nrp_woken") or s.get("util_deleted"):
                 for key in ("nrp_flag_since", "nrp_stopped", "nrp_woken"):
@@ -260,8 +324,10 @@ def cmd_task_handoff(a):
     t = _m_state.task_load(a.name)
     if not t:
         sys.exit("no task %s" % a.name)
-    if t.get("handoff"):
-        sys.exit("task %s already has a handoff: the Registrar is written once and agents only add to the other sections" % a.name)
+    replace = bool(getattr(a, "replace", False)) and bool(t.get("handoff"))
+    if t.get("handoff") and not replace:
+        sys.exit("task %s already has a handoff: the Registrar is written once and agents only add to the other sections "
+                 "(a person can replace it after a code fix: `nrp-monitor task handoff %s FILE --replace`)" % (a.name, a.name))
     try:
         text, thin, why = _m_wake.handoff_load(a.file, str(Path.cwd() / "x"))
     except _m_state.ChainError as e:
@@ -277,20 +343,122 @@ def cmd_task_handoff(a):
     src = _m_wake.handoff_path(a.file, str(Path.cwd() / "x"))
 
     def attach(t):
+        if replace:
+            if not t.get("handoff"):
+                return False
+            _m_wake.handoff_replace(t, text, thin, src)
+            return None
         if t.get("handoff"):
             return False
         _m_wake.handoff_attach(t, text, thin, src)
     if not _m_state.task_txn(a.name, attach):
         sys.exit("task %s changed while attaching; run `nrp-monitor task show %s`" % (a.name, a.name))
+    if replace:
+        from . import notify as _m_notify
+        _m_notify.digest("handoff-replaced", "handoff Registrar of %s replaced by a person (agent sections kept)" % a.name, a.name)
+        print("handoff Registrar replaced on %s (copy: %s); the Fix log, Continuation and For the owner sections were kept"
+              % (a.name, _m_state.task_dir(a.name) / "handoff.md"))
+        return 0
     print("handoff attached to %s (copy: %s)" % (a.name, _m_state.task_dir(a.name) / "handoff.md"))
     return 0
 
 
+def _job_word(job):
+    """running / failed / complete / pending, from a Job object's status."""
+    st = job.get("status") or {}
+    conds = {c.get("type"): c.get("status") for c in st.get("conditions") or []}
+    if conds.get("Complete") == "True":
+        return "complete"
+    if conds.get("Failed") == "True":
+        return "failed"
+    return "running" if st.get("active") else "pending"
+
+
+def _cancel_delete_jobs(t, report):
+    """Under task_txn, after the cancel transition: delete every stage Job that still exists, saving logs and evidence first
+    (stage_jobs.delete_stage_job also checks the owner and UID and refuses when the saved record is missing). Never raises: each Job
+    ends as a line in `report` ("deleted" | "gone" | "refused" | "error", Job, text) and a task event, so the cancel always stands."""
+    from . import cluster as _m_cluster
+    from . import stage_jobs as _m_stage_jobs
+    seen = set()
+    for s in t.get("stages", []):
+        job = s.get("job")
+        if not job or job in seen:
+            continue
+        seen.add(job)
+        try:
+            live, err = _m_cluster.job_object(job, t["namespace"])
+            if err:
+                report.append(("error", job, "could not tell whether it exists: %s" % err))
+                _m_state.tev(t, "cancel: Job %s (stage %s) not checked: %s" % (job, s["id"], err))
+                continue
+            if live is None:
+                report.append(("gone", job, "no live Job"))
+                continue
+            word = _job_word(live)
+            logs = _m_state.task_dir(t["name"]) / "logs" / ("%s-a%d.txt" % (job, _m_stage_jobs.job_attempt(s)))
+            r = _m_stage_jobs.delete_stage_job(t, s, "task cancelled by a person")
+            if r.returncode and "NotFound" not in (r.stderr or ""):
+                why = (r.stderr or "").strip()[:200] or "kubectl rc=%d" % r.returncode
+                kind = "refused" if why.startswith("refused") else "error"
+                report.append((kind, job, "%s (%s Job, stage %s)" % (why, word, s["id"])))
+                _m_state.tev(t, "cancel: Job %s (stage %s, %s) NOT deleted: %s" % (job, s["id"], word, why))
+            else:
+                report.append(("deleted", job, "%s Job of stage %s; logs saved to %s" % (word, s["id"], logs)))
+                _m_state.tev(t, "cancel: deleted %s Job %s (stage %s); logs saved to %s" % (word, job, s["id"], logs))
+        except Exception as e:   # a failure here must never undo the cancel
+            why = "%s: %s" % (type(e).__name__, str(e)[:200])
+            report.append(("error", job, why))
+            _m_state.tev(t, "cancel: Job %s (stage %s) NOT deleted: %s" % (job, s["id"], why))
+
+
 def cmd_task_cancel(a):
+    """`task cancel NAME [--keep-jobs]`: cancel the task and delete its live Jobs (logs and evidence saved first, owner and UID checked).
+    The cancel always stands; a Job that cannot be deleted is printed with its reason and the exit code is 1. Run again to retry.
+    The deletion runs while no monitor pass is running and no submit is in progress (the pass lock and the submit slot); when a pass is
+    running the task is still cancelled (a pass never touches a cancelled task) and the Jobs are left for a second run."""
     from .task import model as _m_task_model  # Local import breaks orchestration cycle; patches stay on the defining module.
-    if not _m_state.task_txn(a.name, lambda t: _m_task_model.transition(t, "cancel", "cancelled by a person")):
+    from . import stage_jobs as _m_stage_jobs
+    if getattr(a, "keep_jobs", False):
+        if not _m_state.task_txn(a.name, lambda t: _m_task_model.transition(t, "cancel", "cancelled by a person (--keep-jobs: Jobs left running)")):
+            sys.exit("no task %s" % a.name)
+        print("task %s cancelled; --keep-jobs: no Job deleted" % a.name)
+        return 0
+    report = []
+
+    def cancel(t, delete):
+        _m_task_model.transition(t, "cancel", "cancelled by a person")
+        if delete:
+            _cancel_delete_jobs(t, report)
+    _m_state.STATE.mkdir(parents=True, exist_ok=True)
+    busy = False
+    with open(_m_state.LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            busy = True
+        if busy:
+            ok = _m_state.task_txn(a.name, lambda t: cancel(t, False))
+        else:
+            with _m_stage_jobs.submit_slot():
+                ok = _m_state.task_txn(a.name, lambda t: cancel(t, True))
+    if not ok:
         sys.exit("no task %s" % a.name)
-    print("task %s cancelled; nothing deleted" % a.name)
+    if busy:
+        print("task %s cancelled, but a monitor pass is running, so no Job was deleted; run `nrp-monitor task cancel %s` again after it "
+              "finishes (the monitor never submits for a cancelled task)" % (a.name, a.name))
+        return 1
+    live = [r for r in report if r[0] != "gone"]
+    for kind, job, text in live:
+        print("%s Job %s: %s" % (kind.upper(), job, text))
+    bad = [r for r in report if r[0] in ("refused", "error")]
+    if bad:
+        for kind, job, text in bad:
+            print("FAILED %s Job %s: %s" % (kind, job, text), file=sys.stderr)
+        print("task %s cancelled, but %d Job(s) were NOT deleted (listed above). Fix the cause and run `nrp-monitor task cancel %s` again, "
+              "or leave them to a person." % (a.name, len(bad), a.name), file=sys.stderr)
+        return 1
+    print("task %s cancelled; %s" % (a.name, ("%d Job(s) deleted" % len(live)) if live else "no live Job to delete"))
     return 0
 
 
@@ -361,6 +529,29 @@ def cmd_origin(a):
         moved = _m_main_chat.transfer(replaced[0], new, by=_m_main_chat.acting_by(a))
         if moved:
             print(moved)
+    return 0
+
+
+def cmd_oom_limit(a):
+    """`task oom-limit NAME STAGE --from-applied`: lower every recorded `oom@X` limit of the stage that is larger than the limit its applied
+    sizing gave the pod to that limit (the monitor does the same for provable cases every pass)."""
+    from . import sizing as _m_sizing
+    from . import state as _m_state
+    t = _m_state.task_load(a.name)
+    stage = next((x for x in (t or {}).get("stages", []) if x["id"] == a.stage), None)
+    if not stage:
+        print("no stage %s in task %s" % (a.stage, a.name))
+        return 1
+    applied = (stage.get("sizing_applied") or {}).get("resources") or {}
+    if not applied:
+        print("stage %s has no applied sizing (sizing_applied) to read the limit from" % a.stage)
+        return 1
+    if len(applied) > 1 and not a.container:
+        print("stage %s sizes %d containers (%s); name the OOMKilled one with --container" % (a.stage, len(applied), ", ".join(sorted(applied))))
+        return 1
+    done = _m_sizing.correct_stale_oom_limits(a.name, a.stage, only_applied=True, container=a.container)
+    print("\n".join(done) if done else "nothing to correct: no oom@ limit of stage %s is larger than its applied limit %s"
+          % (a.stage, _m_sizing.mem_shown(_m_sizing.stage_applied_limit(stage, a.container))))
     return 0
 
 

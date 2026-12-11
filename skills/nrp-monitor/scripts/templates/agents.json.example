@@ -1,7 +1,7 @@
 {
   "runners": ["claude", "codex"],
   "tiers": {
-    "triage": [{"runner": "gemini", "model": "gemini-3.8-flash", "thinking": "lowest"}, {"runner": "claude", "model": "haiku"}],
+    "triage": [{"runner": "agy", "model": "gemini-4-hydrogen-low"}, {"runner": "claude", "model": "haiku"}],
     "task":   [{"runner": "claude", "model": "sonnet"}, {"runner": "codex", "model": "gpt-6.1-sol"}],
     "deputy": [{"runner": "claude", "model": "sonnet"}]
   },

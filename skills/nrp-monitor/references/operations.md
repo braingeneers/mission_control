@@ -5,7 +5,10 @@
 - Submit stages whose `after` and `after_s3` conditions hold, while fewer than `max_concurrent_jobs` of the user's Jobs are
   unfinished (400 in the shared policy; a local override may lower it; utilization.md).
 - Mark a stage done only when every `done_s3` object exists (exact `head-object`); an Indexed Job counts as succeeded
-  only when all its completions are done.
+  only when all its completions are done. A Job that succeeded is called an `outputs` failure only after exact HEADs that
+  bypass the pass cache answered 404 four times, 20 s apart; any other answer (403, 5xx, timeout) is an infra retry. The
+  failure names the endpoint, bucket/key and HEAD result.
+- Every pass writes one `pass-ok` line to monitor.log: total seconds, task count, the 3 slowest steps and the 3 slowest tasks.
 - Save the last log lines and `kubectl describe` of each Job, then delete finished Jobs by name (only its own).
 - Check utilization (see utilization.md).
 - When a task finishes: record it, start the continuation (`on_done`, `followup`) if declared, otherwise list it in the
@@ -18,10 +21,9 @@ NRP's own verdict is the signal. About every 10 minutes the pass runs a server-s
 utilization/quota text, or any real submit refused that way, puts the account in RED ALERT (`red_alert.json` in the
 state dir). While it lasts no task or chain submits anything (held submits show as `blocked`, `hold: red-alert`), and the
 log says so every pass. Once per alert the monitor maps each pod outside NRP's bands to the task whose stage Job owns it,
-wakes that task's coordinator chat (visible T3 turn where available), and pushes Hunter "NRP RED ALERT" with every pod no
-task owns (those are also listed in every woken chat). The wake demands action now: resize (request = ceil(Thanos
-whole-life working-set peak x 1.5), limit within 20%) or delete low pods; a pod that is not yours goes to its real
-owner by `t3 thread send` ("not mine" alone is not an answer). Only a passing dry-run clears the alert; held submits
+wakes that task's coordinator chat (visible T3 turn where available), and sends the account owner "NRP RED ALERT" with every pod no
+task owns (those are also listed in every woken chat). The wake demands action now: resize from a passing sizing record or delete low pods; a pod that is not yours goes to its real
+owner through the owning coordinator chat. Only a passing dry-run clears the alert; held submits
 then go out. The 10-minute-mean checks stay, to name suspects and warn early.
 
 ## Tier 0 rules (no model, before any agent)
@@ -30,30 +32,78 @@ Applied to a failed stage of an `auto` task before a fix agent is started. Each 
 (retry cap, class budget, GPU approval date, manifest rules); a rule that cannot decide, or whose resubmit is refused, leaves the
 manifest untouched and hands the failure to the ladder below. Tier 0 resubmits are recorded with `by tier0` in the task's attempts and show "(Tier 0 rule)" in `task show`.
 
-- **OOM**: prefer the maximum sampled working set since submit from NRP's Prometheus;
-  fall back to the saved `NRP_MEMORY_PEAK` cgroup reading only without working-set series. Memory becomes
-  `max(peak, OOM limit) x 1.3`, rounded up. Without a true peak, a sample below half the OOM limit
-  is unreliable: use twice that limit instead. With neither reading, leave sizing to the agents. The request keeps the limit within the shared
-  `limit_to_request_tolerance` (20%). Once per stage; above `tier0_mem_cap_gi` (config.json, default 128) or a second OOM goes to the agents.
+- **OOM**: the raise starts from the larger of the observed peak and the OOM limit (on a record-sized stage, the applied limit), times the bounded
+  Tier 0 factor, rounded up. Without a true peak, a sample below half the OOM limit is unreliable: use twice that limit instead. With neither
+  reading, leave sizing to the agents. The request keeps the limit within the shared `limit_to_request_tolerance` (20%). Once per stage; above
+  `tier0_mem_cap_gi` (config.json, default 128) or a second OOM goes to the agents. A raise on a record-sized stage must keep the record's
+  measured mean at or above 20% of the new request and needs ledger data; otherwise it is not applied and the failure escalates as spiky.
+  A new OOM limit is recorded as `oom_sizing` and stays a minimum until a successful lower-size measurement supersedes it.
 - **Known node fault** (pod status/conditions or the log tail of a single-pod Job show an Xid/uncorrectable ECC, no CUDA device,
-  nvidia-container-cli, sandbox or volume-mount failure, NodeLost, ContainerStatusUnknown): the node is recorded in a shared fault list and the stage resubmitted with
-  `kubernetes.io/hostname NotIn` node affinity. Every task submission uses the shared list;
-  each node expires 24 hours after the last observed fault, with new faults refreshing expiry.
-  Status and digest show active nodes and expiry. A vanished pod with empty/unavailable diagnostics
-  uses historical Thanos `kube_pod_info` placement since submit; ambiguous multi-node results
-  are left to the agents. The submitted copy receives automatic exclusions so expiry allows
-  the node again without editing manifests. At most 3 nodes per stage; the same failure signature again
-  goes to the agents. Naming the node is optional: a lost pod is resubmitted by the rule below whether or not a node is found.
+  nvidia-container-cli, sandbox or volume-mount failure, NodeLost, ContainerStatusUnknown): the node is recorded in the account-wide
+  quarantine (below) and the stage resubmitted with `kubernetes.io/hostname NotIn` node affinity. A vanished pod with empty/unavailable
+  diagnostics uses historical Thanos `kube_pod_info` placement since submit; ambiguous multi-node results are left to the agents.
+  The failed stage's own manifest copy gets the node excluded; quarantine entries go into each submitted copy only, so expiry frees the node for other stages. At most 3 nodes per
+  stage; the same failure signature again goes to the agents. Naming the node is optional: a lost pod is resubmitted by the rule
+  below whether or not a node is found.
+- **Node fault from the pod's events** (class `infra`, signature `node-fault:<node>`, added 2026-12-10, problem 16): when no container
+  reported an exit and the logs hold no traceback, `classify` first reads the events of the stage's pods BY POD NAME
+  (`kubectl get events --field-selector involvedObject.kind=Pod,involvedObject.name=POD`, all event types; events outlive a pod by
+  about an hour). The pods read are the live ones, the recorded ones, and the pod names in the Job's own `SuccessfulCreate` events
+  ("Created pod: NAME", only those created since this attempt's submit), so a pod that no pass ever listed is still found; at most 8
+  pods per failure. Mapped to a node fault: `UnexpectedAdmissionError`, `TaintManagerEviction`, `NodeNotReady`, `NodeLost`,
+  `NodeUnreachable`, `NodeShutdown`, `Evicted` with a taint message, and any event whose message shows GPU lost / Xid / nvlink /
+  device plugin / no CUDA device / uncorrectable ECC / nvidia-container-cli. `FailedScheduling` ("had untolerated taint") is a
+  scheduling answer and is not a node fault. The earliest fault event is the cause; the fault `kind` is `gpu` when any of them is a GPU
+  one (a GPU-lost admission failure followed by a taint eviction is `gpu`), else `node`. The node is the pod's own when recorded, else
+  the event's `source.host`, else the scheduler's "assigned NS/POD to NODE", so the detail never says "node ?" while the events name
+  it; the pod's record is filled in too. The saved failure log's evidence section carries each pod's events and a
+  `node-fault: kind=... reason=... node=...` line. A fault with no node anywhere is `node-fault:?` and always goes up (nothing to
+  exclude). A real exit code or traceback still wins: this is only for pods whose container reported nothing.
+  - **Recovery (mode `auto` only):** the Tier 0 rule excludes the node in the stage's manifest copy (`NotIn` affinity), `do_submit`
+    deletes our own failed Job after its logs and evidence are saved (the existing own-Job deletion path), and resubmits. It counts as
+    an infra retry against the stage and task budgets. At most 2 such node-fault retries per stage (`NODE_FAULT_RETRY_MAX`), at most 3
+    excluded nodes per stage, and a repeat on a node already excluded goes up; the next failure then goes to the agents / coordinator.
+    Each recovery is a task event ("node fault on NODE (...) -> node excluded, failed Job replaced") and a `retry` digest line.
+  - **Watch-mode tasks do not recover by themselves.** They go to their owner as before, with the correct classification and the
+    events in the saved log, and their node still joins the account quarantine, so their next resubmit stays off it.
+  - **Account-wide quarantine:** every confirmed node fault, whatever the task's mode, adds the node to `bad-nodes.json` (24 hours
+    after the last fault, refreshed by new faults; the same fault never refreshes twice). Each entry has a `kind`: `gpu` (GPU lost, Xid,
+    device plugin) or `node` (NotReady, taint eviction, sandbox failures; an entry without a kind counts as `node`). Every submit or
+    resubmit in any task adds a `NotIn` exclusion for the live entries to the monitor's copy only (running Jobs are untouched); a CPU-only
+    stage skips `gpu` entries, a GPU stage applies both. A node-level fault widens a `gpu` entry to `node`; it is never narrowed. At most
+    10 live entries (`BAD_NODES_MAX`): a new node past that drops the entry with the oldest fault, and says so in its digest line. Each
+    new entry writes one `node-quarantine` digest line; `nrp-monitor status` and the digest list every entry with its expiry and kind.
 - **Lost pod** (class `infra`, signature `lost-pod`): the Job failed, no init or main container reported an exit code and the logs hold no
   traceback, so our code did not fail. One general test instead of a list of Kubernetes reasons: node loss, NotReady/taint evictions,
   preemption, drains and deleted pods all land here. The stage is resubmitted unchanged (the shared bad-node list still applies) up to
   its per-stage infra budget (2); a repeat on the same stage is allowed within that budget. Added 2026-11-13 after HIPPIE shards 20 and 30
   lost their nodes, could not be placed on one node, were filed `unknown` and used up a task-wide budget.
+  **Pod evidence (2026-12-10):** pods vanish with their exit codes, so every pass records, per pod of a watched stage, from the Job pod
+  listing the pass already reads (no per-pod call): node, pod-level `reason`/`message` (where `Evicted` shows up), each container's
+  `terminated` / `lastState.terminated` (reason, exit code, finishedAt) and, when a pod looks unhealthy, its events (all types, read by
+  pod name, retried on later passes up to 3 times even when the listing did not change). Problem 10 missed the lost pods because it read
+  only Warning events (TaintManagerEviction is Normal), only for a pod that was listed unhealthy, and stopped once the listing no longer
+  changed; a pod gone before the next pass left no record at all. It lives in the stage's `pod_evidence` (at most 60 pods; earlier attempts are compacted to node + outcome) and
+  is appended to the saved failure log as "recorded pod evidence" (format below). When the pod is gone, `classify` reads the record: recorded
+  `OOMKilled` or `Evicted` are `resources`; no exit code and the pod vanished, or its node NotReady, is `lost-pod` with the detail
+  "node lost: ..."; nothing recorded and the pod still listed is `lost-pod` with "unknown: ...". Same retry budget either way.
+- **Transient read errors** (class `infra`, signature `transient:...`): the last traceback chain is searched, not only its last line,
+  because a child-process wrapper (`CalledProcessError`) hides the cause. S3/TLS read errors (`DECRYPTION_FAILED_OR_BAD_RECORD_MAC`,
+  `UNEXPECTED_EOF_WHILE_READING`), connection resets, `IncompleteRead` and read timeouts are infra; certificate errors stay `code`, and
+  an earlier handled transient does not hide a real error in the final chain.
 - **Long Pending** (no container started 30 minutes after submit): the scheduler's PodScheduled message is recorded once in the
   task events and the digest (`pending`), again when it changes or after 6 hours, with the node restrictions of our own manifest
   (for example a GPU allow-list) when the message blames affinity/selector. Read-only: nothing is resubmitted or extended.
 - **Finished Jobs** are deleted only after every `done_s3` marker is verified by an exact `head-object`; a succeeded Job whose marker is
   missing is kept (class `outputs`) for diagnosis.
+- **S3 exact-HEAD recheck** (problem 18, 2026-12-10): a stage whose Job succeeded is never failed on the pass cache. A marker not already
+  known to exist gets an exact `head-object` that bypasses the cache (a cached "missing" is trusted only 60 s, `S3_NEG_TTL_S`), then
+  3 more 20 s apart (`S3_RECHECK_N`, `S3_RECHECK_GAP_S`). Only a definite 404 on every attempt is class `outputs`; 403, 5xx, timeout or
+  network is an infra retry. The failure event and saved log name the endpoint, profile, bucket/key and the exact HEAD result.
+- **Per-pass timing line**: each pass writes one `pass-ok <total>s tasks=<n>; slowest steps: <3 steps with seconds>; slowest tasks: <3 tasks
+  with seconds>` line to monitor.log (the steps are the pass-loop stages: `s3_prepass`, `process_red_alert`, `process_tasks`, ...).
+  Use it first when a pass outlasts the 300 s launchd interval. Prepass HEADs run in parallel threads and a fresh sizing-ledger read is
+  reused for 30 s inside a pass.
 
 ## Escalation ladder
 
@@ -77,7 +127,7 @@ the owner is needed.
 3. **Tier 3, the task's coordinator chat.** The task becomes `WITH_COORDINATOR` (not `NEEDS_OWNER`) and the monitor sends an
    `escalation` event through the task's wake route (session resume, T3 CLI or configured webhook, also used for completion wakes) whose
    `summary` leads with the deputy brief when present, then names the fingerprint, task, event and pointers (`task show`, saved logs, the handoff's Fix log). The chat then runs one of:
-   `nrp-monitor task resume NAME --note TEXT` (hand back: the failed stage is resubmitted, budgets restart), `task cancel NAME`, or,
+   `nrp-monitor task resume NAME --note TEXT` (hand back: the failed stage is resubmitted, budgets restart), `task cancel NAME` (also deletes the task's live Jobs), or,
    only when the owner is truly needed, `task needs-owner NAME --reason TEXT` (sets `NEEDS_OWNER` and sends the one DM).
    Nothing is lost silently: with no wake target configured for the task, a wake that fails delivery 6 passes in a row (about 30 minutes),
    or a delivered wake nobody answers for 24 hours, falls back to `NEEDS_OWNER` with that reason. Watch-only failures go to the coordinator first, without automatic fixes. GPU approval
@@ -157,6 +207,24 @@ mentions it.
 
 An accepted util waiver sends no DM, uses no retry and adds a `util-waived` line to the digest. Retries are silent. When no agent can
 run (every runner is out of usage), the work waits without using a retry and the owner gets one DM saying so.
+
+## Saved failure-log archive (format 2)
+
+Every failed stage's Job is saved before it is deleted, as `<task dir>/logs/<job>-a<attempt>.txt`. Line 1 is always
+`nrp-monitor-archive-format: 2`. Format 1 is every archive saved before that line existed (three sections, no version line); format 2
+added the evidence section (problem 10) and the version line (problem 17, 2026-12-10). After the version line come two `#` comment lines
+(task, stage, Job, attempt, saved time, reason), then the sections, in this order:
+
+1. `## logs (last 300 lines)`: `kubectl logs job/JOB --all-containers --tail=300`, or `(kubectl failed rc=N: ...)` when the pod is gone.
+2. `## describe job`
+3. `## describe pods`
+4. `## recorded pod evidence (captured by the monitor while the pods existed)`: present only when something was recorded. One line per
+   pod (`node=`, `phase=`, `attempt=`, pod `reason`/`message`, per-container `terminated` details), then indented `node-fault:` and
+   `event:` lines. Events and node faults (problem 16) live here; they are not a section of their own.
+
+**Consumers must ignore sections they do not know** and must not assume exactly three. Anything that changes the section list or order
+bumps the number (a new section is format 3). The whole file is cut to its last 120000 characters, but never the version line. An older
+archive that gains the evidence section after the fact is rewritten with the version line added.
 
 ## The digest
 
