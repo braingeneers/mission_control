@@ -602,7 +602,8 @@ def stage_wait_reason(t, s):
     if s.get("job_wait"):
         return s["job_wait"]
     if s.get("reship_wait"):
-        return s["reship_wait"]
+        text = s["reship_wait"]
+        return text[len("WAITING FOR RESHIP:"):].lstrip() if text.startswith("WAITING FOR RESHIP:") else text
     if s.get("sizing_hold"):
         return s["sizing_hold"]
     undone = [x for x in s.get("after", []) if tstage(t, x)["state"] != "done"]

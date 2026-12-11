@@ -76,15 +76,22 @@ branch uses the source repo's existing access settings, including public visibil
    changes in those directories on the task branch and packs the selected regular files directly from that
    commit. Untracked files require a repeatable `--add PATH`. Credential-like paths
    are refused before a push or upload, even when declared. Symlinks and excluded caches stay out of the archive.
-   A stage whose manifest declares `NRP_CODE_URI` but whose `NRP_CODE_URI`, `NRP_CODE_SHA256` or `NRP_CODE_COMMIT` is still empty is never
-   submitted: the pass holds it as `waiting for reship` (shown in `task list`, `task show` and the digest; one `waiting-reship` digest row,
-   no failure, no wake) until `nrp-task reship JOB` fills the pins, then submits it on the next pass.
+   `task add` fills the pins itself: for a task with a code clone it runs the reship synchronously for every stage whose manifest declares
+   `NRP_CODE_URI` with unfilled pins, before it returns, and prints `reshipped JOB at task add: ...`. If that reship fails, `task add` says
+   so (stderr, and a task event), the task stays registered, and the hold below applies until `nrp-task reship JOB` succeeds.
+   A stage whose manifest declares `NRP_CODE_URI` but whose `NRP_CODE_URI`, `NRP_CODE_SHA256` or `NRP_CODE_COMMIT` is not filled (empty, a
+   placeholder such as `TBD`, `<sha>`, `${SHA}` or all zeros, or not a hash), or whose other declared `NRP_CODE_*` pins are, is never
+   submitted by any path (first submit, retry, resubmit, OOM bump, restart, `nrp-task submit`): the check runs before any Job is deleted or
+   created and does not depend on timing. The pass holds the stage as `waiting for reship` (`task show`: "pending because: code pins not
+   yet filled (reship pending)"; `task list`, the digest; one `waiting-reship` digest row, no failure, no wake) until the pins are filled,
+   then submits it on the next pass. A task with no code clone and unfilled pins is refused as before ("code bundle refused ... no code clone").
 2. Use `NRP_TASK=<task> nrp-task ship NAME [--from SUBDIR] [--add PATH ...]` to print the Job container env and a startup command
    that downloads, verifies the SHA-256, extracts and runs from the bundle root. `NAME` starts with the task name.
    `--from` selects one directory for this invocation. The manifest records that selection for recovery.
    To initialize or update the monitor's stored manifest in place, put an `NRP_CODE_URI` entry (an empty value is
-   sufficient) in exactly one container or init container, then run `NRP_TASK=<task> nrp-task reship JOB` before
-   the stage is eligible to submit or after its previous Job has finished. Reship is for a task with a code clone. A stage whose
+   sufficient) in exactly one container or init container; `task add` then reships it (item 1). Run `NRP_TASK=<task> nrp-task reship JOB`
+   yourself only after changing the code or when the reship at `task add` failed, and only after the previous Job has finished.
+   Reship is for a task with a code clone. A stage whose
    `NRP_CODE_URI`, `NRP_CODE_SHA256` and `NRP_CODE_COMMIT` are already literal (a task that reuses another task's bundle, see "Cross-task
    production stages" below) needs no reship: in a task without a clone `nrp-task reship JOB` says so and names the bundle, and the monitor
    submits the pins as written. The job's startup must consume

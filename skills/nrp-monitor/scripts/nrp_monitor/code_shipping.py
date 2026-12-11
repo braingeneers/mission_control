@@ -404,16 +404,67 @@ def code_container(doc, *, required=True):
 
 
 RESHIP_WAIT = "WAITING FOR RESHIP:"
+HOLD_REASON = "code pins not yet filled (reship pending)"
+PIN_PLACEHOLDER = re.compile(r"(?i)(?:tbd|todo|fixme|change[-_ ]?me|replace[-_ ]?me|fill[-_ ]?me|placeholder|pending|none|null|nil|n/a|x{3,}|0+"
+                             r"|<[^>]*>|\$\{[^}]*\}|\$\([^)]*\)|\{\{.*\}\})")
+PIN_FORMAT = {SHA_ENV: re.compile(r"[0-9a-f]{64}"), TAR_SHA_ENV: re.compile(r"[0-9a-f]{64}"), COMMIT_ENV: re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")}
+
+
+def pin_unfilled(name, value):
+    """True when a pin's value is empty, a placeholder (TBD, <sha>, ${SHA}, all zeros, ...) or, for the hash pins, not a hash."""
+    if not isinstance(value, str) or not value.strip():
+        return True
+    text = value.strip()
+    if PIN_PLACEHOLDER.fullmatch(text):
+        return True
+    if name in PIN_FORMAT:
+        return not PIN_FORMAT[name].fullmatch(text)
+    return name == URI_ENV and not text.startswith("s3://")
 
 
 def unshipped_pins(doc):
-    """Names of the NRP_CODE_* pins that are empty in a Job that ships code (it declares NRP_CODE_URI); [] when all are set or
-    the Job ships no code. A stage in this state sits between `task add` and `nrp-task reship`."""
+    """Names of the NRP_CODE_* pins that are not filled in a Job that ships code (it declares NRP_CODE_URI); [] when all are set or
+    the Job ships no code. A pin is unfilled when it is empty, a placeholder or (hashes) not a hash. NRP_CODE_URI, _SHA256 and _COMMIT
+    must always be filled; the other pins only when the manifest declares them (REMOTE and BRANCH only matter for a pushed commit).
+    A stage in this state sits between `task add` and `nrp-task reship`, whatever the timing."""
     container = code_container(doc, required=False)
     if container is None:
         return []
-    values = {e.get("name"): e.get("value") for e in container.get("env") or []}
-    return [name for name in (URI_ENV, SHA_ENV, COMMIT_ENV) if not isinstance(values.get(name), str) or not values[name].strip()]
+    values = {e.get("name"): e.get("value") for e in container.get("env") or [] if isinstance(e, dict)}
+    pushed = values.get(PUSHED_ENV)
+    pushed = pushed.strip().lower() if isinstance(pushed, str) else pushed
+    unfilled = []
+    for name in (URI_ENV, SHA_ENV, COMMIT_ENV, TAR_SHA_ENV, PUSHED_ENV, DIRTY_ENV, DIRS_ENV, REMOTE_ENV, BRANCH_ENV):
+        required = name in (URI_ENV, SHA_ENV, COMMIT_ENV)
+        if not required and name not in values:
+            continue
+        value = values.get(name)
+        if name in (REMOTE_ENV, BRANCH_ENV) and pushed != "true":
+            # only the pushed commit has a remote and branch to record; an unpushed debug run leaves them empty
+            if isinstance(value, str) and value.strip() and PIN_PLACEHOLDER.fullmatch(value.strip()):
+                unfilled.append(name)
+            continue
+        if pin_unfilled(name, value):
+            unfilled.append(name)
+    return unfilled
+
+
+def pin_hold(task, stage, doc):
+    """None when every code pin in `doc` is filled. Otherwise the message that refuses the submit before any kubectl call: with a code
+    clone it starts with RESHIP_WAIT (the stage stays pending until `nrp-task reship` fills the pins); without one nothing can fill them,
+    so it is the plain refusal."""
+    try:
+        empty = unshipped_pins(doc)
+    except state.ChainError as exc:
+        return "code bundle refused: %s" % exc
+    if not empty:
+        return None
+    names = ", ".join(empty)
+    if task.get("code"):
+        return ("%s %s: the manifest's %s %s empty or a placeholder; run `nrp-task reship %s` (the stage is submitted by the next pass once "
+                "the pins are set)" % (RESHIP_WAIT, HOLD_REASON, names, "is" if len(empty) == 1 else "are", stage["job"]))
+    return ("code bundle refused: the manifest's %s %s empty or a placeholder and this task has no code clone to fill %s; set the pins of "
+            "an existing bundle, or register the task with a code block" % (names, "is" if len(empty) == 1 else "are", "it" if len(empty) == 1 else "them"))
 
 
 def reship_unneeded(job, manifest):
@@ -443,32 +494,73 @@ def rewrite_env(container, values):
     container["env"] = env + [{"name": name, "value": value} for name, value in values.items()]
 
 
-def reship_code(task, job, manifest, *, allow_unpushed=False, additions=()):
+def reship_manifest(task, job, manifest, *, allow_unpushed=False, additions=()):
+    """Publish the task's code and write the pins into the manifest copy. Raises on any problem; records the bundle and an event."""
     path = Path(manifest)
-    try:
-        doc = registry.manifest_doc(path)
-        container = code_container(doc)
-        info = publish(task, job, allow_unpushed=allow_unpushed, additions=additions)
-        rewrite_env(container, info)
-        with tempfile.TemporaryDirectory(prefix=".nrp-reship-", dir=path.parent) as tmp:
-            updated = Path(tmp) / path.name
-            registry.manifest_write(updated, doc)
-            problems = registry.manifest_check(updated, task["namespace"], job)
-            if problems:
-                raise state.ChainError("; ".join(problems))
-            updated.chmod(path.stat().st_mode & 0o777)
-            updated.replace(path)
-    except (state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
-        sys.exit("reship refused: %s" % exc)
-    uri = info[URI_ENV]
+    doc = registry.manifest_doc(path)
+    container = code_container(doc)
+    info = publish(task, job, allow_unpushed=allow_unpushed, additions=additions)
+    rewrite_env(container, info)
+    with tempfile.TemporaryDirectory(prefix=".nrp-reship-", dir=path.parent) as tmp:
+        updated = Path(tmp) / path.name
+        registry.manifest_write(updated, doc)
+        problems = registry.manifest_check(updated, task["namespace"], job)
+        if problems:
+            raise state.ChainError("; ".join(problems))
+        updated.chmod(path.stat().st_mode & 0o777)
+        updated.replace(path)
     def record(t):
         record_bundle(t, job, info)
-        state.tev(t, "reshipped code for %s -> %s" % (job, uri))
+        state.tev(t, "reshipped code for %s -> %s" % (job, info[URI_ENV]))
     state.task_txn(task["name"], record)
+    return info
+
+
+def reship_code(task, job, manifest, *, allow_unpushed=False, additions=()):
+    try:
+        info = reship_manifest(task, job, manifest, allow_unpushed=allow_unpushed, additions=additions)
+    except (state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit("reship refused: %s" % exc)
     if info[PUSHED_ENV] == "false":
         print("DEBUG ONLY: this commit was not pushed.")
-    print("reshipped: %s now points to %s. Resubmit with `nrp-task submit %s --reason ...`." % (job, uri, job))
+    print("reshipped: %s now points to %s. Resubmit with `nrp-task submit %s --reason ...`." % (job, info[URI_ENV], job))
     return 0
+
+
+def reship_new_task(task):
+    """`task add` fills the code pins itself: for every stage whose manifest declares NRP_CODE_URI with unfilled pins, run the reship now
+    and say what happened. Never raises: a failed reship is printed and recorded, and the stage stays held (`pin_hold`) until
+    `nrp-task reship JOB` succeeds. A task with no code clone is left as it is (literal pins reuse another task's bundle). Returns the
+    job names whose reship failed."""
+    failed = []
+    if not task.get("code"):
+        return failed
+    for stage in task["stages"]:
+        job, manifest = stage["job"], stage.get("manifest")
+        if not manifest or stage["state"] in ("running", "done"):
+            continue
+        try:
+            doc = registry.manifest_doc(manifest)
+            unfilled = unshipped_pins(doc)
+            if unfilled and shipping_adapter(task["code"], manifest):
+                continue                                           # an adapter ships through the job spec; its own reship handles that
+        except (state.ChainError, ValueError, OSError) as exc:
+            unfilled, doc = [], None
+            print("warning: could not check the code pins of %s: %s" % (job, exc), file=sys.stderr)
+        if not unfilled:
+            continue
+        try:
+            info = reship_manifest(task, job, manifest)
+        except (state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            failed.append(job)
+            why = str(exc)[:300]
+            state.task_txn(task["name"], lambda t, why=why: state.tev(t, "reship at task add FAILED for %s: %s; the stage is held (%s)" % (job, why, HOLD_REASON)))
+            print("reship FAILED for %s at task add: %s\n  The stage is held: %s. Fix the cause, then run `NRP_TASK=%s nrp-task reship %s`."
+                  % (job, why, HOLD_REASON, task["name"], job), file=sys.stderr)
+            continue
+        print("reshipped %s at task add: pins now point to %s (commit %s)%s" % (
+            job, info[URI_ENV], info[COMMIT_ENV][:12], "; DEBUG ONLY: not pushed" if info[PUSHED_ENV] == "false" else ""))
+    return failed
 
 
 def ship_code(task, args):

@@ -146,3 +146,103 @@ def test_the_no_handoff_warning_says_to_register_first_and_attach_later():
     text = registry.handoff_warning('handoff file h.md has no `## Registrar` heading')
     assert 'has no `## Registrar` heading' in text
     assert text.endswith('register first, then attach with `nrp-monitor task handoff NAME FILE`.')
+
+
+# ---- problem 13: no submit path ever sends an unfilled pin ---------------------------------------------------------------
+
+PLACEHOLDERS = ['', '   ', 'TBD', '<sha256>', '${NRP_CODE_SHA256}', 'REPLACE_ME', '0' * 64, 'not-a-hash']
+
+
+def failed_with(b, cls='infra', sig='gone'):
+    """The stage is failed, with an open failure, the state every retry / OOM bump / resubmit starts from."""
+    def put(t):
+        t['stages'][0]['state'] = 'failed'
+        t['failure'] = dict(stage='a', job='work-17', cls=cls, sig=sig, detail='work-17 vanished', ts=1)
+        t['failure']['fingerprint'] = b.m.fingerprint(t, t['failure'])
+        t['status'] = 'retrying'
+    b.m.task_txn(b.name, put)
+
+
+@pytest.mark.parametrize('value', PLACEHOLDERS)
+def test_a_placeholder_pin_is_held_like_an_empty_one(monitor, value):
+    with Blocked(monitor) as b:
+        b.blocked = False
+        Path(b.t['stages'][0]['manifest']).write_text(json.dumps(pin_doc()))
+        doc = json.loads(Path(b.t['stages'][0]['manifest']).read_text())
+        doc['spec']['template']['spec']['containers'][0]['env'][1]['value'] = value        # NRP_CODE_SHA256
+        Path(b.t['stages'][0]['manifest']).write_text(json.dumps(doc))
+        b.m.task_txn(b.name, lambda t: t.update(code=FAKE_CODE))
+        ok, msg = b.submit()
+        assert not ok and msg.startswith('WAITING FOR RESHIP:') and 'code pins not yet filled (reship pending)' in msg
+        assert 'NRP_CODE_SHA256' in msg and b.applies == 0 and b.t['stages'][0]['state'] == 'pending'
+
+
+@pytest.mark.parametrize('by,cls,sig', [('monitor', 'infra', 'gone'),                 # a plain retry
+                                        ('tier0', 'resources', 'oom@512Mi'),           # the OOM bump
+                                        ('tier0', 'infra', 'lost'),                    # lost pod / node exclusion resubmit
+                                        ('decision', 'code', 'KeyError'),              # coordinator "resubmit"
+                                        ('agent', 'code', 'KeyError')])                # nrp-task submit
+def test_a_retry_with_unfilled_pins_is_refused_before_kubectl(monitor, by, cls, sig):
+    with Blocked(monitor) as b:
+        b.blocked = False
+        pinned(b, NRP_CODE_URI=True, NRP_CODE_SHA256=True, NRP_CODE_COMMIT=True)
+        failed_with(b, cls, sig)
+        ok, msg = monitor.do_submit(b.name, 'a', 'retry', by)
+        assert not ok and msg.startswith('WAITING FOR RESHIP:') and 'code pins not yet filled (reship pending)' in msg
+        assert b.applies == 0 and b.t['stages'][0]['state'] == 'failed' and not b.t['attempts']
+
+
+def test_a_task_without_a_clone_and_with_empty_pins_is_still_refused_before_kubectl(monitor):
+    with Blocked(monitor) as b:
+        b.blocked = False
+        Path(b.t['stages'][0]['manifest']).write_text(json.dumps(pin_doc(NRP_CODE_COMMIT=True)))
+        b.m.task_txn(b.name, lambda t: t.update(code=None))
+        ok, msg = b.submit()
+        assert not ok and msg.startswith('code bundle refused:') and 'no code clone' in msg and 'NRP_CODE_COMMIT' in msg
+        assert b.applies == 0
+
+
+def test_a_restart_with_unfilled_pins_deletes_nothing(monitor):
+    with Blocked(monitor) as b:
+        pinned(b, NRP_CODE_COMMIT=True)
+        stage_jobs = mod(monitor, 'stage_jobs')
+        with patch.object(stage_jobs, 'delete_stage_job', side_effect=AssertionError('a Job was deleted')):
+            ok, msg = stage_jobs.utilization_restart(b.name, 'a', mem='8Gi')
+        assert not ok and 'code pins not yet filled (reship pending)' in msg
+
+
+def test_apply_manifest_itself_refuses_unfilled_pins_without_calling_kubectl(tmp_path):
+    cluster = importlib_cluster()
+    path = tmp_path / 'job.json'
+    path.write_text(json.dumps(pin_doc(NRP_CODE_SHA256=True)))
+    with patch.object(cluster, 'kubectl', side_effect=AssertionError('kubectl was called')):
+        res = cluster.apply_manifest('test', str(path))
+    assert res.startswith('WAITING FOR RESHIP:') and 'NRP_CODE_SHA256' in res and 'nothing was created' in res
+
+
+def importlib_cluster():
+    import importlib
+    return importlib.import_module('nrp_monitor.cluster')
+
+
+def test_task_show_says_why_the_stage_is_pending(monitor, capsys):
+    with Blocked(monitor) as b:
+        b.blocked = False
+        b.m.task_txn(b.name, lambda t: t.update(failure=None))
+        pinned(b, NRP_CODE_COMMIT=True)
+        b.pass_()
+        monitor.cmd_task_show(SimpleNamespace(name=b.name))
+        assert 'pending because: code pins not yet filled (reship pending): the manifest' in capsys.readouterr().out
+
+
+def test_every_declared_pin_is_checked_not_only_the_three_hashes(monitor):
+    doc = pin_doc()
+    env = doc['spec']['template']['spec']['containers'][0]['env']
+    env += [{'name': 'NRP_CODE_PUSHED', 'value': 'true'}, {'name': 'NRP_CODE_REMOTE', 'value': ''}, {'name': 'NRP_CODE_DIRS', 'value': ''}]
+    assert code_shipping.unshipped_pins(doc) == ['NRP_CODE_DIRS', 'NRP_CODE_REMOTE']
+    env[-2]['value'] = 'https://example.test/r.git'
+    env[-1]['value'] = '["job"]'
+    assert code_shipping.unshipped_pins(doc) == []
+    env[3]['value'] = 'false'                                                                 # unpushed debug run: no remote needed
+    env[4]['value'] = ''
+    assert code_shipping.unshipped_pins(doc) == []

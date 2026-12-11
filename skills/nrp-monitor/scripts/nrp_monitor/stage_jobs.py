@@ -188,10 +188,9 @@ def _do_submit(n, sid, reason, by):
     if probs:
         return False, "manifest refused: " + "; ".join(probs)
     doc = _m_task_registry.manifest_doc(s["manifest"])
-    empty = code_shipping.unshipped_pins(doc)
-    if empty and t.get("code"):
-        return False, ("%s the manifest's %s %s empty; run `nrp-task reship %s` (the stage is submitted by the next pass once the pins are set)"
-                       % (code_shipping.RESHIP_WAIT, ", ".join(empty), "is" if len(empty) == 1 else "are", s["job"]))
+    hold = code_shipping.pin_hold(t, s, doc)                                           # an unfilled code pin is never submitted, whatever the timing
+    if hold:
+        return False, hold
     if gpu_retry_unchanged(s, doc):
         return False, GPU_REDESIGN_REQUIRED
     fingerprint = job_fingerprint(doc)
@@ -236,6 +235,9 @@ def _do_submit(n, sid, reason, by):
         bundle = code_shipping.ensure_bundle(t, s, doc)
     except (_m_state.ChainError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
         return False, "code bundle refused: %s" % exc
+    hold = code_shipping.pin_hold(t, s, doc)                       # the exact document that is applied, re-checked before anything is deleted or created
+    if hold:
+        return False, hold
     if bundle:
         _m_state.task_txn(n, lambda task: code_shipping.record_bundle(task, s["job"], bundle))
     for resource in (doc, doc["spec"]["template"]):
@@ -275,6 +277,8 @@ def _do_submit(n, sid, reason, by):
         _m_cluster.block_episode(n)
         return True, ("BLOCKED: NRP refused the submit (utilization block or quota). The monitor checked the namespace once and woke the "
                       "coordinator; it re-applies only when the offender set changes. Do not retry yourself.")
+    if res.startswith(code_shipping.RESHIP_WAIT):                   # apply_manifest's own last check found unfilled pins
+        return False, res
     if res != "ok":
         return False, "kubectl apply failed: %s" % res
 
@@ -356,6 +360,10 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
     if problems:
         return False, "manifest refused: " + "; ".join(problems)
     doc = _m_task_registry.manifest_doc(s["manifest"])
+    from . import code_shipping
+    hold = code_shipping.pin_hold(t, s, doc)                       # the replacement could not be submitted: do not delete the Job that is running
+    if hold:
+        return False, hold
     import math
     for value, parse in ((cpu, _m_sizing.cpu_quantity), (mem, _m_sizing.mem_bytes)):
         if value is None:

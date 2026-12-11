@@ -219,6 +219,14 @@ def apply_manifest(ns, path):
         return _m_task_registry.manifest_error(path, e)
     if problems:
         return "; ".join(problems)
+    from . import code_shipping
+    try:
+        empty = code_shipping.unshipped_pins(_m_task_registry.manifest_doc(path))
+    except Exception:                                               # not a readable Job: kubectl rejects it below, it cannot carry pins
+        empty = []
+    if empty:                                                       # last line of defence: the bytes about to be created, checked right here
+        return "%s %s: the manifest's %s %s not filled; nothing was created" % (
+            code_shipping.RESHIP_WAIT, code_shipping.HOLD_REASON, ", ".join(empty), "is" if len(empty) == 1 else "are")
     for extra in (["--dry-run=server"], []):
         r = kubectl("-n", ns, "create", *extra, "-f", path, timeout=180)
         if r.returncode:

@@ -881,6 +881,10 @@ def task_add_raw(raw, src_file, by="session", parent=None, preflight=True):
             sys.exit("task refused: plan %s is closed" % od["plan"])
         _m_state.task_write(t)
     agent_manifest_checkpoint(n)
+    if t["code"]:
+        from .. import code_shipping
+        code_shipping.reship_new_task(_m_state.task_load(n))          # fills the code pins now; a failure is printed and the stage stays held
+        agent_manifest_checkpoint(n)                                  # the filled manifests are the accepted originals
     if od:
         _m_plans.ledger_add(od["plan"], od["from_step"], n, by, parent)
     for w in warn:

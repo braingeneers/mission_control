@@ -111,3 +111,25 @@ bd-condense) to a branch; use a worktree. Installed skills track whatever branch
   (after pointing `sizing.canary` at the v2 canary if it wants the v2 sizes) and `hschweig-s21-production`'s `sizing-record` for the rates stages.
   Not changed (owner call): `phase_verdict`'s `low_memory` phase limit still applies to exempt pods. Tier 0 OOM raises on an exempt record-sized pod with no mean still escalate
   (they need a mean to check the 20% band).
+- 2026-12-10 ~17:25, **problem 13 (empty NRP_CODE_* pins after `task add`: hschweig-s23-23f-lqe-parity-v2, lqe-treated, the earlier lqe-parity)**, one commit, installed.
+  Findings (task event history under ~/.local/state/nrp-monitor/tasks/, monitor.log, db438d8's commit time 13:15:45, the 13:20 handoff update, `INSTALLED`):
+  (1) **There is no automatic reship.** Nothing in the monitor reships at `task add` or in a pass; every `reshipped code for ...` event in these tasks is a person or
+  agent running `nrp-task reship` by hand (prep-1pod 10 s after add, parity-v2 49 s, treated 2 s, the first lqe-parity 22 s, later ones 30-45 min). "Slow reship" was
+  only a slow registrar; the monitor's manifest copy keeps the template's empty pins until then. (2) **The problem 7 hold covers the stage that is waiting**
+  (`WAITING FOR RESHIP`; it first fired in production at 17:10:49 for hschweig-r21-gridv2-canary, the only row so far; parity-v2 and treated were reshipped by hand
+  before a pass ran, so they never needed it). (3) **The earlier lqe-parity empty-pin attempt predates the problem 7 fix and never reached kubectl.** Task added
+  13:15:46, hand reship landed 13:16:08, the pass's submit failed at 13:16:38 with `code bundle refused: NRP_CODE_SHA256 must be a literal SHA-256` (infra failure, wake)
+  from `ensure_bundle`, i.e. it read the manifest before the reship wrote it and then spent about 30 s on the ledger read. The hold (db438d8, committed 13:15:45, installed by
+  the 13:20 update) would have returned "waiting" at the first check instead of failing the stage; the failure message proves the pins were empty at that read, so the hold was
+  not running. No Job was created (no `submitted ... attempt 1` event; attempt 2 on 14:09 followed the resume). The coordinator's "went out with empty pins" was the failed submit, not a created Job.
+  Fix: (a) `code_shipping.pin_hold` / `unshipped_pins`: a pin is unfilled when empty, a placeholder (TBD, `<sha>`, `${SHA}`, REPLACE_ME, all zeros) or, for the hash pins, not a hash;
+  URI/SHA256/COMMIT always, and every other declared NRP_CODE_* pin (REMOTE/BRANCH only for a pushed commit). `do_submit` checks it before the ladder and again on the exact document it
+  applies, before any old Job is deleted; `utilization_restart` checks before deleting the running Job; `cluster.apply_manifest` checks the file it is about to create. All submit
+  paths go through `do_submit` (first submit, retry, resubmit, Tier 0 OOM/lost/deadline, coordinator decision, `nrp-task submit`, blocked re-apply, restart), so none can send an unfilled pin.
+  With a clone the refusal is `WAITING FOR RESHIP: code pins not yet filled (reship pending): ...` and the stage stays pending (`task show`: "pending because: code pins not yet filled
+  (reship pending): ..."); a task with no clone and unfilled pins keeps the old refusal ("code bundle refused ... no code clone"). (b) `task add` for a task with a code clone now runs the
+  reship synchronously (`code_shipping.reship_new_task`, `reship_manifest` split out of `reship_code`) after the task is written, prints `reshipped JOB at task add: ...`, and on failure prints
+  `reship FAILED for JOB at task add: ...`, records a task event and leaves the hold in force; `task add` still exits 0 (the task is registered). A task that reuses another task's
+  bundle (literal pins, no clone) is untouched. Tests: `test_code_pins_and_dirs.py` (placeholders, every retry class and caller, restart deletes nothing, `apply_manifest` backstop, `task show` text)
+  and `test_tasks.py` (add fills the pins and the pass submits them, failed reship held with reason then released by a manual reship, no path submits, literal pins untouched, no clone refused).
+  No registered task's state was changed; nrp-cluster docs needed no change. Docs: nrp-monitor SKILL.md and references/tasks.md.

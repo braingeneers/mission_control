@@ -901,6 +901,116 @@ class T(unittest.TestCase):
         self.assertIn("NRP_CODE_URI", out)
         self.assertNotIn("not needed", out)
 
+    # ---- problem 13: `task add` fills the code pins itself; an unfilled pin is never submitted
+    PIN_NAMES = ("NRP_CODE_URI", "NRP_CODE_SHA256", "NRP_CODE_COMMIT", "NRP_CODE_REMOTE", "NRP_CODE_BRANCH", "NRP_CODE_PUSHED",
+                 "NRP_CODE_DIRTY", "NRP_CODE_DIRS")
+
+    def _empty_pin_stage(self, job="alice-t1-a", **pins):
+        """A stage whose manifest declares the eight NRP_CODE_* pins empty (a template that waits for the reship), or filled from `pins`."""
+        import yaml
+        manifest = Path(self.manifest(job))
+        doc = yaml.safe_load(manifest.read_text())
+        doc["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": n, "value": pins.get(n, "")} for n in self.PIN_NAMES]
+        manifest.write_text(yaml.safe_dump(doc))
+        return {"id": "a", "job": job, "manifest": str(manifest), "done_s3": ["s3://braingeneersdev/alice/test/a.txt"]}
+
+    def _pins(self, n="alice-t1", stage=0):
+        import yaml
+        doc = yaml.safe_load(Path(self.task(n)["stages"][stage]["manifest"]).read_text())
+        return {e["name"]: e["value"] for e in doc["spec"]["template"]["spec"]["containers"][0]["env"]}
+
+    def _add_pin_task(self, remote=True, **kw):
+        if remote:
+            upstream = self.tmp / "upstream.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(upstream)], check=True)
+            subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", str(upstream)], check=True)
+        return self.add(stages=[self._empty_pin_stage()], code={"repo": str(self.repo), "subdir": "job", "dirs": ["job"],
+                                                                "bundle_prefix": "s3://test-cache/code", "branch_prefix": "test-tasks"}, **kw)
+
+    def test_task_add_fills_the_code_pins_before_it_returns(self):
+        rc, out, err = self._add_pin_task()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("reshipped alice-t1-a at task add", out)
+        pins = self._pins()
+        self.assertTrue(all(pins[n] for n in ("NRP_CODE_URI", "NRP_CODE_SHA256", "NRP_CODE_COMMIT", "NRP_CODE_REMOTE", "NRP_CODE_BRANCH", "NRP_CODE_DIRS")), pins)
+        self.assertEqual(pins["NRP_CODE_URI"], "s3://test-cache/code/%s.tgz" % pins["NRP_CODE_SHA256"])
+        self.assertIn("reshipped code for alice-t1-a", json.dumps(self.task()["events"]))
+        self.assertEqual(self.task()["stages"][0]["state"], "pending")
+        self.run_pass()                                              # nobody ran `nrp-task reship`: the first pass submits the filled pins
+        self.assertEqual(self.task()["stages"][0]["state"], "running")
+        applied = (self.fake / "applied.log").read_text()
+        self.assertIn(pins["NRP_CODE_SHA256"], applied)
+        self.assertNotIn("value: ''", applied)
+
+    def test_a_failed_reship_at_task_add_is_said_and_the_stage_stays_held_with_the_reason(self):
+        rc, out, err = self._add_pin_task(remote=False)               # no push remote: the reship cannot publish
+        self.assertEqual(rc, 0, err)
+        self.assertIn("reship FAILED for alice-t1-a at task add", err)
+        self.assertIn("code pins not yet filled (reship pending)", err)
+        self.assertEqual(self._pins()["NRP_CODE_SHA256"], "")
+        self.assertIn("reship at task add FAILED for alice-t1-a", json.dumps(self.task()["events"]))
+        for _ in range(2):
+            self.run_pass()
+        t = self.task()
+        self.assertEqual(t["stages"][0]["state"], "pending")
+        self.assertFalse((self.fake / "applied.log").exists())
+        self.assertEqual(t["failure"], None)
+        shown = self.wd("task", "show", "alice-t1")[1]
+        self.assertIn("pending because: code pins not yet filled (reship pending)", shown)
+        self.assertIn("nrp-task reship alice-t1-a", shown)
+        rc, out = self.tool("alice-t1", "reship", "alice-t1-a", "--allow-unpushed")      # the manual reship then releases it
+        self.assertEqual(rc, 0, out)
+        self.run_pass()
+        self.assertEqual(self.task()["stages"][0]["state"], "running")
+
+    def test_no_submit_path_sends_an_unfilled_pin(self):
+        self._add_pin_task(remote=False)
+        self.run_pass()
+        self.assertFalse((self.fake / "applied.log").exists())                           # the monitor's own first submit
+        rc, out = self.tool("alice-t1", "submit", "alice-t1-a", "--reason", "x")         # `nrp-task submit`
+        self.assertEqual(rc, 1, out)
+        self.assertIn("code pins not yet filled (reship pending)", out)
+        rc, out = self.tool("alice-t1", "restart", "--stage", "a", "--mem", "2Gi")       # restart / resize
+        self.assertEqual(rc, 1, out)
+        self.assertIn("code pins not yet filled (reship pending)", out)
+        p = self.state / "tasks/alice-t1/task.json"                                      # a failed stage: retry, resubmit, OOM bump
+        t = json.loads(p.read_text())
+        t["stages"][0]["state"] = "failed"
+        t["failure"] = {"stage": "a", "job": "alice-t1-a", "cls": "resources", "sig": "oom@512Mi", "detail": "OOMKilled", "ts": 1}
+        t["status"] = "retrying"
+        p.write_text(json.dumps(t))
+        rc, out = self.tool("alice-t1", "submit", "alice-t1-a", "--reason", "retry")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("code pins not yet filled (reship pending)", out)
+        self.set_job("alice-t1-a", state="FAILED", term={"reason": "OOMKilled", "exitCode": 137})
+        self.run_pass()                                                                  # Tier 0 / agents / decisions run in the pass
+        self.assertFalse((self.fake / "applied.log").exists())
+        self.assertFalse((self.fake / "deleted.log").exists())                         # the failed Job was not deleted for a resubmit that cannot go out
+
+    def test_a_task_that_reuses_a_bundle_with_literal_pins_is_left_exactly_as_written_at_add(self):
+        uri, sha = "s3://braingeneerscache/nrp-monitor/code/alice/" + "e" * 64 + ".tgz", "e" * 64
+        stage = self._empty_pin_stage(NRP_CODE_URI=uri, NRP_CODE_SHA256=sha, NRP_CODE_COMMIT="0257a6fb" + "0" * 32, NRP_CODE_REMOTE="https://example.test/r.git",
+                                      NRP_CODE_BRANCH="refs/heads/x", NRP_CODE_PUSHED="true", NRP_CODE_DIRTY="false", NRP_CODE_DIRS='["job"]')
+        source = Path(stage["manifest"]).read_text()
+        rc, out, err = self.add(stages=[stage])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("reshipped", out)
+        self.assertIsNone(self.task().get("code"))
+        self.assertEqual(Path(self.task()["stages"][0]["manifest"]).read_text(), source)
+        rc, out = self.tool("alice-t1", "reship", "alice-t1-a")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("reship is not needed", out)
+
+    def test_a_task_with_empty_pins_and_no_clone_keeps_the_refusal_and_submits_nothing(self):
+        rc, out, err = self.add(stages=[self._empty_pin_stage()])
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("reshipped", out)
+        self.run_pass()
+        self.assertFalse((self.fake / "applied.log").exists())
+        t = self.task()
+        self.assertIn("code bundle refused", json.dumps(t["events"]))
+        self.assertIn("this task has no code", json.dumps(t["events"]))
+
     def test_resubmit_never_deletes_a_job_that_is_not_ours(self):
         self.add(mode="watch")
         self.set_job("alice-t1-a", state="FAILED", term={"reason": "Error", "exitCode": 1})   # made by hand: the monitor never submitted this stage

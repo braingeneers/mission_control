@@ -173,7 +173,7 @@ nrp-monitor setup --non-interactive --triage agy:gemini-4-hydrogen-low,claude:ha
 ## Coordinator commands
 
 A coordinator chat selects its task explicitly: `NRP_TASK=<name> nrp-task reship JOB` (only for a task with a code clone, to ship changed
-code; a task that reuses another task's bundle has literal pins and `reship` says it is not needed),
+code or after a failed reship at `task add`, which otherwise fills the pins itself; a task that reuses another task's bundle has literal pins and `reship` says it is not needed),
 `NRP_TASK=<name> nrp-task show`. Find names with `nrp-monitor task list`.
 `nrp-task --help` and `nrp-task reship --help` work without `NRP_TASK`.
 After completion, `nrp-monitor task code-cleanup NAME --dry-run` shows tags for submitted commits and remote branch cleanup.
