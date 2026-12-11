@@ -1166,6 +1166,20 @@ class T(unittest.TestCase):
         rc, out, err = self.add(name="alice-t3", stages=[dict(self._ramp_stage(120), job="alice-t3-a", manifest=self.manifest("alice-t3-a"))])
         self.assertNotIn("ramp 120", err)                                   # no declared input size: the large-input part is skipped
 
+    def test_task_add_keeps_per_index_input_bytes_and_checks_the_work_unit(self):
+        rc, out, err = self.add(stages=[self._ramp_stage(120, input_gb=[50, 50, 20])])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.task()["stages"][0]["input_bytes"], [50 * 10**9, 50 * 10**9, 20 * 10**9])
+        rc, out, err = self.add(name="alice-t2", stages=[dict(self._ramp_stage(120), job="alice-t2-a", manifest=self.manifest("alice-t2-a"),
+                                                              input_gb=[50, 0])])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("input_gb must be a positive number", err + out)
+        sizing = {"canary": "a", "record": "s3://braingeneersdev/alice/test/rec.json", "input_tier": "t", "process_count": 1, "work_unit": "files"}
+        rc, out, err = self.add(name="alice-t3", stages=[dict(self._ramp_stage(120), job="alice-t3-a", manifest=self.manifest("alice-t3-a"),
+                                                              sizing=sizing)])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("sizing.work_unit must be", err + out)
+
     def test_task_add_refuses_a_command_that_names_an_excluded_path_inside_the_checkout(self):
         (self.repo / "job" / "results" / "NUP").mkdir(parents=True)
         (self.repo / "job" / "results" / "NUP" / "pod.py").write_text("print(1)\n")

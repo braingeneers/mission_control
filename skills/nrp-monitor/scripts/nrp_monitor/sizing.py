@@ -934,6 +934,42 @@ def cmd_sizing_identity(args):
     return code
 
 
+BYTES_TOLERANCE = 0.05     # the canary may cover 5% fewer bytes than the heaviest production pod (pods are packed by bytes, not exactly)
+
+
+def check_batch_bytes(task, stage, name, samples):
+    """The batch-size rule for `sizing.work_unit: "bytes"` (pods packed by bytes, so the item count says nothing about the work): the
+    heaviest production pod of the record's group (declared `input_bytes` / `input_gb` per stage) must not exceed, beyond BYTES_TOLERANCE,
+    the most bytes any measuring pod covered. The canary's bytes come from its stage declaration (a number for every pod, or a list with one
+    entry per index), else from the record's rows (`input_bytes`). One side missing is a hold that names it."""
+    group = group_stages(task, stage)
+    lacking = [x.get("id") or "?" for x in group if declared_input_bytes(x) is None]
+    if lacking:
+        raise SizingHold(f"{name}: sizing.work_unit is bytes but production stage(s) {', '.join(lacking)} declare no input_bytes / input_gb "
+                         "(the bytes each production pod reads); declare it on every stage of the record")
+    production = max(declared_input_bytes(x) for x in group)
+    _, canary = resolve_canary(task, stage.get("sizing"))
+    pods = declared_input_pods(canary) if canary else None
+    if pods and len(pods) > 1 and canary.get("manifest"):
+        try:
+            count = pod_count(registry_doc(canary))
+        except (OSError, ValueError, KeyError, TypeError):
+            count = len(pods)
+        if count != len(pods):
+            raise SizingHold(f"{name}: canary stage {canary['id']} declares input_bytes for {len(pods)} pods but runs {count}; "
+                             "declare one number or one entry per index")
+    from_record = [x["input_bytes"] for x in samples if positive_number(x.get("input_bytes"))]
+    measured = max(pods) if pods else max(from_record) if from_record else None
+    if measured is None:
+        raise SizingHold(f"{name}: sizing.work_unit is bytes but the canary stage {(canary or {}).get('id') or (stage.get('sizing') or {}).get('canary')} "
+                         "declares no input_bytes / input_gb and the sizing record carries no input_bytes; declare the bytes each measuring pod "
+                         "reads on the canary stage (one number, or a list with one entry per index)")
+    if measured < production * (1 - BYTES_TOLERANCE):
+        raise SizingHold(f"{name}: canary batch smaller than production in bytes ({measured / 1e9:.1f} GB at most per measuring pod, "
+                         f"{production / 1e9:.1f} GB per production pod, tolerance {BYTES_TOLERANCE:.0%}); run a canary pod that reads "
+                         "as many bytes as a production pod")
+
+
 def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
     """Size each measured workload container, keeping explicitly provisioned init scratch."""
     import hashlib
@@ -978,16 +1014,22 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
             phase_verdict(sample, gpu)
         short = [x for x in samples if x.get("short_run")]
         if short:
-            batch = (stage.get("sizing") or {}).get("items_per_pod")
-            measured = [x.get("items") for x in short]
-            if not positive_number(batch):
-                raise SizingHold(f"{container['name']}: the canary batch finished before warm-up plus a ten-minute window "
-                                 "(short_run); declare sizing.items_per_pod, the items per production pod")
-            if not all(positive_number(x) for x in measured):
-                raise SizingHold(f"{container['name']}: a short run must report its item count (progress json items)")
-            if batch > min(measured):
-                raise SizingHold(f"{container['name']}: canary batch shorter than production ({min(measured):g} items per pod "
-                                 f"measured, {batch:g} per production pod); run a canary batch the size of a production pod")
+            unit = (stage.get("sizing") or {}).get("work_unit", "items")
+            if unit == "bytes":
+                check_batch_bytes(task, stage, container["name"], samples)
+            elif unit != "items":
+                raise SizingHold(f"{container['name']}: sizing.work_unit must be \"items\" or \"bytes\", not {unit!r}")
+            else:
+                batch = (stage.get("sizing") or {}).get("items_per_pod")
+                measured = [x.get("items") for x in short]
+                if not positive_number(batch):
+                    raise SizingHold(f"{container['name']}: the canary batch finished before warm-up plus a ten-minute window "
+                                     "(short_run); declare sizing.items_per_pod, the items per production pod")
+                if not all(positive_number(x) for x in measured):
+                    raise SizingHold(f"{container['name']}: a short run must report its item count (progress json items)")
+                if batch > min(measured):
+                    raise SizingHold(f"{container['name']}: canary batch shorter than production ({min(measured):g} items per pod "
+                                     f"measured, {batch:g} per production pod); run a canary batch the size of a production pod")
         reached = [s["time_to_band_seconds"] for s in samples if positive_number(s.get("time_to_band_seconds"))]
         slow_band = (f"{container['name']}: it takes {max(reached):.0f} s to reach NRP's band, over the "
                      f"{RAMP_MAX_S // 60}-minute ramp window; prestage, stream or redesign before fan-out") if reached and max(reached) > RAMP_MAX_S else ""
@@ -1277,8 +1319,9 @@ def prepare_submission(task, stage, doc, ledger, now=None):
     if fanout and gated:
         for member in group:
             mine, theirs = stage.get("sizing") or {}, member.get("sizing") or {}
-            if any(mine.get(k) != theirs.get(k) for k in ("canary", "input_tier", "process_count")):
-                raise SizingHold(f"stage {member['id']} shares this record but declares a different canary, input tier or process count")
+            if any(mine.get(k) != theirs.get(k) for k in ("canary", "input_tier", "process_count")) or (
+                    mine.get("work_unit", "items") != theirs.get("work_unit", "items")):
+                raise SizingHold(f"stage {member['id']} shares this record but declares a different canary, input tier, process count or work unit")
         record = read_sizing_record(task, stage, doc)
         if ledger is None:
             raise SizingHold("account sizing data is unavailable")
@@ -1371,10 +1414,21 @@ def declared_ramp(stage, doc):
     return (min(found), "--ramp-seconds") if found else (None, "")
 
 
+def declared_input_pods(stage):
+    """The input bytes per pod the task file declares, as a list (`input_bytes` or `input_gb`: one number for every pod, or a list with
+    one entry per pod/index; `task add` saves bytes), or None."""
+    for key, scale in (("input_bytes", 1), ("input_gb", 10**9)):
+        value = stage.get(key)
+        items = value if isinstance(value, list) else [value]
+        if items and all(type(x) in (int, float) and x > 0 for x in items):
+            return [x * scale for x in items]
+    return None
+
+
 def declared_input_bytes(stage):
-    """The input size per pod the task file declares (`input_bytes`, saved by `task add`), or None."""
-    value = stage.get("input_bytes")
-    return value if type(value) in (int, float) and value > 0 else None
+    """The heaviest input size per pod the task file declares, or None."""
+    pods = declared_input_pods(stage)
+    return max(pods) if pods else None
 
 
 def record_time_to_band(stage, cache=None):

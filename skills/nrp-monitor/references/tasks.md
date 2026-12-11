@@ -213,6 +213,22 @@ Short items: when a canary pod's batch ends before the ramp, `memory_peak.py` us
 numbers (run time, ramp, time to band). Pods whose items are short need more items per pod or a `--ramp-seconds` below the item runtime, and production
 must use the same `items_per_pod` as the canary (`sizing.items_per_pod`; a longer production batch is refused).
 
+Pods packed by bytes (`sizing.work_unit`): the batch-size rule above assumes work scales with the item count. When pods are packed by bytes
+(5-20 items, about the same bytes each), declare `sizing: {..., "work_unit": "bytes"}` on every production stage of the record (default `"items"`,
+unchanged) and the unit of work becomes input bytes. Production stages declare the bytes each pod reads with `input_bytes` (or `input_gb`; the
+existing fields that also drive the ramp warning); the canary stage declares what its measuring pods read, as one number for every pod or a list
+with one entry per index (`"input_gb": [50, 50, 20]`, the list length must equal the canary's pod count). The rule passes when the most bytes any
+measuring pod covered is at least 95% of the heaviest production pod's bytes (largest `input_bytes` among the stages sharing the record; the 5%
+tolerance is `BYTES_TOLERANCE`); `items_per_pod` is then not needed. If the canary stage declares nothing, the record's rows are used when they carry
+`input_bytes`. Bytes declared on one side only hold with a message naming what is missing. All stages sharing a record must use the same
+`work_unit`. `sizing-gate --stage-json` applies the same rule. Example production stage and canary stage:
+
+```json
+{"id": "prod-s001", "manifest": "prod-s001.yaml", "input_gb": 50,
+ "sizing": {"canary": "canary-standard", "record": "s3://bucket/P3/_sizing/standard.json", "input_tier": "standard", "process_count": 20, "work_unit": "bytes"}}
+{"id": "canary-standard", "manifest": "canary-standard.yaml", "sizing_canary": true, "input_gb": [50, 50, 20]}
+```
+
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs
 before registration; the script cannot infer the largest input. Do not register speculative full fan-outs behind profile stages.

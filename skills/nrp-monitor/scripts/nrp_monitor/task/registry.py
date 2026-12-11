@@ -609,8 +609,10 @@ def validate_task(raw, warn, plan_gpu=None):
             elif "items_per_pod" in sz and (type(sz["items_per_pod"]) not in (int, float) or isinstance(sz["items_per_pod"], bool)
                                            or not sz["items_per_pod"] > 0):
                 bad.append(f"{w}: sizing.items_per_pod must be a positive number (the items each production pod processes)")
+            elif "work_unit" in sz and sz["work_unit"] not in ("items", "bytes"):
+                bad.append(f"{w}: sizing.work_unit must be \"items\" (default) or \"bytes\" (pods packed by bytes: the batch-size rule compares input_bytes)")
             else:
-                stage["sizing"] = {k: sz[k] for k in ("canary", "record", "input_tier", "process_count", "items_per_pod") if k in sz}
+                stage["sizing"] = {k: sz[k] for k in ("canary", "record", "input_tier", "process_count", "items_per_pod", "work_unit") if k in sz}
         if "ramp_seconds" in s:
             if type(s["ramp_seconds"]) in (int, float) and 0 <= s["ramp_seconds"] <= 900:
                 stage["ramp_seconds"] = s["ramp_seconds"]
@@ -618,10 +620,12 @@ def validate_task(raw, warn, plan_gpu=None):
                 bad.append(f"{w}: ramp_seconds must be a number from 0 to 900 (the warm-up memory_peak.py skips before it averages)")
         for key, scale in (("input_bytes", 1), ("input_gb", 10**9)):
             if key in s:
-                if type(s[key]) in (int, float) and s[key] > 0:
-                    stage["input_bytes"] = s[key] * scale
+                vals = s[key] if isinstance(s[key], list) else [s[key]]
+                if vals and all(type(x) in (int, float) and x > 0 for x in vals):
+                    stage["input_bytes"] = [x * scale for x in vals] if isinstance(s[key], list) else s[key] * scale
                 else:
-                    bad.append(f"{w}: {key} must be a positive number (the input each pod reads; it lets the preview judge the ramp)")
+                    bad.append(f"{w}: {key} must be a positive number (the input each pod reads; it lets the preview judge the ramp), "
+                               "or a list of them, one per pod index (a measuring Job)")
         if "sizing_identity" in s:
             si = s["sizing_identity"]
             if (not isinstance(si, dict) or not isinstance(si.get("input_tier"), str) or not si["input_tier"].strip()

@@ -409,7 +409,7 @@ def test_members_of_a_shared_record_must_agree_on_canary_tier_and_process_count(
             w.b.m.task_txn(b.name, lambda t: t['stages'][2]['sizing'].update(input_tier='other'))
             task = b.t
             w.store[RECORD] = good_record()
-            with pytest.raises(w.sizing.SizingHold, match='different canary, input tier or process count'):
+            with pytest.raises(w.sizing.SizingHold, match='different canary, input tier, process count or work unit'):
                 w.sizing.prepare_submission(task, task['stages'][1], prod_doc(parallelism=1), ledger())
 
 

@@ -162,7 +162,7 @@ sizing-declare TASK STAGE --input-tier T --process-count N`; several one-pod sta
 fan-out; a GPU stage of 30 GPU-minutes or less is `small_gpu_stage: true` + `gpu_minutes` (one pod, no record). Mark profile/smoke stages
 `purpose: "smoke"` or `"profile"` as before (`smoke_max_jobs` still caps them). All of it is in the nrp-cluster "Sizing" section; shadow-mode
 rules: [Utilization](references/utilization.md). A canary whose items are short needs more items per pod or a ramp below the item runtime (a run that ends inside
-the fixed ramp uses its measured time to band instead, `ramp_source: time_to_band`), and production must use the same `items_per_pod` as the canary. Previews and
+the fixed ramp uses its measured time to band instead, `ramp_source: time_to_band`), and production must use the same `items_per_pod` as the canary. Pods packed by bytes declare `sizing.work_unit: "bytes"` plus `input_bytes`/`input_gb` on production and canary stages instead (tasks.md). Previews and
 `task add` warn when a stage's ramp is shorter than the record's time to band; code under excluded paths (`results/`, `.npz`, ...) is refused at `task add`
 (the rules are listed under "Shipping code" in [tasks](references/tasks.md)). 
 

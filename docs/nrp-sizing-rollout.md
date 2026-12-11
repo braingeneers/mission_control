@@ -71,6 +71,16 @@ and a compliance check, all from 2026-12-10. The key numbers are below.
   400 Jobs.
 - C5. Production pods emit the same `NRP_SIZING` line. The record goes stale if fleet p95 peak > 0.9 x limit or median
   mean < 0.5 x request, and the next submit is re-measured.
+- C6. Batch-size rule (production must not run larger units of work than were measured). When a canary pod ends before warm-up plus a
+  ten-minute window (`short_run`), its whole-run mean stands in for the window, and the gate then requires the measured unit of work to cover
+  production's. Default unit is items: production's declared `sizing.items_per_pod` must not exceed the fewest items any short canary pod
+  processed. Where pods are packed by bytes (about 50 GB of raw input each, 5-20 recordings, runtime and memory following bytes), the stage
+  declares `sizing.work_unit: "bytes"` and the unit becomes bytes: every production stage of the record declares `input_bytes` (or `input_gb`),
+  the canary stage declares the bytes its measuring pods read (one number, or a list with one entry per pod index; else the record's rows may
+  carry `input_bytes`), and the gate passes when the most bytes any measuring pod covered is at least 95% (tolerance `BYTES_TOLERANCE`, 5%)
+  of the heaviest production pod's bytes in the record's group. Bytes declared on one side only hold with a message naming the missing side.
+  Items remains the default and behaves exactly as before. *Coordinator choice, made 2026-12-10* (problem 20: hschweig-nup-p3-waveforms held
+  all 57 standard stages at 5 items measured against 20 per pod, though every pod, canary and production, read about 50 GB).
 
 ### D. Monitor behaviour and safeguards
 - D1. No no-op restarts: a util-restart needs a size at least 20% different that comes from a record. Otherwise the
