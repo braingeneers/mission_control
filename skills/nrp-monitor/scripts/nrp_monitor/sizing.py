@@ -1518,7 +1518,9 @@ def ledger_hold(ledger, fanout, exempt, max_jobs, ramped=None):
     if ledger["jobs"] >= max_jobs:
         return f"account already has {max_jobs} unfinished Jobs"
     if len(ledger["nrp"]) >= 2:
-        return "account has at least two NRP band offenders"
+        names = [o.get("pod", "?") if isinstance(o, dict) else str(o) for o in ledger["nrp"]]
+        shown = ", ".join(names[:5]) + (" (+%d more)" % (len(names) - 5) if len(names) > 5 else "")
+        return "account has at least two NRP band offenders: " + shown
     if ramped and ledger["starting"] >= RAMP_SLOTS and not exempt:
         return "account already has three non-exempt pods starting"
     if fanout and ledger["missing"]:

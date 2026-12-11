@@ -472,6 +472,13 @@ def test_account_holds_still_apply_to_a_small_gpu_stage(monitor):
         sizing.prepare_submission({'stages': []}, small(), gpu_doc(), ledger(nrp=[1, 2]))
 
 
+
+def test_band_offender_hold_names_the_offending_pods(monitor):
+    sizing = mod(monitor, 'sizing')
+    with pytest.raises(sizing.SizingHold, match='two NRP band offenders: pod-a, pod-b'):
+        sizing.prepare_submission({'stages': []}, small(), gpu_doc(),
+                                  ledger(nrp=[{'pod': 'pod-a', 'created': 'x'}, {'pod': 'pod-b', 'created': 'y'}]))
+
 # ---- 6: short canary runs and optional phase keys ---------------------------------------------------------------------
 
 def short_record(items=40):
