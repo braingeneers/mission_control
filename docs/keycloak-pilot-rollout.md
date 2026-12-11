@@ -22,15 +22,10 @@ browser login and API token issuance continue throughout this pilot.
    broker versions. The rehearsal has no public ports or production
    database mounts. It checks readiness, realm discovery, and matching
    signing keys. Check live administrator and institutional login separately.
-4. In parallel, register
-   `https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers-web/broker/cilogon/endpoint`
-   for the web realm's confidential CILogon client while keeping both existing
-   callbacks. Request `openid email org.cilogon.userinfo`, matching the
-   scopes documented for the lab's current client. Prefer a separate
-   CILogon client if it can receive the required identity claims. Retain
-   the existing registration if CILogon requires using it for the added
-   callback. The pilot hostname should
-   resolve to the GI edge.
+4. CILogon confirmed the web realm's callback on the existing confidential
+   registration and retained the earlier callbacks. The realm import uses that
+   client ID and its existing `openid email org.cilogon.userinfo` scopes. Verify
+   that the pilot hostname resolves to the GI edge.
 
 Read the [Keycloak upgrade
 guide](https://www.keycloak.org/docs/26.8.2/upgrading/), the [CILogon OIDC
@@ -207,31 +202,52 @@ recovery and diagnosis.
 
 ## Pilot activation
 
-Create realm `braingeneers-web` and group `/lab-web`. Configure the
-`cilogon` OIDC broker alias with approved upstream scopes and validated
-signatures. Configure browser login to use CILogon and avoid email-only account
-linking. Keep approval independent of account creation. There's no default
-`/lab-web` membership. Keep blanket email trust disabled. If the selected institution
-does not supply a verified email claim, confirm the pilot user's address
-independently before marking it verified in the web realm. Keep OAuth2
-Proxy's verified-email check enabled.
+### Create the web realm
 
-Create Keycloak client `mission-control-web` with client authentication and
-standard authorization-code flow enabled and PKCE S256 required. Set the exact
-redirect URI to
-`https://auth-keycloak.braingeneers.gi.ucsc.edu/oauth2/callback`. Leave direct
-access grants and service accounts off. On this client add the Group
-Membership protocol mapper using claim `groups`, full paths and inclusion in
-the ID token. Use an explicitly approved test member and a CILogon account
-without the group. Disable anonymous client registration for the web realm.
-Test an approved guest as well as a UCSC member before expanding routing.
+In Keycloak Admin Console, choose **Create realm** and upload
+[`braingeneers-web-realm.json`](../oauth2-broker/braingeneers-web-realm.json).
+Use it to create `braingeneers-web` once. The import creates the empty
+`/lab-web` group, the confidential `mission-control-web` client, and a
+disabled CILogon provider. It requires PKCE S256, registers the exact pilot
+callback, and maps full group paths into the ID token.
+
+In the new realm, open **Identity providers → CILogon**. Verify that
+the console shows this redirect URI and that CILogon has enabled it.
+
+```text
+https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers-web/broker/cilogon/endpoint
+```
+
+Enter the existing CILogon client secret in the provider's **Client secret**
+field and enable the provider. Leave **Trust email** disabled and keep the
+built-in **First broker login** flow. In **Authentication → Browser**, open
+the config for **Identity Provider Redirector** and set the default provider
+to `cilogon`. Keep anonymous client registration disabled.
+
+Sign in through CILogon at the [web realm Account Console](https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers-web/account/)
+to verify the upstream login before starting the canary. This creates a
+Keycloak user without lab access. Add an approved pilot user to `/lab-web`
+after reviewing their linked identity.
+If the institution does not provide a verified email claim, confirm the
+address independently before marking it verified. OAuth2 Proxy checks
+both group membership and verified email.
+
+### Prepare the pilot secret and start the canary
+
+Copy the generated secret from **Clients → mission-control-web →
+Credentials** into `OAUTH2_PROXY_CLIENT_SECRET`. This is the downstream
+client secret for OAuth2 Proxy.
 
 Create the operator-owned `oauth2-proxy-keycloak` Kubernetes Secret with key
 `oauth2.env` from the
 [environment template](../oauth2-proxy/keycloak.env.template). Use a new random
-cookie secret. Refresh `secret-fetcher` and confirm the key was materialized.
-The standard presence-only check is in
-[Secrets and Runtime Credentials](../skills/mission-control-services-management/references/secrets.md#verify-before-handoff).
+cookie secret. From GI, recreate `secret-fetcher` and verify the key
+without displaying its contents.
+
+```bash
+docker compose up -d --no-deps --force-recreate --wait secret-fetcher
+docker compose exec -T secret-fetcher test -s /secrets/oauth2-proxy-keycloak/oauth2.env
+```
 
 When ready, pull the published pilot revision and only the pilot image. The
 new vhost file is a bind mount, so adding it requires one targeted
@@ -241,13 +257,13 @@ Schedule this brief shared-edge interruption with the operator.
 
 ```bash
 docker compose --profile keycloak-pilot pull oauth2-proxy-keycloak
-docker compose up -d --no-deps --force-recreate --wait service-proxy
-docker compose --profile keycloak-pilot up -d --no-deps oauth2-proxy-keycloak
+docker compose up -d --no-deps --pull never --force-recreate --wait service-proxy
+docker compose --profile keycloak-pilot up -d --no-deps --pull never oauth2-proxy-keycloak
 ```
 
 Verify TLS and that a clean browser gets to Keycloak and then CILogon. An
-approved test account should return to the fixed success page. A CILogon user
-without the group should get HTTP 403. Verify the old browser and bearer paths
+approved test account should return to the fixed success page. In a separate
+clean browser session, a CILogon user without the group should get HTTP 403. Verify the old browser and bearer paths
 again. Avoid sharing callback URLs, cookies, credentials or decoded tokens
 in the rollout record.
 

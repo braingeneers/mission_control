@@ -8,10 +8,13 @@ Scope boundary:
 - host: `oauth2.braingeneers.gi.ucsc.edu`
 - product: `Keycloak`
 - upstream human identity provider: `CILogon`
-- downstream relying parties: MCP clients only for now
-- out of scope:
-  - changing the existing web `auth.braingeneers.gi.ucsc.edu` flow
-  - replacing Auth0 for ordinary browser-facing services
+- MCP realm: `braingeneers`
+- Web pilot realm: `braingeneers-web`
+
+The web pilot uses an isolated OAuth2 Proxy hostname while the ordinary
+browser paths use Auth0. Follow the [web sign-in pilot runbook](../docs/keycloak-pilot-rollout.md)
+and its [realm import](braingeneers-web-realm.json) for web setup.
+The MCP bootstrap below is for the existing `braingeneers` realm.
 
 ## Why This Exists
 
@@ -37,7 +40,7 @@ This broker gives us:
   - `postgres:16-alpine`
   - persistent data volume: `oauth2-broker-db-data`
 - `oauth2-broker`
-  - `quay.io/keycloak/keycloak:26.4.6`
+  - digest-pinned `quay.io/keycloak/keycloak:26.8.2-3`
   - public host: `https://oauth2.braingeneers.gi.ucsc.edu`
   - internal port: `8080`
 

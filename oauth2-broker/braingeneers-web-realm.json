@@ -1,0 +1,69 @@
+{
+  "realm": "braingeneers-web",
+  "displayName": "Braingeneers Web",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "groups": [
+    {
+      "name": "lab-web"
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "mission-control-web",
+      "name": "Mission Control web pilot",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "clientAuthenticatorType": "client-secret",
+      "publicClient": false,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [
+        "https://auth-keycloak.braingeneers.gi.ucsc.edu/oauth2/callback"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "Lab group membership",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "true",
+            "id.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "identityProviders": [
+    {
+      "alias": "cilogon",
+      "displayName": "CILogon",
+      "providerId": "oidc",
+      "enabled": false,
+      "trustEmail": false,
+      "storeToken": false,
+      "firstBrokerLoginFlowAlias": "first broker login",
+      "config": {
+        "clientId": "cilogon:/client_id/acda6e66644aeaf0a2dffb03488f972",
+        "clientAuthMethod": "client_secret_post",
+        "issuer": "https://cilogon.org",
+        "authorizationUrl": "https://cilogon.org/authorize",
+        "tokenUrl": "https://cilogon.org/oauth2/token",
+        "userInfoUrl": "https://cilogon.org/oauth2/userinfo",
+        "jwksUrl": "https://cilogon.org/oauth2/certs",
+        "useJwksUrl": "true",
+        "validateSignature": "true",
+        "defaultScope": "openid email org.cilogon.userinfo",
+        "syncMode": "IMPORT"
+      }
+    }
+  ]
+}
