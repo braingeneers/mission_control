@@ -389,6 +389,11 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
                 return False, "resources must be positive finite quantities"
         except (ValueError, TypeError, OverflowError):
             return False, "invalid resource quantity"
+    old_text = resource_text(doc)
+    if not coordinator_sized:
+        why = below_peak_floor(t, s, doc, cpu, mem, container_resources)
+        if why:
+            return False, why
     for c in doc["spec"]["template"]["spec"]["containers"]:
         sized = (container_resources or {}).get(c["name"], {})
         for key, value in (("cpu", sized.get("cpu", cpu)), ("memory", sized.get("memory", mem))):
@@ -403,6 +408,7 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
         return False, "sizing circuit breaker is observe-only"
     live = _m_task_registry.manifest_doc(s["manifest"])
     noop = resource_values(live) == resource_values(doc)
+    new_text = resource_text(doc)
     replacement = f"{n}/{s['id']}/{s.get('attempt', 1) + 2}"
     r = delete_stage_job(t, s, "utilization restart")
     if r.returncode and "NotFound" not in r.stderr:
@@ -418,12 +424,51 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
         cur.pop("util_event", None)
         cur["webhook_outbox"] = []
         _m_model.transition(cur, "release")
-        _m_state.tev(cur, "utilization restart stage %s cpu=%s memory=%s (no retry)" % (s["id"], cpu, mem))
+        _m_state.tev(cur, "utilization restart stage %s %s (was %s) (no retry)" % (s["id"], new_text, old_text))
     _m_state.task_txn(n, reset)
     sizing_health.event("restart", replacement=replacement, noop=noop)
     sizing_health.check_breaker()
-    _m_notify.digest("util-restart", "stage %s cpu=%s memory=%s" % (s["id"], cpu, mem), n)
+    _m_notify.digest("util-restart", "stage %s %s (was %s)" % (s["id"], new_text, old_text), n)
     return True, "restart queued for next pass"
+
+
+def resource_text(doc):
+    """The sizes a manifest asks for, as logged: `cpu=REQ/LIMIT memory=REQ/LIMIT` per container (one container: no name)."""
+    def one(res):
+        def pair(key):
+            req, lim = res.get("requests", {}).get(key), res.get("limits", {}).get(key)
+            return "%s" % req if req == lim else "%s/%s" % (req, lim)
+        return "cpu=%s memory=%s" % (pair("cpu"), pair("memory"))
+    cs = doc["spec"]["template"]["spec"]["containers"]
+    return one(cs[0].get("resources", {})) if len(cs) == 1 else "; ".join(
+        "%s %s" % (c["name"], one(c.get("resources", {}))) for c in cs)
+
+
+def below_peak_floor(t, s, doc, cpu, mem, container_resources):
+    """A monitor-chosen restart never sets memory below the memory rule applied to the largest memory the pod has shown (stored RSS
+    peaks, OOM limits, saved memory.peak) or below the stage's recorded size. Returns the reason to refuse, or "". A coordinator's
+    own `resize` (coordinator_sized) is not checked."""
+    from . import sizing as _m_sizing
+    cs = doc["spec"]["template"]["spec"]["containers"]
+    fleet = _m_sizing.pod_count(doc)
+    for i, c in enumerate(cs):
+        sized = (container_resources or {}).get(c["name"], {})
+        asked = {"requests": sized.get("memory", mem), "limits": sized.get("memory_limit") or sized.get("memory", mem)}
+        if asked["requests"] is None:
+            continue
+        if i == 0:
+            floor = _m_sizing.memory_floor(t, s, c["name"], fleet, rss_peaks=(s.get("memory_rss_peaks_gi") or {}).values(),
+                                           oom_gi=max(list(s.get("oom_limits_gi") or []) + [0]), single=len(cs) == 1)
+        else:
+            floor = _m_sizing.memory_floor(t, s, c["name"], fleet, oom_gi=max(list(s.get("oom_limits_gi") or []) + [0]))
+        if not floor:
+            continue
+        for kind, value, need in (("request", asked["requests"], floor[0]), ("limit", asked["limits"], floor[1])):
+            have = (_m_sizing.mem_bytes(str(value)) or 0) / _m_sizing.MIB
+            if have + 1e-6 < need:
+                return ("refused: %s memory %s %s is below the largest peak seen so far (P=%.2f GiB; the rule needs at least %dMi)"
+                        % (c["name"], kind, value, floor[2] / 2**30, need))
+    return ""
 
 
 def resource_values(doc):

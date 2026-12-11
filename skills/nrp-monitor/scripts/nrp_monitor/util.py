@@ -369,6 +369,36 @@ def check_orphans(a, st):
 
 
 
+def _first_floor(t, s, cs, fleet, evidence):
+    """memory_floor for the first container: the largest memory its pods have shown (live peaks, stored per-pod peaks, memory.peak),
+    its OOM limits and the stage's recorded size."""
+    peaks = list((evidence.get("peaks_gi") or {}).values()) + list((s.get("memory_rss_peaks_gi") or {}).values())
+    return _m_sizing.memory_floor(t, s, cs[0]["name"], fleet, rss_peaks=peaks,
+                                  oom_gi=max(list(evidence.get("oom_limits_gi") or []) + [0]), single=len(cs) == 1)
+
+
+def large_input_hint(s):
+    """A stage that declares 5 GB or more of input per pod reads low while it downloads: say so on the stop."""
+    size = _m_sizing.declared_input_bytes(s)
+    if size is None or size < _m_sizing.LARGE_INPUT_BYTES:
+        return ""
+    return ("; declared input %.1f GB per pod: likely its low-memory download phase; raise --ramp-seconds, prestage Job or stream inputs "
+            "(spec C3)" % (size / 1e9))
+
+
+def canary_stop_plan(t, s, pod):
+    """(sizes, text) for a sizing canary flagged at the stop: its exempt-size restart when it fits, else the numbers. Never raises."""
+    from .task import registry as _m_task_registry
+    try:
+        doc = _m_task_registry.manifest_doc(s["manifest"])
+        cs = doc["spec"]["template"]["spec"]["containers"]
+        evidence = _m_sizing.memory_low_evidence(t, s, pod)
+        floors = {cs[0]["name"]: _first_floor(t, s, cs, _m_sizing.pod_count(doc), evidence)}
+        return _m_sizing.canary_exempt_plan(doc, floors)
+    except Exception as exc:
+        return None, "peak evidence unavailable (%s: %s); no restart was attempted" % (type(exc).__name__, str(exc)[:120])
+
+
 def utilization_band_action(n, sid, pod, line, scheduled=False):
     """An NRP band flag always has a bounded lifetime, even for watch-only tasks."""
     from . import stage_jobs as _m_stage_jobs
@@ -422,10 +452,27 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     except Exception:
         count = 0
     stop = scheduled or _m_state.now() - first >= grace or count >= int(_m_config.util_policy().get("account_block_after_violating_pods", 4)) - 1
+    canary_note = ""
+    if stop and s.get("sizing_canary") and not s.get("coordinator_sized"):
+        # A canary is never shrunk below what it needed: it restarts at NRP's exempt size when its peak fits there, otherwise it is
+        # stopped as before and the coordinator gets the numbers and the way out (nothing restarts smaller).
+        exempt_sizes, canary_note = canary_stop_plan(t, s, pod)
+        if exempt_sizes:
+            ok, why = _m_stage_jobs.utilization_restart(n, sid, container_resources=exempt_sizes)
+            if ok:
+                _m_state.task_txn(n, lambda cur: _m_state.tev(
+                    cur, "sizing canary %s: NRP band stop replaced by a restart at exempt size (%s)" % (sid, canary_note)))
+                return
+            canary_note += "; the exempt-size restart failed: " + why
     if stop:
         shadow_utilization(t, s, pod, line, "NRP safety stop")
         r = _m_stage_jobs.delete_stage_job(t, s, "NRP violation safety stop")
-        reason = "NRP band violation safety stop: " + line
+        hint = large_input_hint(s)
+        reason = "NRP band violation safety stop: " + line + hint
+        if canary_note:
+            reason += "; sizing canary: " + canary_note
+        if hint or canary_note:        # the stop event is cut at 300 characters: the numbers and the way out get their own line
+            _m_state.task_txn(n, lambda cur: _m_state.tev(cur, "stop note" + (" (sizing canary %s): %s" % (sid, canary_note) if canary_note else "") + hint))
         if r.returncode and "NotFound" not in r.stderr:
             reason += " DELETE FAILED: " + r.stderr[:150]
         else:
@@ -448,7 +495,11 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     right, right_limit = evidence["right_gi"], evidence["right_limit_gi"]
     mem = "%dMi" % round(right * 1024) if right is not None else None
     mem_limit = "%dMi" % round(right_limit * 1024) if right_limit is not None else None
+    floors = {cs[0]["name"]: _first_floor(t, s, cs, fleet, evidence)}
+    mem, mem_limit, raised = _m_sizing.raise_to_floor(mem, mem_limit, floors[cs[0]["name"]])
     details = '"No change" is not an allowed answer. mean/request: %s; memory peak=%sGi proposed request=%s limit=%s; CPU mean=%s proposed=%s; grace deadline=%s' % (line, evidence["need_gi"], mem, mem_limit, mean_cpu, cpu, _m_state.iso(first + grace))
+    if raised:
+        details += "; memory never goes below the largest peak seen so far (P=%.2fGi, memory.peak and the recorded size count too)" % (floors[cs[0]["name"]][2] / 2**30)
     for key, use, req, pct, mx in _m_state.FLAG_RES.findall(line):
         proposed = _m_sizing.cpu_quantity(cpu) if key == "cpu" and cpu else _m_sizing.mem_bytes(mem) / 2**30 if key == "mem" and mem else None
         band = _m_config.util_policy().get("cpu_band" if key == "cpu" else "memory_band", [.2, 1.5])
@@ -467,15 +518,25 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
         if peak is not None or oom:
             cmem_mib, cmem_limit_mib = _m_sizing.memory_sizing(peak or 0, fleet, math.ceil(oom * _m_state.OOM_FACTOR) if oom else 0)
             cmem, cmem_limit = "%dMi" % cmem_mib, "%dMi" % cmem_limit_mib
+            floors[c["name"]] = _m_sizing.memory_floor(t, s, c["name"], fleet, peak_bytes=peak or 0, oom_gi=oom / 2**30)
+            cmem, cmem_limit, _ = _m_sizing.raise_to_floor(cmem, cmem_limit, floors[c["name"]])
         sizes[c["name"]] = {"cpu": ccpu, "memory": cmem, "cpu_limit": ccpu_limit, "memory_limit": cmem_limit}
         details += "; container %s peak memory=%s CPU mean=%s proposed=%s" % (c["name"], peak, cmean, sizes[c["name"]])
     may_restart = (not s.get("coordinator_sized") and _m_timeouts.stage_resumable(s)
                    and all(v["cpu"] and v["memory"] for v in sizes.values()))
+    canary = bool(s.get("sizing_canary"))
+    if canary:       # a canary is never resized from its evidence: exempt size when its peak fits there, else the coordinator decides
+        exempt_sizes, canary_text = _m_sizing.canary_exempt_plan(doc, floors)
+        details += "; sizing canary: " + canary_text
+        sizes = exempt_sizes or sizes
+        may_restart = bool(exempt_sizes) and not s.get("coordinator_sized")
     shadow_utilization(t, s, pod, line, "legacy resize/restart" if may_restart else "coordinator review")
     live_resources = {c["name"]: c.get("resources", {}) for c in cs}
     proposed_resources = {name: {k: {field: values.get(field if k == "requests" else field + "_limit") for field in ("cpu", "memory")
                                      if values.get(field if k == "requests" else field + "_limit")}
                                  for k in ("requests", "limits")} for name, values in sizes.items()}
+    if canary and may_restart and not restart_changes_size(live_resources, proposed_resources):
+        may_restart = False             # already at the exempt size: nothing to restart into
     if may_restart and not restart_changes_size(live_resources, proposed_resources):
         _m_notify.digest("sizing-shadow", f"{sid} {pod}: would refuse the legacy no-op restart", n)
     from . import sizing_health

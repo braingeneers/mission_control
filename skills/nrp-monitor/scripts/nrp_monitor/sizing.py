@@ -208,6 +208,70 @@ def memory_low_evidence(t, s, flagged_pod):
 
 
 
+def memory_floor(t, s, name, fleet, peak_bytes=0, rss_peaks=(), oom_gi=0, single=False):
+    """What a monitor-chosen utilization restart may never go below for one container: (request MiB, limit MiB, P bytes), or None when
+    nothing is known. P is the largest memory the pod has shown so far: the live RSS peak, every stored per-pod RSS peak, and any saved
+    memory.peak (a floor only: it counts page cache, so it is never a sizing input elsewhere). The memory rule is applied to that P
+    (limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2, the OOM floor), and the stage's recorded size (an applied sizing record) is a
+    floor too. A download-phase peak is only the peak so far: this keeps a restart from sizing below what the pod has already needed."""
+    saved = container_memory_peak(t, s, name, single=single, all_attempts=True) or 0
+    p = max([peak_bytes or 0, saved] + [float(x) * 2**30 for x in rss_peaks])
+    oom_floor = math.ceil(oom_gi * 2**30 * _m_state.OOM_FACTOR) if oom_gi else 0
+    request = limit = 0
+    if p or oom_floor:
+        request, limit = memory_sizing(p, fleet, oom_floor)
+    recorded = ((s.get("sizing_applied") or {}).get("resources") or {}).get(name) or {}
+    for kind in ("requests", "limits"):
+        value = mem_bytes(str((recorded.get(kind) or {}).get("memory", "")))
+        if value:
+            request, limit = ((max(request, math.ceil(value / MIB)), limit) if kind == "requests"
+                              else (request, max(limit, math.ceil(value / MIB))))
+    limit = max(limit, request)
+    return (request, limit, p) if limit else None
+
+
+def raise_to_floor(memory, memory_limit, floor):
+    """(memory, limit, raised): a proposed "NNNMi" request and limit lifted to the floor from memory_floor, never lowered."""
+    if not floor or memory is None:
+        return memory, memory_limit, False
+    request, limit = floor[0], floor[1]
+    have = (mem_bytes(memory) or 0) / MIB
+    have_limit = (mem_bytes(memory_limit) or 0) / MIB if memory_limit else have
+    if have >= request and have_limit >= limit:
+        return memory, memory_limit, False
+    return "%dMi" % max(have, request), "%dMi" % max(have_limit, limit), True
+
+
+EXEMPT_MEMORY_B = 2_000_000_000       # NRP's small-pod exemption: request of at most 1 CPU and 2,000,000,000 bytes, limit within 20%
+EXEMPT_LIMIT_B = 2_400_000_000
+
+
+def canary_exempt_plan(doc, floors):
+    """For a sizing canary a utilization restart may only do one thing: go to NRP's exempt size when the pod, sized by the one rule from
+    its largest peak so far, fits inside the exemption. Returns (sizes, why): sizes for utilization_restart's container_resources
+    (1 CPU, request 2,000,000,000 B, limit 2,400,000,000 B) or None; why gives the numbers (and the way out when it does not fit).
+    floors: {container name: memory_floor(...) or None}."""
+    import copy
+    pod = copy.deepcopy(doc["spec"]["template"]["spec"])
+    containers = pod.get("containers", [])
+    if len(containers) != 1:
+        return None, (f"the pod has {len(containers)} containers: an exempt size is only chosen for a single-container canary; "
+                      "stage the download first (prestage Job) or stream inputs, or size it by hand; see spec C3")
+    name = containers[0]["name"]
+    floor = floors.get(name)
+    if not floor:
+        return None, f"no peak was observed for {name} yet, so no exempt size can be shown to fit; wait for evidence or size it by hand"
+    request, limit, p = floor
+    seen = (f"peak so far P={p / 2**30:.2f} GiB needs request {request}Mi / limit {limit}Mi ({request * MIB / 1e9:.2f} / {limit * MIB / 1e9:.2f} GB) "
+            f"vs the exemption's {EXEMPT_MEMORY_B / 1e9:g} / {EXEMPT_LIMIT_B / 1e9:g} GB")
+    sizes = {name: {"cpu": "1", "cpu_limit": "1", "memory": str(EXEMPT_MEMORY_B), "memory_limit": str(EXEMPT_LIMIT_B)}}
+    containers[0]["resources"] = {"requests": {"cpu": "1", "memory": str(EXEMPT_MEMORY_B)},
+                                  "limits": {"cpu": "1", "memory": str(EXEMPT_LIMIT_B)}}
+    if request * MIB > EXEMPT_MEMORY_B or limit * MIB > EXEMPT_LIMIT_B or not pod_exempt(pod):
+        return None, (seen + ": does not fit, so it is not restarted smaller; stage the download first (prestage Job) or stream inputs; see spec C3")
+    return sizes, seen + ": fits NRP's exemption"
+
+
 def thanos_peak_cpu(ns, job, container, since_ts):
     """Whole-life peak CPU rate for one Job container; None without samples."""
     window = max(300, int(_m_state.now() - since_ts) + 120)

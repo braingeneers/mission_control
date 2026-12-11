@@ -80,6 +80,13 @@ and marks affected stages `coordinator_sized`. Operator `task resize` also sets 
 These stages wake the coordinator once with the measurements instead of auto-restarting;
 grace and safety stops still apply.
 
+A monitor-chosen utilization restart never sets memory below the one memory rule applied to the largest memory the pod has shown so far
+(live and stored per-pod RSS peaks, any saved `memory.peak`, OOM limits) or below the stage's recorded size; the event logs the values it set
+and the ones it replaced. A sizing canary (`sizing_canary`) is never shrunk by it: when its peak fits NRP's exemption (one container,
+1 CPU, request at most 2,000,000,000 bytes, limit 2,400,000,000) it restarts at that exempt size, otherwise it is not restarted smaller, the
+coordinator gets the numbers with "stage the download first (prestage Job) or stream inputs; see spec C3", and a LOW stop of a non-exempt pod
+stays a stop. A stop of a stage that declares 5 GB or more of input per pod also carries a download/ramp hint.
+
 Use `nrp-monitor task stage NAME STAGE --done-s3 s3://bucket/key` to replace its done marker.
 The URI must name one exact object, with no trailing slash; the old and new markers are logged.
 
