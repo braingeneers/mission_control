@@ -369,6 +369,8 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
         return False, "task missing or terminal"
     candidates = [s for s in t["stages"] if s["state"] == "running"]
     s = _m_state.tstage(t, sid) if sid else (candidates[0] if len(candidates) == 1 else None)
+    if s and s["state"] == "failed":
+        return False, "stage %s is failed: resume the stage first (`task resume %s`), then resize" % (s["id"], n)
     if not s or s["state"] not in ("running", "pending"):
         return False, "select a running or pending stage"
     problems = _m_task_registry.manifest_configmap_problems(s["manifest"])

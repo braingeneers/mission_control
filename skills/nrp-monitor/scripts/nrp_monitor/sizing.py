@@ -182,12 +182,12 @@ def memory_low_evidence(t, s, flagged_pod):
         if attempt.get("stage") == s["id"] and str(attempt.get("sig", "")).startswith("oom@"):
             b = mem_bytes(attempt["sig"].split("@", 1)[1])
             if b: oom.append(b / 2**30)
-    for p in pods:
-        for cs in p.get("status", {}).get("containerStatuses", []) or []:
-            if any((cs.get(k, {}).get("terminated") or {}).get("reason") == "OOMKilled" for k in ("state", "lastState")):
-                pc = next((c for c in p.get("spec", {}).get("containers", []) if c["name"] == cs.get("name")), {})
-                b = mem_bytes(pc.get("resources", {}).get("limits", {}).get("memory", ""))
-                if b: oom.append(b / 2**30)
+    # The limit each OOMKilled container was submitted with, from live pods and from the recorded pods that are gone.
+    from . import pod_evidence as _m_pod_evidence  # Local import breaks orchestration cycle; patches stay on the defining module.
+    gone = _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {(p.get("metadata") or {}).get("name") for p in pods})
+    for _pod, _container, text in _m_pod_evidence.oom_victims(pods + gone):
+        b = mem_bytes(text)
+        if b: oom.append(b / 2**30)
     # P is the peak of program memory (RSS) only; memory.peak and the working set count page cache and are never a sizing input.
     peak = max(peaks.values(), default=0)
     need = max([peak] + oom)
@@ -530,6 +530,81 @@ def oom_floor(task, stage, container, identity, samples, single=False):
     from . import state
     # The OOM'd limit itself already failed: the floor is the Tier 0 raise of it, so a re-sized retry cannot repeat the kill.
     return math.ceil(floor * state.OOM_FACTOR)
+
+
+OOM_HOLD_EVENTS = 2         # a second OOM among the stages of one record holds the record's not-yet-started stages (coordinator choice, 2026-12-10)
+OOM_HOLD_FRACTION = .10     # ... or OOMs on more than this share of the record's stages, whichever comes first
+
+
+def note_record_oom(task, stage, limit_bytes):
+    """Called in the failure transaction of a record-sized stage that was OOMKilled: keep one event on the STAGE (never on another stage,
+    never in the S3 record) with the limit that was killed and the peak the monitor has seen, for the record-level check."""
+    applied = stage.get("sizing_applied") or {}
+    names = [n for n, v in (applied.get("resources") or {}).items() if limit_bytes and mem_bytes(v["limits"]["memory"]) == limit_bytes] \
+        or list((applied.get("resources") or {}))
+    peaks = [container_memory_peak(task, stage, n, single=len(applied.get("resources") or {}) == 1, all_attempts=True) or 0 for n in names]
+    peaks.append(max((stage.get("memory_rss_peaks_gi") or {}).values(), default=0) * 2**30)
+    from . import state
+    stage.setdefault("sizing_oom_events", []).append({
+        "record": applied.get("record"), "attempt": stage.get("attempt", 1), "ts": state.now(), "job": stage.get("job"),
+        "limit_bytes": limit_bytes or None, "peak_bytes": max(peaks) or None, "input_bytes": stage.get("input_bytes")})
+
+
+def record_oom_groups(task):
+    """{record digest: {"uri", "events": [(stage, event)], "stages": [stage ids sharing the record]}} for the OOM events of this task that
+    came after the last release of the hold (`task resume --release-record-hold`). The record is the sizing.record URI the stages declare."""
+    released = task.get("sizing_oom_released") or {}
+    out = {}
+    for stage in task.get("stages", []):
+        for event in stage.get("sizing_oom_events") or []:
+            digest = event.get("record")
+            if not digest or event.get("ts", 0) <= released.get(digest, 0):
+                continue
+            group = out.setdefault(digest, {"uri": (stage.get("sizing") or {}).get("record") or "?", "events": [], "stages": []})
+            group["events"].append((stage, event))
+            if not group["stages"]:
+                group["stages"] = [x["id"] for x in group_stages(task, stage)]
+    return out
+
+
+def record_oom_tripped(group):
+    """True when the record's OOMs reach the hold: OOM_HOLD_EVENTS events (a second OOM, on any stage of the record, the same stage
+    again after its raised retry included), or OOMs on more than OOM_HOLD_FRACTION of the record's stages. One OOM never trips it."""
+    events = len(group["events"])
+    oomed = len({stage["id"] for stage, _ in group["events"]})
+    return events >= OOM_HOLD_EVENTS or (events > 1 and oomed > OOM_HOLD_FRACTION * len(group["stages"]))
+
+
+def mem_shown(b):
+    """A memory size for people, exact (1342Mi stays 1342Mi; mem_text rounds up to a whole Gi above 1Gi, which is right for a request, not for evidence)."""
+    return "%dGi" % (b / 2**30) if b >= 2**30 and b % 2**30 == 0 else "%dMi" % round(b / MIB)
+
+
+def record_oom_lines(group, limit=8):
+    """The evidence for the coordinator: one line per OOM, which input (stage, job, declared bytes), the peak against the limit."""
+    lines = []
+    for stage, event in group["events"][:limit]:
+        inp = event.get("input_bytes")
+        inp = max(inp) if isinstance(inp, list) and inp else inp
+        peak, lim = event.get("peak_bytes"), event.get("limit_bytes")
+        lines.append("stage %s (job %s, attempt %s%s): OOMKilled at limit %s, peak %s" % (
+            stage["id"], event.get("job"), event.get("attempt"), ", input %.1f GB" % (inp / 1e9) if positive_number(inp) else "",
+            mem_shown(lim) if lim else "unknown", "%s (%.0f%% of the limit)" % (mem_shown(peak), 100 * peak / lim) if peak and lim else
+            (mem_shown(peak) if peak else "not recorded")))
+    if len(group["events"]) > limit:
+        lines.append("... and %d more" % (len(group["events"]) - limit))
+    return lines
+
+
+def stage_local_oom(task):
+    """True when the task's open failure is an OOM on a record-sized stage whose record is NOT held: it concerns that stage only, so the
+    task's other pending stages keep submitting while the failure is handled."""
+    f = task.get("failure") or {}
+    if not str(f.get("sig", "")).startswith("oom@"):
+        return False
+    stage = next((x for x in task.get("stages", []) if x["id"] == f.get("stage")), None)
+    applied = (stage or {}).get("sizing_applied")
+    return bool(applied) and applied.get("record") not in (task.get("sizing_oom_holds") or {})
 
 
 def phase_verdict(sample, gpu):
@@ -1086,6 +1161,10 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
     why_partial = partial_reason(record)
     if why_partial:
         raise SizingHold(why_partial)
+    held = (task.get("sizing_oom_holds") or {}).get(digest)
+    if held and stage.get("state", "pending") == "pending" and not stage.get("submitted"):
+        raise SizingHold("this record is held after OOMs on %d of its stages (%s); it needs re-measuring (a new record), or the coordinator "
+                         "releases it with `nrp-monitor task resume NAME --release-record-hold`" % (held.get("events", 0), held.get("summary", "")))
     if stage.get("sizing_stale") == digest and stage.get("sizing_oom_pending") != digest:
         raise SizingHold("the record is stale (fleet measurements or an OOM); run a fresh measuring Job")
     floor = max(.4, config.util_policy().get("lab_floor") or 0)

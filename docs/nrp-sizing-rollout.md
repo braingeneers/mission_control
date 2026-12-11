@@ -82,6 +82,17 @@ and a compliance check, all from 2026-12-10. The key numbers are below.
   Items remains the default and behaves exactly as before. *Coordinator choice, made 2026-12-10* (problem 20: hschweig-nup-p3-waveforms held
   all 57 standard stages at 5 items measured against 20 per pod, though every pod, canary and production, read about 50 GB).
 
+- C7. OOMs on a record-sized stage and the shared record. *Coordinator choice, made 2026-12-10* (problem 23: one OOM on one heavy recording of
+  hschweig-nup-p3-waveforms). The killed limit is the one the pod was submitted with (the pod, its recorded evidence, the stage's applied record;
+  the manifest file only for a stage that was not sized), so the wake, the Tier 0 x1.3 raise, the OOM floor and the evidence agree.
+  **One OOM** affects only that stage, which gets the normal OOM handling (Tier 0 raise, one raised retry, then the record is stale for that stage);
+  the record is noted once in the digest as "needs re-measure", the S3 record is never edited, and the task's other stages keep running and
+  submitting (the open failure does not stop their submits). **A second OOM** among the stages sharing the record (the same stage again after its
+  raised retry counts), or OOMs on more than 10% of those stages, whichever comes first, **holds the record's not-yet-started stages** and wakes the
+  coordinator once, with the evidence: which stages and inputs OOMed, peak against limit. Running stages are untouched. The hold ends with a
+  re-measured record (a new digest) or `task resume NAME --release-record-hold`; later OOMs count from there. (A single OOM never trips the hold, so
+  in practice the second-OOM clause is the one that fires first.)
+
 ### D. Monitor behaviour and safeguards
 - D1. No no-op restarts: a util-restart needs a size at least 20% different that comes from a record. Otherwise the
   stage stops and the coordinator is woken once, with the feasibility verdict.

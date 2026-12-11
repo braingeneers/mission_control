@@ -104,6 +104,7 @@ def monitor_parser():
     x.add_argument("--gpu-ok-until", metavar="YYYY-MM-DD", help="the owner's new last day of GPU OK for the unfinished GPU stages")
     x.add_argument("--note", help="what was decided (kept in the task)")
     x.add_argument("--decide", choices=_m_state.DECISION_ACTIONS)
+    x.add_argument("--release-record-hold", action="store_true", help="release the hold a shared sizing record took after OOMs (its not-yet-started stages submit again; only OOMs after this count toward a new hold). Without it the hold stays; a re-measured record also ends it")
     x.set_defaults(f=_m_task_commands.cmd_task_resume)
     x = tk.add_parser("needs-owner", help="(the task's coordinator chat) the owner is truly needed: sets NEEDS_OWNER and sends the one DM")
     x.add_argument("name")

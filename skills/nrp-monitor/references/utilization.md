@@ -94,7 +94,7 @@ Use `nrp-monitor task resize NAME [--stage S] [--cpu X] [--mem Y]` or
 `nrp-monitor task restart NAME [--stage S]`. The equivalent fixer commands are
 `NRP_TASK=NAME nrp-task resize [--stage S] [--cpu X] [--mem Y]` and `nrp-task restart [--stage S]`.
 Replacement saves diagnostics, deletes the registered Job and queues submission for the next pass;
-it cancels stale queued wakes and uses no failure/retry/owner notice. Terminal tasks are refused.
+it cancels stale queued wakes and uses no failure/retry/owner notice. Terminal tasks are refused. A failed stage is refused too, with "resume the stage first (`task resume NAME`), then resize".
 Memory sizing comes from a passing sizing record (program memory, anon + shmem), never from the Thanos working set or `memory.peak`;
 see Sizing below. A recorded OOM limit is a minimum strictly above the killed limit (killed limit x the Tier 0 factor 1.3) unless a successful lower-size measurement on the same stage (new commit or
 image) supersedes it. An OOM on a record-sized stage allows one raised retry; the record is then stale and the next submit needs a fresh measuring Job.

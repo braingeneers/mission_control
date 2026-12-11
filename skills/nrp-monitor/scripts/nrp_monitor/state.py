@@ -622,8 +622,10 @@ def stage_wait_reason(t, s):
         return "task is %s: nothing is submitted until it is resumed%s" % (
             t["status"], " (%s)" % t["reason"][:150] if t.get("reason") else "")
     if t.get("failure"):
+        from . import sizing as _m_sizing
         f = t["failure"]
-        return "stage %s has an open failure [%s] being handled; pending stages submit after it" % (f["stage"], f["cls"])
+        if not _m_sizing.stage_local_oom(t):                      # an OOM on a record-sized stage concerns that stage only
+            return "stage %s has an open failure [%s] being handled; pending stages submit after it" % (f["stage"], f["cls"])
     if t.get("status") == "blocked":
         return "the task's submit is blocked (%s)" % ((t.get("pending") or {}).get("refusal") or "NRP refused or held it")[:150]
     return "queued: the next monitor pass submits it"

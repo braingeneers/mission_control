@@ -250,6 +250,16 @@ points at an unpinned repo manifest is not held for "pinned images". A draft tha
 id to preview different sizing). So a TASK.json with the same stage ids as the registered task previews bytes mode against the completed
 canary and its record, and no stage says "a completed measuring Job with a sizing record is required" any more. Drafts with new ids behave as before.
 
+OOMs on record-sized stages (coordinator choice, 2026-12-10; spec C7). The OOM wake, the Tier 0 x1.3 raise, the OOM floor and the pod evidence all use
+the memory limit the pod was **submitted** with, not the manifest file (a record-sized stage is resized in the submitted copy; the file keeps the unsized
+value): the monitor records each pod's container limits and requests with its other pod evidence, and reads the stage's applied sizing record, then the
+file, only when no pod says. One OOM on one stage of a shared record affects only that stage (normal OOM handling; its raised retry goes out once, then the
+record is stale for that stage); the digest says once that the record "needs re-measure", the S3 record is never edited, and the task's other stages keep
+running and submitting. A second OOM among the stages sharing the record (the same stage again included), or OOMs on more than 10% of them, whichever
+comes first, holds the record's not-yet-started stages (`SIZING HOLD: this record is held after OOMs ...`) and wakes the coordinator once with the evidence
+(stage, job, input bytes, peak against limit). Running stages are untouched. A re-measured record ends the hold, or `nrp-monitor task resume NAME
+--release-record-hold` releases it (a plain `task resume` keeps it); only OOMs after the release count toward a new one.
+
 Mark profile and smoke stages `purpose: "smoke"` or `"profile"` (boolean `smoke`/`profile` also accepted). Registration refuses Job
 `spec.parallelism` or `spec.completions` above `smoke_max_jobs` in nrp-cluster's shared utilization-policy.json (default 3). Select inputs
 before registration; the script cannot infer the largest input. Do not register speculative full fan-outs behind profile stages.

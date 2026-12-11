@@ -18,12 +18,13 @@ def vanished_nodes(t, s):
 
 def tier0_oom(t, s, f):
     """(manifest doc, reason, record) raising the OOMKilled container's memory to observed peak x1.3, or None to leave it to the agents."""
-    cname = None
-    for p in _m_cluster.job_pods(t["namespace"], s["job"]):
-        for cs in (p.get("status") or {}).get("containerStatuses") or []:
-            term = (cs.get("state") or {}).get("terminated") or (cs.get("lastState") or {}).get("terminated") or {}
-            if term.get("reason") == "OOMKilled":
-                cname = cs.get("name")
+    # The killed container and the limit it was SUBMITTED with come from the pods: live ones, and the recorded ones of pods that are gone.
+    live = _m_cluster.job_pods(t["namespace"], s["job"])
+    pods = live + _m_pod_evidence.synthetic_pods(_m_pod_evidence.stage_records(t, s), {(p.get("metadata") or {}).get("name") for p in live})
+    victims = _m_pod_evidence.oom_victims(pods)
+    cname = victims[-1][1] if victims else None
+    killed_text = max((v[2] for v in victims if v[1] == cname and _m_sizing.mem_bytes(v[2])), key=_m_sizing.mem_bytes, default="")
+    killed = _m_sizing.mem_bytes(killed_text) or 0
     try:
         doc = _m_task_registry.manifest_doc(s["manifest"])
         cs_ = doc["spec"]["template"]["spec"]["containers"]
@@ -39,6 +40,8 @@ def tier0_oom(t, s, f):
     if tested:
         # Recorded sizes were applied to the submitted copy, not the source YAML.
         lim = _m_sizing.mem_bytes(tested["limits"]["memory"])
+    if killed:
+        lim = killed                                           # the pod's own limit wins: it is what was killed
     true_peak = _m_sizing.container_memory_peak(t, s, c["name"], single=len(cs_) == 1)
     peak = _m_sizing.thanos_peak_mem(t["namespace"], s["job"], c["name"], s.get("submitted") or _m_state.now() - 3600)
     if peak is None:
@@ -71,7 +74,7 @@ def tier0_oom(t, s, f):
     res.setdefault("limits", {})["memory"] = new_text
     res.setdefault("requests", {})["memory"] = _m_sizing.mem_text(req_b)
     return doc, "OOM at %s (observed peak %.1fGi) -> memory %s (base x%g, Tier 0 rule)" % (
-        _m_sizing.mem_text(lim), peak / 2 ** 30, new_text, new / base), {"rule": "oom", "memory": new_text}
+        killed_text if killed else _m_sizing.mem_text(lim), peak / 2 ** 30, new_text, new / base), {"rule": "oom", "memory": new_text}
 
 
 def node_fault_of(t, s, f):

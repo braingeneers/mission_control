@@ -95,6 +95,7 @@ def task_fail(n, sid, cls, sig, detail, logs=None, extra=None):
             from . import sizing
             applied = s["sizing_applied"]
             limit = sizing.mem_bytes(str(sig).split("@", 1)[1])
+            sizing.note_record_oom(t, s, limit)                   # one event on THIS stage; check_record_oom judges the record's events
             if limit:
                 for name, values in applied["resources"].items():
                     if sizing.mem_bytes(values["limits"]["memory"]) == limit:
@@ -107,6 +108,46 @@ def task_fail(n, sid, cls, sig, detail, logs=None, extra=None):
         t["failure"]["fingerprint"] = _m_decisions.fingerprint(t, t["failure"])
         _m_state.tev(t, "stage %s FAILED [%s] %s" % (sid, cls, detail[:200]))     # no wake here: a failure goes up the ladder first (Tier 0/1/2 handle it)
     return _m_state.task_txn(n, f)
+
+
+def check_record_oom(n, a=None):
+    """The shared sizing record after OOMs (coordinator choice, 2026-12-10). The first OOM on a record-sized stage concerns that stage only
+    (normal OOM handling); the record is noted once in the digest as "needs re-measure" and the other stages keep running and submitting.
+    A second OOM among the stages sharing the record, or OOMs on more than 10% of them, whichever comes first, HOLDS the record's
+    not-yet-started stages (apply_sizing_record) and wakes the coordinator once with the evidence. Running stages are untouched.
+    The task is then WITH_COORDINATOR (the caller re-reads the status)."""
+    from . import sizing as _m_sizing
+    t = _m_state.task_load(n)
+    if not t or (a and a.dry_run):
+        return
+    groups = _m_sizing.record_oom_groups(t)
+    fresh = [d for d in groups if d not in (t.get("sizing_oom_noted") or [])]
+    tripped = {d: g for d, g in groups.items() if _m_sizing.record_oom_tripped(g) and d not in (t.get("sizing_oom_holds") or {})}
+    if not fresh and not tripped:
+        return
+
+    def f(cur):
+        for d in fresh:
+            cur.setdefault("sizing_oom_noted", []).append(d)
+        for d, g in tripped.items():
+            cur.setdefault("sizing_oom_holds", {})[d] = {
+                "since": _m_state.now(), "uri": g["uri"], "events": len(g["events"]), "stages": sorted({x["id"] for x, _ in g["events"]}),
+                "summary": "; ".join(_m_sizing.record_oom_lines(g, 3))[:300]}
+            _m_state.tev(cur, "sizing record %s HELD after %d OOM(s): not-yet-started stages wait; running stages are untouched" % (g["uri"], len(g["events"])))
+    _m_state.task_txn(n, f)
+    for d in (x for x in fresh if x not in tripped):                  # a hold says it all; the plain note is for a first OOM
+        g = groups[d]
+        _m_notify.digest("sizing-remeasure", "record %s needs re-measure: %s; other stages keep running and submitting" % (
+            g["uri"], "; ".join(_m_sizing.record_oom_lines(g, 2))), n)
+    for d, g in tripped.items():
+        lines = _m_sizing.record_oom_lines(g)
+        pending = [x["id"] for x in t["stages"] if x["id"] in g["stages"] and x.get("state") == "pending" and not x.get("submitted")]
+        reason = ("sizing record %s: %d OOM(s) among its %d stages (second OOM, or more than %d%% of the stages). Its %d not-yet-started stage(s) "
+                  "are held; running stages are untouched. Evidence: %s. Re-measure the record (a new record releases the hold) or release it with "
+                  "`nrp-monitor task resume %s --release-record-hold`." % (
+                      g["uri"], len(g["events"]), len(g["stages"]), round(100 * _m_sizing.OOM_HOLD_FRACTION), len(pending), " | ".join(lines), n))
+        _m_notify.digest("sizing-oom-hold", reason, n)
+        to_coordinator(n, reason, a, deputy=False)
 
 
 def class_retries(t, f):

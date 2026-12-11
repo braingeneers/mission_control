@@ -10,6 +10,9 @@ in the Job's own SuccessfulCreate events, so a pod that never appeared in any li
 Node faults found in the events (UnexpectedAdmissionError, TaintManagerEviction, NodeNotReady, GPU lost / Xid / device plugin failures) are
 kept as a `fault` on the pod's record, with the node taken from the pod, the event's source.host, or "assigned ... to NODE".
 
+Each record also keeps the memory limit and request every container was SUBMITTED with (`limits`): the manifest file may hold another value
+(a record-sized stage is resized in the submitted copy only), and an OOM must be judged against the limit that was killed.
+
 classify() and save_task_logs() use the record when the pod is gone. The record keeps the Kubernetes status shape, so the
 classifier reads live pods and recorded pods through the same code.
 """
@@ -43,12 +46,30 @@ def _containers(statuses):
     return out
 
 
+def _memory_limits(pod):
+    """{container name: {"limit": memory limit text, "request": memory request text}} from the pod's spec, as submitted (the file on disk
+    may hold another value: a sized stage is resized in the submitted copy only). Containers with neither value are left out."""
+    spec = pod.get("spec") or {}
+    out = {}
+    for c in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+        res = c.get("resources") or {}
+        row = {k: str((res.get(kind) or {})["memory"]) for k, kind in (("limit", "limits"), ("request", "requests"))
+               if (res.get(kind) or {}).get("memory") not in (None, "")}
+        if c.get("name") and row:
+            out[c["name"]] = row
+    return out
+
+
 def snapshot(pod):
-    """Compact record of one pod from its listing entry, in the Kubernetes status shape. None without a pod name."""
+    """Compact record of one pod from its listing entry, in the Kubernetes status shape, plus the memory limits and requests it was
+    submitted with (`limits`). None without a pod name."""
     meta, status = pod.get("metadata") or {}, pod.get("status") or {}
     if not meta.get("name"):
         return None
     rec = {"node": (pod.get("spec") or {}).get("nodeName") or "", "phase": status.get("phase") or ""}
+    limits = _memory_limits(pod)
+    if limits:
+        rec["limits"] = limits
     out = {k: str(status[k])[:240] for k in ("reason", "message") if status.get(k)}
     for key in ("containerStatuses", "initContainerStatuses"):
         rows = _containers(status.get(key))
@@ -74,7 +95,7 @@ def unhealthy(rec):
 def _merge(old, new):
     """Evidence is sticky: a later listing never erases what an earlier one saw."""
     out = dict(old)
-    for k in ("node", "phase"):
+    for k in ("node", "phase", "limits"):
         if new.get(k):
             out[k] = new[k]
     status = dict(old.get("status") or {})
@@ -245,7 +266,8 @@ def compact(records, keep_attempt):
         st = rec.get("status") or {}
         outcome = classify_record(rec)
         records[name] = {"attempt": rec.get("attempt"), "node": rec.get("node", ""), "compact": True, "outcome": outcome,
-                         "last": rec.get("last", 0), **({"reason": st["reason"]} if st.get("reason") else {})}
+                         "last": rec.get("last", 0), **({"reason": st["reason"]} if st.get("reason") else {}),
+                         **({"limits": rec["limits"]} if outcome == "oom" and rec.get("limits") else {})}
         changed = True
     old = sorted((n for n, r in records.items() if r.get("compact")), key=lambda n: records[n].get("last", 0))
     for name in old[:max(0, len(old) - KEEP_COMPACT)]:
@@ -279,9 +301,51 @@ def synthetic_pods(records, live_names):
     for name, rec in (records or {}).items():
         if name in live_names or rec.get("compact"):
             continue
-        out.append({"metadata": {"name": name}, "spec": {"nodeName": rec.get("node") or None},
+        spec = {"nodeName": rec.get("node") or None}
+        containers = [{"name": c, "resources": {kind: {"memory": row[key]} for key, kind in (("limit", "limits"), ("request", "requests")) if row.get(key)}}
+                      for c, row in (rec.get("limits") or {}).items()]
+        if containers:
+            spec["containers"] = containers
+        out.append({"metadata": {"name": name}, "spec": spec,
                     "status": dict(rec.get("status") or {}), "recorded": True, "events": rec.get("events") or []})
     return out
+
+
+def container_limit(pod, cname, kind="limits"):
+    """The memory limit (or request) text a pod's container was submitted with, from a live pod's spec or a recorded pod's `limits`;
+    "" when the pod does not say."""
+    spec = pod.get("spec") or {}
+    for c in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+        if c.get("name") == cname:
+            value = ((c.get("resources") or {}).get(kind) or {}).get("memory")
+            if value not in (None, ""):
+                return str(value)
+    return ""
+
+
+def oom_victims(pods):
+    """[(pod name, container name, memory limit text, "" when unknown)] for every OOMKilled container among live and recorded pods."""
+    out = []
+    for p in pods:
+        st = p.get("status") or {}
+        for cs in (st.get("initContainerStatuses") or []) + (st.get("containerStatuses") or []):
+            if any(((cs.get(k) or {}).get("terminated") or {}).get("reason") == "OOMKilled" for k in ("state", "lastState")):
+                out.append(((p.get("metadata") or {}).get("name") or "", cs.get("name") or "", container_limit(p, cs.get("name"))))
+    return out
+
+
+def submitted_limit(t, s, pod, cname, fallback=""):
+    """(memory limit text, where it came from) of a container as it was SUBMITTED: the pod itself (live spec or the recorded limits),
+    else the stage's applied sizing record, else `fallback` (the manifest file, which holds the unsized value for a record-sized stage)."""
+    text = container_limit(pod, cname)
+    if text:
+        return text, "pod"
+    applied = ((s.get("sizing_applied") or {}).get("resources") or {})
+    row = applied.get(cname) or (next(iter(applied.values())) if len(applied) == 1 else {})
+    value = ((row or {}).get("limits") or {}).get("memory")
+    if value:
+        return str(value), "sizing_applied"
+    return fallback, "manifest"
 
 
 def _disk_records(t, s):
@@ -437,13 +501,16 @@ def report(records):
     lines = []
     for name, rec in sorted(records.items()):
         if rec.get("compact"):
-            lines.append("%s attempt %s node=%s outcome=%s" % (name, rec.get("attempt"), rec.get("node") or "?", rec.get("outcome")))
+            lines.append("%s attempt %s node=%s outcome=%s" % (name, rec.get("attempt"), rec.get("node") or "?", rec.get("outcome"))
+                         + "".join(" %s.memory.limit=%s" % (c, row["limit"]) for c, row in sorted((rec.get("limits") or {}).items()) if row.get("limit")))
             continue
         st = rec.get("status") or {}
         bits = ["node=%s" % (rec.get("node") or "?"), "phase=%s" % (rec.get("phase") or "?"), "attempt=%s" % rec.get("attempt")]
         for k in ("reason", "message"):
             if st.get(k):
                 bits.append("pod.%s=%s" % (k, st[k]))
+        for cname, row in sorted((rec.get("limits") or {}).items()):
+            bits.append("%s.memory=%s" % (cname, "/".join("%s %s" % (k, row[k]) for k in ("request", "limit") if row.get(k))))
         for key in ("initContainerStatuses", "containerStatuses"):
             for row in st.get(key) or []:
                 for k in ("state", "lastState"):

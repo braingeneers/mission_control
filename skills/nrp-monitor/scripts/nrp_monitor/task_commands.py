@@ -252,6 +252,11 @@ def cmd_task_resume(a):
             return False
         who[0] = "the coordinator chat" if t["status"] == "WITH_COORDINATOR" else "a person"
         t.pop("queue_hold", None)
+        if getattr(a, "release_record_hold", False):
+            for digest in list(t.get("sizing_oom_holds") or {}):
+                t["sizing_oom_holds"].pop(digest)
+                t.setdefault("sizing_oom_released", {})[digest] = _m_state.now()
+                _m_state.tev(t, "sizing record hold released by %s (OOM events up to now no longer count)" % who[0])
         for s in t["stages"]:
             if s.get("nrp_stopped") or s.get("nrp_woken") or s.get("util_deleted"):
                 for key in ("nrp_flag_since", "nrp_stopped", "nrp_woken"):

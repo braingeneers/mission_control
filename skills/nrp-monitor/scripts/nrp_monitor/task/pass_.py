@@ -102,7 +102,7 @@ def classify(t, s, logtxt):
     pods = pods + vanished
     conds = {c.get("type"): c for c in j.get("status", {}).get("conditions", []) or []}
     freason = (conds.get("Failed") or {}).get("reason", "")
-    code = None
+    code, code_limit = None, mem
     for p in pods:
         ps = p.get("status", {})
         if ps.get("reason") == "Evicted":
@@ -111,12 +111,17 @@ def classify(t, s, logtxt):
             term = (cs.get("state") or {}).get("terminated") or (cs.get("lastState") or {}).get("terminated")
             wait = (cs.get("state") or {}).get("waiting") or {}
             if term and term.get("reason") == "OOMKilled":
-                return "resources", "oom@" + mem, "OOMKilled at memory limit %s" % mem
+                # The limit the killed container was SUBMITTED with: the manifest file holds the unsized value for a record-sized stage.
+                limit, where = _m_pod_evidence.submitted_limit(t, s, p, cs.get("name"), mem)
+                return "resources", "oom@" + limit, "OOMKilled at memory limit %s (container %s of pod %s; limit from %s)" % (
+                    limit, cs.get("name"), (p.get("metadata") or {}).get("name"), {"pod": "the pod", "sizing_applied": "the applied sizing record",
+                                                                                   "manifest": "the manifest file"}[where])
             if wait.get("reason") in ("ImagePullBackOff", "ErrImagePull", "InvalidImageName", "CreateContainerConfigError",
                                       "CreateContainerError"):
                 return "infra", "waiting:%s" % wait["reason"], "%s: %s" % (wait["reason"], (wait.get("message") or "")[:200])
             if term and term.get("exitCode") is not None and (code is None or code == 0):
                 code = term.get("exitCode")                   # a non-zero exit (init or main container) wins over a zero one
+                code_limit = _m_pod_evidence.submitted_limit(t, s, p, cs.get("name"), mem)[0]
     if freason == "DeadlineExceeded":
         dl = (j.get("spec") or {}).get("activeDeadlineSeconds") or 0
         js, ps0 = _m_state.parse_ts(j.get("status", {}).get("startTime")), s.get("pod_started")
@@ -141,7 +146,7 @@ def classify(t, s, logtxt):
                 "; Job condition %s" % freason if freason else "")
         return "infra", _m_state.LOST_SIG, "%s%s" % (lost_cause(pods, vanished), "; Job condition %s" % freason if freason else "")
     if code == 137:
-        return "resources", "137@" + mem, "exit 137 (OOM or eviction) at memory %s" % mem
+        return "resources", "137@" + code_limit, "exit 137 (OOM or eviction) at memory %s" % code_limit
     transient = (err or last) if (err or last) and _m_state.TRANSIENT_RE.search(err or last) else transient_cause(lines)
     if transient:
         return "infra", "transient:" + _m_state.norm_sig(transient), "transient error: %s" % transient[:200]
@@ -234,10 +239,18 @@ def advance_task(n, jobs, a):
     t = _m_state.task_load(n)
     if t["status"] in _m_state.TASK_HELD:
         return
+    _m_ladder.check_record_oom(n, a)                                               # a second OOM on the record: hold it, wake the coordinator once
+    t = _m_state.task_load(n)
+    if t["status"] in _m_state.TASK_HELD:
+        return
     if t.get("failure"):
         if not _m_tier0.tier0_fix(n, a):                                           # fixed rules first (no model); the agents only when none applies
             _m_ladder.handle_failure(n, a)
-        return
+        from .. import sizing as _m_sizing
+        t = _m_state.task_load(n)
+        # An OOM on a record-sized stage (record not held) concerns that stage only: its siblings keep submitting while it is handled.
+        if t["status"] in _m_state.TASK_HELD or not _m_sizing.stage_local_oom(t):
+            return
     try:
         from .. import sizing as _m_sizing
         _m_sizing.auto_records(n)                                               # a finished measuring Job writes and judges its record
