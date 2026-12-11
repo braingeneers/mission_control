@@ -161,7 +161,7 @@ Account utilization and ownership checks still use the NRP-provided `nrp.ai/user
 
 `nrp-monitor task list`, `task show NAME`, `task code NAME` (declare reship's code dirs), `task stage NAME STAGE --resumable` (mark a stage of a registered task resumable, as `resumable: true` in TASK.json would; `--done-s3 URI` replaces its success marker; `--exclude-node NODE` persists a node exclusion), `task handoff NAME FILE`, `task watch NAME`, `task resume NAME` (continue after a person or the coordinator chat decided, from
 `NEEDS_OWNER` or `WITH_COORDINATOR`; `--gpu-ok-until DATE` after extending a GPU approval), `task needs-owner NAME --reason TEXT` (run by the
-coordinator chat only when the owner is truly needed: sets `NEEDS_OWNER`, sends the one DM), `task cancel NAME`, `status`, `digest --hours N`,
+coordinator chat only when the owner is truly needed: sets `NEEDS_OWNER`, sends the one DM), `task cancel NAME [--keep-jobs]` (cancels the task and deletes its live Jobs, Failed ones too: logs and pod evidence saved first, owner and UID checked, one task event and one printed line per Job; the cancel stands even when a Job is refused, and then the exit code is 1 with the exact reason, so run it again after fixing the cause; `--keep-jobs` only marks the task cancelled and leaves the Jobs running; while a monitor pass is running the task is cancelled but the Jobs are left, with a message to run it again), `status`, `digest --hours N`,
 `origin task NAME --title .. --link .. [--harness claude|codex --session ID --cwd DIR]` (add or fix attribution and the wake target later). Agents use `nrp-task`, a wrapper that validates
 every argument; it is their only shell tool for task work.
 

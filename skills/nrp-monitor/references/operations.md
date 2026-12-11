@@ -127,7 +127,7 @@ the owner is needed.
 3. **Tier 3, the task's coordinator chat.** The task becomes `WITH_COORDINATOR` (not `NEEDS_OWNER`) and the monitor sends an
    `escalation` event through the task's wake route (session resume, T3 CLI or configured webhook, also used for completion wakes) whose
    `summary` leads with the deputy brief when present, then names the fingerprint, task, event and pointers (`task show`, saved logs, the handoff's Fix log). The chat then runs one of:
-   `nrp-monitor task resume NAME --note TEXT` (hand back: the failed stage is resubmitted, budgets restart), `task cancel NAME`, or,
+   `nrp-monitor task resume NAME --note TEXT` (hand back: the failed stage is resubmitted, budgets restart), `task cancel NAME` (also deletes the task's live Jobs), or,
    only when the owner is truly needed, `task needs-owner NAME --reason TEXT` (sets `NEEDS_OWNER` and sends the one DM).
    Nothing is lost silently: with no wake target configured for the task, a wake that fails delivery 6 passes in a row (about 30 minutes),
    or a delivered wake nobody answers for 24 hours, falls back to `NEEDS_OWNER` with that reason. Watch-only failures go to the coordinator first, without automatic fixes. GPU approval

@@ -88,6 +88,7 @@ submitter.
   is deleted by the monitor after its logs and pod evidence are saved; the deletion is a task event. A Job that is running, pending, state-unknown or not provably
   ours is never deleted: the stage stays `pending` with the reason `waiting: Job NAME still exists (STATE)` in `task show` (`pending because: ...`) and `status`.
   A wait that passes 2 hours wakes the coordinator chat once (the normal Tier 3 wake; the wait itself has no other limit).
+  `nrp-monitor task cancel NAME` deletes the task's live Jobs itself (logs saved first; exit 1 and the reason when one is refused; `--keep-jobs` keeps them). Never `kubectl delete` a Job by hand.
   Do not delete Jobs by hand to unstick a resume; read `task show` first. A held task (WITH_COORDINATOR / NEEDS_OWNER) or an open failure submits nothing, and `task show` says so.
 - Applies fixed Tier 0 rules before any agent: OOM resubmit using cgroup true peak when available, otherwise sampled peak, with a 2x OOM-limit backstop for unreliable low samples, exclusion of a node with a known fault (including a node fault read from the pod's events by name: UnexpectedAdmissionError, TaintManagerEviction, NodeNotReady, GPU lost; `auto` tasks only, at most 2 per stage, and every confirmed node joins the account-wide 24 h quarantine, cap 10, GPU-lost entries skipped by CPU stages), an unchanged resubmit of a lost pod (no exit code and no traceback from our container: the environment failed, not our code), and the
   scheduler's reason for a long Pending; see [operations](references/operations.md).

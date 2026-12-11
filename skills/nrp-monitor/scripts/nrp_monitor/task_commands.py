@@ -363,11 +363,102 @@ def cmd_task_handoff(a):
     return 0
 
 
+def _job_word(job):
+    """running / failed / complete / pending, from a Job object's status."""
+    st = job.get("status") or {}
+    conds = {c.get("type"): c.get("status") for c in st.get("conditions") or []}
+    if conds.get("Complete") == "True":
+        return "complete"
+    if conds.get("Failed") == "True":
+        return "failed"
+    return "running" if st.get("active") else "pending"
+
+
+def _cancel_delete_jobs(t, report):
+    """Under task_txn, after the cancel transition: delete every stage Job that still exists, saving logs and evidence first
+    (stage_jobs.delete_stage_job also checks the owner and UID and refuses when the saved record is missing). Never raises: each Job
+    ends as a line in `report` ("deleted" | "gone" | "refused" | "error", Job, text) and a task event, so the cancel always stands."""
+    from . import cluster as _m_cluster
+    from . import stage_jobs as _m_stage_jobs
+    seen = set()
+    for s in t.get("stages", []):
+        job = s.get("job")
+        if not job or job in seen:
+            continue
+        seen.add(job)
+        try:
+            live, err = _m_cluster.job_object(job, t["namespace"])
+            if err:
+                report.append(("error", job, "could not tell whether it exists: %s" % err))
+                _m_state.tev(t, "cancel: Job %s (stage %s) not checked: %s" % (job, s["id"], err))
+                continue
+            if live is None:
+                report.append(("gone", job, "no live Job"))
+                continue
+            word = _job_word(live)
+            logs = _m_state.task_dir(t["name"]) / "logs" / ("%s-a%d.txt" % (job, _m_stage_jobs.job_attempt(s)))
+            r = _m_stage_jobs.delete_stage_job(t, s, "task cancelled by a person")
+            if r.returncode and "NotFound" not in (r.stderr or ""):
+                why = (r.stderr or "").strip()[:200] or "kubectl rc=%d" % r.returncode
+                kind = "refused" if why.startswith("refused") else "error"
+                report.append((kind, job, "%s (%s Job, stage %s)" % (why, word, s["id"])))
+                _m_state.tev(t, "cancel: Job %s (stage %s, %s) NOT deleted: %s" % (job, s["id"], word, why))
+            else:
+                report.append(("deleted", job, "%s Job of stage %s; logs saved to %s" % (word, s["id"], logs)))
+                _m_state.tev(t, "cancel: deleted %s Job %s (stage %s); logs saved to %s" % (word, job, s["id"], logs))
+        except Exception as e:   # a failure here must never undo the cancel
+            why = "%s: %s" % (type(e).__name__, str(e)[:200])
+            report.append(("error", job, why))
+            _m_state.tev(t, "cancel: Job %s (stage %s) NOT deleted: %s" % (job, s["id"], why))
+
+
 def cmd_task_cancel(a):
+    """`task cancel NAME [--keep-jobs]`: cancel the task and delete its live Jobs (logs and evidence saved first, owner and UID checked).
+    The cancel always stands; a Job that cannot be deleted is printed with its reason and the exit code is 1. Run again to retry.
+    The deletion runs while no monitor pass is running and no submit is in progress (the pass lock and the submit slot); when a pass is
+    running the task is still cancelled (a pass never touches a cancelled task) and the Jobs are left for a second run."""
     from .task import model as _m_task_model  # Local import breaks orchestration cycle; patches stay on the defining module.
-    if not _m_state.task_txn(a.name, lambda t: _m_task_model.transition(t, "cancel", "cancelled by a person")):
+    from . import stage_jobs as _m_stage_jobs
+    if getattr(a, "keep_jobs", False):
+        if not _m_state.task_txn(a.name, lambda t: _m_task_model.transition(t, "cancel", "cancelled by a person (--keep-jobs: Jobs left running)")):
+            sys.exit("no task %s" % a.name)
+        print("task %s cancelled; --keep-jobs: no Job deleted" % a.name)
+        return 0
+    report = []
+
+    def cancel(t, delete):
+        _m_task_model.transition(t, "cancel", "cancelled by a person")
+        if delete:
+            _cancel_delete_jobs(t, report)
+    _m_state.STATE.mkdir(parents=True, exist_ok=True)
+    busy = False
+    with open(_m_state.LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            busy = True
+        if busy:
+            ok = _m_state.task_txn(a.name, lambda t: cancel(t, False))
+        else:
+            with _m_stage_jobs.submit_slot():
+                ok = _m_state.task_txn(a.name, lambda t: cancel(t, True))
+    if not ok:
         sys.exit("no task %s" % a.name)
-    print("task %s cancelled; nothing deleted" % a.name)
+    if busy:
+        print("task %s cancelled, but a monitor pass is running, so no Job was deleted; run `nrp-monitor task cancel %s` again after it "
+              "finishes (the monitor never submits for a cancelled task)" % (a.name, a.name))
+        return 1
+    live = [r for r in report if r[0] != "gone"]
+    for kind, job, text in live:
+        print("%s Job %s: %s" % (kind.upper(), job, text))
+    bad = [r for r in report if r[0] in ("refused", "error")]
+    if bad:
+        for kind, job, text in bad:
+            print("FAILED %s Job %s: %s" % (kind, job, text), file=sys.stderr)
+        print("task %s cancelled, but %d Job(s) were NOT deleted (listed above). Fix the cause and run `nrp-monitor task cancel %s` again, "
+              "or leave them to a person." % (a.name, len(bad), a.name), file=sys.stderr)
+        return 1
+    print("task %s cancelled; %s" % (a.name, ("%d Job(s) deleted" % len(live)) if live else "no live Job to delete"))
     return 0
 
 
