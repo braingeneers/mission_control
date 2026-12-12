@@ -10,7 +10,7 @@ import yaml
 from badkeys import make_badkey_record, write_badkeys_tsv
 from datetime import datetime, timedelta, timezone
 from stage4_keys import (
-    ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, ArchiveAuditExclusions, archive_audit_exclusion_uri,
+    ARCHIVE_AUDIT_TAGGED_FIELDS, UNSAFE_KEY, ArchiveAuditExclusions, archive_audit_exclusion_uri,
     normalize_bucket_object_key,
 )
 from lifecycle_controls import (
@@ -147,8 +147,22 @@ def load_config_file(config_path):
             print(exc)
 
 
+def identify_source_key_issues(raw_keys, trimmed_keys, canonical_keys):
+    # Check only identities for which normalization changed an actual spelling.
+    # Repeated copies of the very same spelling do not create an alias.
+    changed = canonical_keys.notna() & raw_keys.ne(canonical_keys).fillna(False)
+    selected = canonical_keys.isin(canonical_keys[changed].unique())
+    spellings = pd.DataFrame({'key': canonical_keys[selected], 'raw': raw_keys[selected]}).drop_duplicates()
+    ambiguous = spellings.loc[spellings['key'].duplicated(keep=False), 'key']
+    trimmed = canonical_keys[changed & raw_keys.ne(trimmed_keys).fillna(False)]
+    issues = dict.fromkeys(trimmed, 'source_key_unverifiable')
+    issues.update(dict.fromkeys(ambiguous, 'source_key_ambiguous'))
+    return issues
+
+
 def load_inventories(
-    prp_inventory_path, aws_inventory_path, stats=None, *, preserve_raw_keys=False, audit_bad_source_keys=None,
+    prp_inventory_path, aws_inventory_path, stats=None, *, preserve_raw_keys=False,
+    audit_bad_source_keys=None, audit_source_key_issues=None,
 ):
     stats = stats if stats is not None else {}
     try:
@@ -214,6 +228,10 @@ def load_inventories(
             )
         if preserve_raw_keys:
             filtered['RawBucketKey'] = original_bucket_keys
+        if inventory_name == 'NRP' and audit_source_key_issues is not None:
+            audit_source_key_issues.update(identify_source_key_issues(
+                original_bucket_keys, stripped_bucket_keys, normalized_bucket_keys,
+            ))
         filtered['BucketKey'] = normalized_bucket_keys.astype('string')
         return filtered
 
@@ -342,12 +360,15 @@ def find_no_backup_prefixes(prp_inventory: pd.DataFrame):
     return prefixes
 
 
-def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad_source_keys, excluded_uris=()):
+def write_archive_audit_candidates(
+    path, local, archive, no_backup_prefixes, bad_source_keys, excluded_uris=(), *, source_key_issues=None,
+):
     exclusions = ArchiveAuditExclusions(excluded_uris)
     excluded_prefixes = (*no_backup_prefixes, *exclusions.prefixes)
+    source_key_issues = source_key_issues or {}
 
-    def eligible_keys(keys):
-        mask = ~lifecycle_control_mask(keys)
+    def eligible_keys(keys, *, include_controls=False):
+        mask = keys.notna() if include_controls else ~lifecycle_control_mask(keys)
         if exclusions.exact:
             mask &= ~keys.isin(exclusions.exact)
         if excluded_prefixes:
@@ -366,12 +387,12 @@ def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad
     written = set()
     with open(path, 'w', encoding='utf8', newline='') as handle:
         writer = csv.writer(handle, lineterminator='\n')
-        writer.writerow(ARCHIVE_AUDIT_CANDIDATE_FIELDS)
+        writer.writerow(ARCHIVE_AUDIT_TAGGED_FIELDS)
 
         def write_keys(keys):
             for key in keys:
                 if key not in written:
-                    writer.writerow([key])
+                    writer.writerow([key, source_key_issues.get(key, '')])
                     written.add(key)
 
         for position in range(0, len(local), 100_000):
@@ -393,6 +414,8 @@ def write_archive_audit_candidates(path, local, archive, no_backup_prefixes, bad
 
         keys = pd.Series(bad_source_keys, dtype='string')
         write_keys(keys.loc[eligible_keys(keys)])
+        keys = pd.Series(list(source_key_issues), dtype='string')
+        write_keys(keys.loc[eligible_keys(keys, include_controls=True)])
     print(f'Saved {len(written)} archive audit candidate(s) to {path}', flush=True)
 
 
@@ -836,11 +859,13 @@ def main(config: str,
             glacier_bytes=os.path.getsize(aws_inventory),
         )
         audit_bad_source_keys = [] if archive_audit_candidates is not None else None
+        source_key_issues = {} if archive_audit_candidates is not None else None
         df_prp_inventory, df_aws_inventory, bad_keys = load_inventories(
             prp_inventory,
             aws_inventory,
             stats=inventory_stats,
             audit_bad_source_keys=audit_bad_source_keys,
+            audit_source_key_issues=source_key_issues,
         )
         no_backup_prefixes = find_no_backup_prefixes(df_prp_inventory)
         if archive_audit_candidates is not None:
@@ -848,6 +873,7 @@ def main(config: str,
             write_archive_audit_candidates(
                 archive_audit_candidates, df_prp_inventory, df_aws_inventory,
                 no_backup_prefixes, audit_bad_source_keys, archive_audit_exclude,
+                source_key_issues=source_key_issues,
             )
         progress.set_phase(
             'apply_atomic_timestamps',
@@ -889,6 +915,8 @@ def main(config: str,
             no_backup_prefixes,
             backup_config.get('atomic_directories') or [],
         )
+        if source_key_issues:
+            puts = puts[~puts.isin(source_key_issues)]
         progress.set_phase('build_cleanup_window', pending_put_rows=len(puts), delete_rows=len(deletes))
         now_utc = datetime.now(timezone.utc)
         cleanup_window = build_cleanup_window_entries(

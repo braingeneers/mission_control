@@ -68,9 +68,9 @@ The image retains standalone stage entrypoints for local diagnosis, while the
 production Nextflow workflow launches the stages as separate Kubernetes tasks:
 
 1. `stage0_prep_environment_vars.sh` resolves runtime defaults.
-2. `stage1_prep_inventory_files.sh` downloads the latest AWS inventory.
+2. `stage1_prep_inventory_files.sh` verifies the AWS inventory manifest, schema, and each compressed shard before combining them.
 3. `stage2_generate_nrp_inventory.sh` inventories configured Ceph prefixes with
-   parallel `rclone` shards.
+   parallel `rclone` shards and requires a complete listing for every prefix.
 4. `stage3_generate_puts_deletes.sh` compares canonicalized inventories and
    produces report and pending-upload artifacts.
 5. `stage4_process_puts_deletes.py` uploads missing objects to Glacier with a
@@ -78,8 +78,11 @@ production Nextflow workflow launches the stages as separate Kubernetes tasks:
 
 Stage 4 disables automatic compression on both object streams: a `.gz`, `.zst`,
 or other compressed object is copied byte for byte without codec dependencies.
-Destination prechecks still skip existing scientific objects; this change does
-not audit or replace backups written by older images.
+For a missing scientific key, Stage 4 binds the read to the observed source
+generation, checks the full byte count and source identity before completion,
+and asks S3 to create the archive key conditionally. If another writer creates
+the key first, Stage 4 verifies the existing copy. Retention marker renewal
+keeps its existing overwrite behavior.
 
 Endpoint resolution remains `NRP_ENDPOINT`, then `ENDPOINT`, then
 `https://s3.braingeneers.gi.ucsc.edu`. Stage 2 and Stage 3 resolve
@@ -95,8 +98,8 @@ The scheduled workflow opts into the worker audit. Stage 3 accepts
 timestamps to select existing archive keys that need a live check. The
 comparison excludes lifecycle control files and current `NOBACKUP` prefixes.
 Retention renewal and the latest timestamp of an atomic group still apply to
-cleanup dates. A source key excluded from normal processing for control
-characters is reported as unverifiable without requesting that key.
+cleanup dates. Keys with unsafe or ambiguous source spellings are reported without guessing
+which source object to copy.
 
 Stage 4 accepts the candidate path together with `--archive-audit-issues PATH`
 and `--archive-audit-summary PATH`. It checks selected existing archive
@@ -104,7 +107,7 @@ objects, objects encountered by the ordinary upload precheck, and completed
 uploads. A matching live length and an archive timestamp at least as recent
 as the source at whole-second precision pass the metadata check. Changes
 observed during reading, inaccessible metadata, and failed uploads produce
-issues. ETags and version IDs can detect source changes during a transfer.
+issues. Failed retention marker transfers also appear in the audit.
 Archive integrity checks use metadata and do not restore data or compare
 stored bytes. They do not overwrite existing data objects.
 

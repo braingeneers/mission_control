@@ -11,7 +11,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from lifecycle_controls import is_lifecycle_control_key
 from stage4_keys import (
-    ARCHIVE_AUDIT_CANDIDATE_FIELDS, UNSAFE_KEY, ArchiveAuditExclusions, build_source_lookup_candidates,
+    ARCHIVE_AUDIT_CANDIDATE_FIELDS, ARCHIVE_AUDIT_TAGGED_FIELDS, SOURCE_KEY_ISSUES,
+    UNSAFE_KEY, ArchiveAuditExclusions, build_source_lookup_candidates,
     normalize_bucket_object_key,
 )
 ISSUE_FIELDS = [
@@ -48,11 +49,14 @@ def parse_head(response):
         or not isinstance(modified, datetime) or modified.utcoffset() is None
     ):
         return 'unreadable', None
+    etag = response.get('ETag')
+    version_id = response.get('VersionId')
     return 'present', {
         'size': size,
         'modified': modified.astimezone(timezone.utc),
-        'etag': response.get('ETag'),
-        'version_id': response.get('VersionId'),
+        'etag': etag if isinstance(etag, str) and etag.strip() else None,
+        # S3 can replace the null version of a key on the same path.
+        'version_id': version_id if isinstance(version_id, str) and version_id.strip() not in {'', 'null'} else None,
     }
 
 
@@ -113,17 +117,22 @@ def verify_archive_candidate(bucket_key, source_head, archive_head, *, archive_o
 def read_candidates(path, put_keys, exclusions):
     with open(path, encoding='utf8', newline='') as handle:
         reader = csv.DictReader(handle, strict=True)
-        if reader.fieldnames != ARCHIVE_AUDIT_CANDIDATE_FIELDS:
+        if reader.fieldnames not in (ARCHIVE_AUDIT_CANDIDATE_FIELDS, ARCHIVE_AUDIT_TAGGED_FIELDS):
             raise ValueError('invalid archive audit candidate columns')
         seen = set()
         for row in reader:
             key = row.get('bucket_key')
-            if None in row or not key or normalize_bucket_object_key(key) != key:
+            reason = row.get('source_key_issue', '')
+            if (
+                None in row or not key or normalize_bucket_object_key(key) != key
+                or (reason != '' and reason not in SOURCE_KEY_ISSUES)
+                or (reason and key in put_keys)
+            ):
                 raise ValueError(f'invalid archive audit candidate on row {reader.line_num}')
-            if is_lifecycle_control_key(key) or exclusions.matches(key) or key in seen or key in put_keys:
+            if (is_lifecycle_control_key(key) and not reason) or exclusions.matches(key) or key in seen or key in put_keys:
                 continue
             seen.add(key)
-            yield key
+            yield key, reason
 
 
 class ArchiveAuditReport:
@@ -155,6 +164,7 @@ class ArchiveAuditReport:
             'put_objects_checked': self.checked['put'],
             'excluded_generated_state_uris': list(self.exclusions.uris),
             'excluded_put_failure_count': self.checked['excluded_put_failure'],
+            'control_put_failure_count': self.checked['control_put_failure'],
             'checks_without_issues': sum(self.checked.values()) - issue_count,
             'issues_by_reason': dict(sorted(self.reasons.items())),
         }
@@ -177,7 +187,9 @@ class ArchiveAuditReport:
             while batch := list(islice(candidates, pending_limit)):
                 futures = [
                     executor.submit(verify_archive_candidate, key, source_head, archive_head)
-                    for key in batch
+                    if not reason else None
+                    for key, reason in batch
                 ]
-                for key, future in zip(batch, futures):
-                    self.record(key, future.result(), 'candidate')
+                for (key, reason), future in zip(batch, futures):
+                    result = future.result() if future is not None else audit_result(reason)
+                    self.record(key, result, 'candidate')

@@ -32,17 +32,20 @@ if [ -z "${LATEST_INVENTORY_MANIFEST_DATE:-}" ]; then
   if [ -n "${GLACIER_PROFILE}" ]; then
     glacier_profile_args=(--profile "${GLACIER_PROFILE}")
   fi
-  export LATEST_INVENTORY_MANIFEST_DATE=$( \
-    aws --endpoint "${GLACIER_ENDPOINT}" "${glacier_profile_args[@]}" s3 ls "s3://${AWS_INVENTORY_BUCKET}/${AWS_INVENTORY_PREFIX}" | \
-    awk '{print $2}' |
-    sed 's/\/$//' | \
-    grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}Z$' | \
-    sort | \
-    tail -n 1 \
-  )
-else
-  export LATEST_INVENTORY_MANIFEST_DATE
+  if ! LATEST_INVENTORY_MANIFEST_DATE=$(
+    set -o pipefail
+    aws --endpoint "${GLACIER_ENDPOINT}" "${glacier_profile_args[@]}" s3 ls "s3://${AWS_INVENTORY_BUCKET}/${AWS_INVENTORY_PREFIX}" |
+      awk '{print $2}' |
+      sed 's/\/$//' |
+      grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}Z$' |
+      sort |
+      tail -n 1
+  ); then
+    echo 'Could not resolve the Glacier inventory from a complete listing.' >&2
+    return 1
+  fi
 fi
+export LATEST_INVENTORY_MANIFEST_DATE
 
 # Function to assert that a variable is not empty and only one line long
 assert_one_line_non_empty() {

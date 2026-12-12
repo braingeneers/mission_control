@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -23,7 +24,7 @@ os.environ['NRP_ENDPOINT'] = NRP_ENDPOINT
 os.environ['ENDPOINT'] = NRP_ENDPOINT
 
 import boto3
-import smart_open as smart_open_aws
+from smart_open import s3 as smart_open_s3
 from botocore.config import Config as BotocoreConfig
 from botocore.exceptions import (
     BotoCoreError,
@@ -47,9 +48,7 @@ from badkeys import (
     source_get_failed_records,
     write_badkeys_tsv,
 )
-from stage4_keys import (
-    archive_audit_exclusion_uri, build_source_lookup_candidates, load_put_keys, normalize_bucket_object_key,
-)
+from stage4_keys import archive_audit_exclusion_uri, build_source_lookup_candidates, load_put_keys
 from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
 
 GLACIER_BUCKET = os.getenv('GLACIER_BUCKET')
@@ -76,6 +75,13 @@ EXIT_STAGE4_UPLOAD_FRACTION_GUARD = 44
 
 class UploadFractionGuardError(ValueError):
     pass
+
+
+class SourceVerificationError(OSError):
+    def __init__(self, reason, message, metadata=None):
+        super().__init__(message)
+        self.reason = reason
+        self.metadata = metadata
 
 
 def env_int(name, default):
@@ -257,28 +263,27 @@ def get_source_s3_client():
     return _source_s3_client
 
 
-def open_source_object(source_url, mode):
-    return smart_open_aws.open(
-        source_url,
-        mode,
-        # Back up stored bytes, irrespective of filename compression suffixes.
-        compression='disable',
-        transport_params={'client': get_source_s3_client()},
-    )
+def open_literal_s3(uri, mode, **options):
+    bucket, slash, key = uri.removeprefix('s3://').partition('/')
+    if not uri.startswith('s3://') or not bucket or not slash or not key:
+        raise ValueError(f'Expected an S3 bucket and object key: {uri!r}')
+    # The S3 transport handles raw bytes and does not interpret key text as URI options.
+    return smart_open_s3.open(bucket, key, mode, **options)
+
+
+def open_source_object(source_url, mode, *, source=None, s3_client=None):
+    options = {'client': s3_client or get_source_s3_client()}
+    if source is not None:
+        if source['version_id']:
+            options['version_id'] = source['version_id']
+        if source['etag']:
+            options['client_kwargs'] = {'S3.Client.get_object': {'IfMatch': source['etag']}}
+    return open_literal_s3(source_url, mode, **options)
 
 
 def head_object_exists(glacier_bucket, key, s3_client=None):
     client = s3_client or get_s3_client()
     return client.head_object(Bucket=glacier_bucket, Key=key)
-
-
-def source_head_object_exists(bucket_key, source_s3_client=None):
-    normalized = normalize_bucket_object_key(bucket_key)
-    if normalized is None:
-        raise ValueError(f'invalid source bucket/key: {bucket_key!r}')
-    bucket, object_key = normalized.split('/', 1)
-    client = source_s3_client or get_source_s3_client()
-    return client.head_object(Bucket=bucket, Key=object_key)
 
 
 def audit_head_source(bucket_key, source_s3_client=None):
@@ -289,10 +294,10 @@ def audit_head_source(bucket_key, source_s3_client=None):
 
 
 def find_head_visible_source_key(source_candidates, source_head_object_func=None, source_s3_client=None):
-    source_head_object_func = source_head_object_func or source_head_object_exists
+    source_head_object_func = source_head_object_func or audit_head_source
     for candidate in source_candidates:
         try:
-            source_head_object_func(candidate, source_s3_client=source_s3_client)
+            source_head_object_func(candidate, source_s3_client)
             return candidate
         except Exception as error:
             if is_missing_source_error(error):
@@ -315,34 +320,98 @@ def stream_upload(
     multipart_part_size_bytes=None,
     copy_chunk_bytes=None,
     progress_callback=None,
+    *,
+    source=None,
+    source_s3_client=None,
+    confirm_source=None,
+    create_only=False,
 ):
-    source_opener = source_opener or open_source_object
-    destination_opener = destination_opener or smart_open_aws.open
     s3_client = s3_client or get_s3_client()
     multipart_part_size_bytes = multipart_part_size_bytes or MULTIPART_PART_SIZE_BYTES
     copy_chunk_bytes = copy_chunk_bytes or COPY_CHUNK_BYTES
     bytes_copied = 0
+    transport = {
+        'client': s3_client,
+        'multipart_upload': True,
+        'min_part_size': multipart_part_size_bytes,
+    }
+    if create_only:
+        completion = {'IfNoneMatch': '*'}
+        if source is not None:
+            completion['MpuObjectSize'] = source['size']
+        transport['client_kwargs'] = {
+            'S3.Client.complete_multipart_upload': completion,
+            # smart_open uses PutObject to create an empty object.
+            'S3.Client.put_object': {'IfNoneMatch': '*'},
+        }
 
-    with source_opener(source_url, 'rb') as fin, destination_opener(
-        destination_url,
-        'wb',
-        compression='disable',
-        transport_params={
-            'client': s3_client,
-            'multipart_upload': True,
-            'min_part_size': multipart_part_size_bytes,
-        },
-    ) as fout:
-        while True:
-            data = fin.read(copy_chunk_bytes)
-            if not data:
-                break
-            fout.write(data)
-            bytes_copied += len(data)
-            if progress_callback is not None:
-                progress_callback(len(data))
+    source_stream = (
+        source_opener(source_url, 'rb') if source_opener is not None
+        else open_source_object(source_url, 'rb', source=source, s3_client=source_s3_client)
+    )
+    with source_stream as fin:
+        writer = (
+            destination_opener(destination_url, 'wb', compression='disable', transport_params=transport)
+            if destination_opener is not None
+            else open_literal_s3(destination_url, 'wb', **transport)
+        )
+        try:
+            with writer as fout:
+                while data := fin.read(copy_chunk_bytes):
+                    bytes_copied += len(data)
+                    if source is not None and bytes_copied > source['size']:
+                        raise SourceVerificationError('upload_failed', 'Source exceeds its expected size', source)
+                    fout.write(data)
+                    if progress_callback is not None:
+                        progress_callback(len(data))
+                if source is not None and bytes_copied != source['size']:
+                    raise SourceVerificationError(
+                        'upload_failed', f'Source ended after {bytes_copied} of {source["size"]} bytes', source,
+                    )
+                if confirm_source is not None:
+                    state, current = confirm_source()
+                    if state == 'unreadable':
+                        raise SourceVerificationError(
+                            'source_unreadable', 'Could not verify source before archive commit', source,
+                        )
+                    if state != 'present' or current != source:
+                        raise SourceVerificationError(
+                            'source_changed', 'Source changed before archive commit', current or source,
+                        )
+        except Exception as transfer_error:
+            # A failure raised by smart_open's close() does not itself abort the upload.
+            if destination_opener is None:
+                try:
+                    writer.terminate()
+                except Exception as error:
+                    already_aborted = (
+                        isinstance(error, ClientError) and error.response.get('Error', {}).get('Code') == 'NoSuchUpload'
+                    )
+                    if not already_aborted:
+                        raise RuntimeError(
+                            f'Could not abort multipart upload to {destination_url}: {error}'
+                        ) from transfer_error
+            raise
 
     return bytes_copied
+
+
+def service_error(error):
+    # The smart_open GET reader wraps a ClientError in an OSError.
+    candidate = error if isinstance(error, ClientError) else getattr(error, 'backend_error', None)
+    return candidate if isinstance(candidate, ClientError) else None
+
+
+def service_error_status(error):
+    return error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+
+
+def destination_conflict(error, status):
+    return (
+        isinstance(error, ClientError)
+        and error.operation_name in {'CompleteMultipartUpload', 'PutObject'}
+        and service_error_status(error) == status
+    )
 
 
 def is_retryable_error(error):
@@ -351,8 +420,11 @@ def is_retryable_error(error):
         return False
     if isinstance(error, (EndpointConnectionError, ConnectionClosedError, ReadTimeoutError, SSLError)):
         return True
-    if isinstance(error, ClientError):
-        response = error.response or {}
+    s3_error = service_error(error)
+    if s3_error is not None:
+        if destination_conflict(error, 409):
+            return True
+        response = s3_error.response or {}
         status = response.get('ResponseMetadata', {}).get('HTTPStatusCode')
         code = response.get('Error', {}).get('Code', '')
         if status and int(status) >= 500:
@@ -377,23 +449,14 @@ def is_retryable_error(error):
 
 
 def is_missing_source_error(error):
-    if isinstance(error, ClientError):
-        response = error.response or {}
-        status = response.get('ResponseMetadata', {}).get('HTTPStatusCode')
-        code = response.get('Error', {}).get('Code', '')
-        if status == 404:
-            return True
-        if code in {'404', 'NoSuchKey', 'NoSuchVersion', 'NotFound'}:
-            return True
-
-    message = str(error).lower()
-    missing_tokens = (
-        'nosuchkey',
-        'no such key',
-        'not found',
-        '404',
+    error = service_error(error)
+    if error is None:
+        return False
+    response = error.response or {}
+    return (
+        service_error_status(error) == 404
+        or response.get('Error', {}).get('Code') in {'404', 'NoSuchKey', 'NoSuchVersion', 'NotFound'}
     )
-    return any(token in message for token in missing_tokens)
 
 
 def format_duration(total_seconds):
@@ -703,21 +766,39 @@ def copy_file(
     multipart_part_size_bytes = multipart_part_size_bytes or MULTIPART_PART_SIZE_BYTES
     copy_chunk_bytes = copy_chunk_bytes or COPY_CHUNK_BYTES
 
+    create_only = not is_retention_marker(source_key)
     check_archive = archive_audit and not is_lifecycle_control_key(source_key)
-    is_missing_archive = head_missing_error if check_archive else is_missing_source_error
+    source_head_object_func = source_head_object_func or audit_head_source
 
     def audit_head_candidate_source(key):
-        return audit_head_source(key, source_s3_client)
+        return source_head_object_func(key, source_s3_client)
 
     def audit_head_archive(key):
         return head_object_func(glacier_bucket, key, s3_client=s3_client)
 
+    def existing_archive(observation=None, *, raced=False):
+        result = {
+            'destination_key': source_key,
+            'resolved_source_key': source_key,
+            'status': 'skipped_existing',
+            'error': None,
+            'bytes_copied': 0,
+        }
+        if check_archive or raced:
+            result['archive_audit'] = verify_archive_candidate(
+                source_key, audit_head_candidate_source, audit_head_archive, archive_observation=observation,
+            )
+        if raced and result['archive_audit']['reason'] and not check_archive:
+            result['status'] = 'failed'
+            result['error'] = RuntimeError('A concurrent archive copy could not be verified')
+        return result
+
     for attempt in range(1, total_attempts + 1):
-        if not is_retention_marker(source_key):
+        if create_only:
             try:
-                archive_head = head_object_func(glacier_bucket, source_key, s3_client=s3_client)
+                archive_head = audit_head_archive(source_key)
             except Exception as error:
-                if not is_missing_archive(error):
+                if not head_missing_error(error):
                     if attempt >= total_attempts or not is_retryable_error(error):
                         result = {
                             'destination_key': source_key,
@@ -743,28 +824,25 @@ def copy_file(
                     sleep_func(sleep_seconds)
                     continue
             else:
-                result = {
-                    'destination_key': source_key,
-                    'resolved_source_key': source_key,
-                    'status': 'skipped_existing',
-                    'error': None,
-                    'bytes_copied': 0,
-                }
-                if check_archive:
-                    result['archive_audit'] = verify_archive_candidate(
-                        source_key, audit_head_candidate_source, audit_head_archive,
-                        archive_observation=parse_head(archive_head),
-                    )
-                return result
+                return existing_archive(parse_head(archive_head))
 
         for candidate_idx, candidate_source_key in enumerate(source_candidates):
             source_url = f's3://{candidate_source_key}'
             destination_url = f's3://{glacier_bucket}/{source_key}'
-            bytes_copied = 0
-            if check_archive:
-                source = (candidate_source_key, *read_head(audit_head_candidate_source, candidate_source_key))
+            has_fallback = candidate_idx < len(source_candidates) - 1
+            source = None
             stats.record_transfer_start(candidate_source_key)
             try:
+                if create_only:
+                    state, source = read_head(audit_head_candidate_source, candidate_source_key)
+                    if state == 'missing' and has_fallback:
+                        continue
+                    if state != 'present':
+                        raise SourceVerificationError(f'source_{state}', 'Could not read source metadata')
+                    if not source['etag'] and not source['version_id']:
+                        raise SourceVerificationError(
+                            'source_unreadable', 'Source has neither an ETag nor a version ID', source,
+                        )
                 bytes_copied = stream_upload(
                     source_url,
                     destination_url,
@@ -774,16 +852,31 @@ def copy_file(
                     multipart_part_size_bytes=multipart_part_size_bytes,
                     copy_chunk_bytes=copy_chunk_bytes,
                     progress_callback=lambda size: stats.record_transfer_progress(candidate_source_key, size),
+                    source=source,
+                    source_s3_client=source_s3_client,
+                    confirm_source=(
+                        partial(read_head, audit_head_candidate_source, candidate_source_key) if create_only else None
+                    ),
+                    create_only=create_only,
                 )
             except Exception as error:
-                has_fallback = candidate_idx < (len(source_candidates) - 1)
-                if is_missing_source_error(error) and has_fallback:
+                if create_only and destination_conflict(error, 412):
+                    return existing_archive(raced=True)
+                s3_error = service_error(error)
+                get_failed = s3_error is not None and s3_error.operation_name == 'GetObject'
+                get_missing = get_failed and is_missing_source_error(s3_error)
+                if not create_only and get_missing and has_fallback:
                     continue
 
                 if attempt >= total_attempts or not is_retryable_error(error):
-                    status = 'missing_source' if is_missing_source_error(error) else 'failed'
+                    missing_source = get_missing or (
+                        isinstance(error, SourceVerificationError) and error.reason == 'source_missing'
+                    )
+                    status = 'missing_source' if missing_source else 'failed'
                     head_visible_source_key = None
-                    if status == 'missing_source':
+                    if get_missing and source is not None:
+                        head_visible_source_key = candidate_source_key
+                    elif get_missing:
                         head_visible_source_key = find_head_visible_source_key(
                             source_candidates,
                             source_head_object_func=source_head_object_func,
@@ -797,10 +890,13 @@ def copy_file(
                         'bytes_copied': 0,
                         'head_visible_source_key': head_visible_source_key,
                     }
-                    if check_archive and status == 'missing_source':
-                        _, state, metadata = read_source_head(audit_head_candidate_source, source_key)
-                        reason = 'source_get_failed' if state == 'present' or head_visible_source_key else f'source_{state}'
-                        result['archive_audit'] = audit_result(reason, source=metadata)
+                    if check_archive:
+                        if isinstance(error, SourceVerificationError):
+                            result['archive_audit'] = audit_result(error.reason, source=error.metadata)
+                        elif get_failed and service_error_status(s3_error) == 412:
+                            result['archive_audit'] = audit_result('source_changed', source=source)
+                        elif get_failed:
+                            result['archive_audit'] = audit_result('source_get_failed', source=source)
                     return result
 
                 backoff = min(retry_max_seconds, retry_base_seconds * (2 ** (attempt - 1)))
@@ -835,7 +931,7 @@ def copy_file(
                 if check_archive:
                     archive = read_head(audit_head_archive, source_key)
                     result['archive_audit'] = compare_observations(
-                        source, archive, bytes_copied=bytes_copied,
+                        (candidate_source_key, 'present', source), archive, bytes_copied=bytes_copied,
                         source_after=read_head(audit_head_candidate_source, candidate_source_key),
                     )
                 return result
@@ -972,10 +1068,15 @@ def process_files(
                         failure_count += 1
                         failures.append((source_key, error))
                         stats.record_completion(success=False, bytes_copied=0)
+                        if observation is not None and observation['reason'] is None:
+                            observation = {**observation, 'reason': 'upload_failed'}
                         print(f'Exception occurred for s3://{source_key} - {error}', file=sys.stderr, flush=True)
 
-                    if archive_audit is not None and not is_lifecycle_control_key(source_key):
-                        if not archive_audit.exclusions.matches(source_key):
+                    if archive_audit is not None:
+                        if is_lifecycle_control_key(source_key):
+                            if not ordinary_success:
+                                archive_audit.record(source_key, observation, 'control_put_failure')
+                        elif not archive_audit.exclusions.matches(source_key):
                             archive_audit.record(source_key, observation, 'put')
                         elif not ordinary_success:
                             archive_audit.record(source_key, observation, 'excluded_put_failure')

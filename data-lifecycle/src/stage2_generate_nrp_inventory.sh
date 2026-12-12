@@ -136,7 +136,7 @@ rclone_lsf_with_retries() {
     local tmp_file="${out_file}.tmp.${attempt}.$$"
     if rclone lsf "${flags[@]}" --dirs-only --max-depth 1 "$remote_target" 2>> "$ERROR_LOG" > "$tmp_file"; then
       mv "$tmp_file" "$out_file"
-      return 0
+      return
     else
       local exit_code=$?
       rm -f "$tmp_file"
@@ -182,7 +182,7 @@ rclone_lsjson_with_retries() {
 
     if rclone lsjson "${flags[@]}" "${cmd_args[@]}" 2>> "$ERROR_LOG" | lsjson_to_ndjson > "$tmp_file"; then
       mv "$tmp_file" "$out_file"
-      return 0
+      return
     else
       local exit_code=$?
       rm -f "$tmp_file"
@@ -232,9 +232,25 @@ lsjson_to_ndjson() {
       line=$0
       sub(/^[[:space:]]+/, "", line)
       sub(/[[:space:]]+$/, "", line)
-      if (line == "[" || line == "]" || line == "[]") next
-      sub(/,[[:space:]]*$/, "", $0)
-      print
+      if (line == "") next
+      if (!state && (line == "[" || line == "[]")) {
+        state = (line == "[" ? 1 : 2)
+      } else if (state == 1 && line == "]" && !comma) {
+        state = 2
+      } else if (state == 1 && line ~ /^\{/ && (!records || comma)) {
+        comma = sub(/,$/, "", line)
+        print line
+        records++
+      } else {
+        malformed = 1
+        exit 1
+      }
+    }
+    END {
+      if (state != 2 || malformed) {
+        print "Incomplete or malformed rclone JSON array." > "/dev/stderr"
+        exit 1
+      }
     }
   '
 }
@@ -245,6 +261,7 @@ parse_ndjson_with_python() {
 
   python - "$ndjson_file" "$bucket" "$prefix" "$extra_prefix" "$LOCAL_INVENTORY" "$BAD_PATHS_LOG" <<'PY'
 import csv
+from datetime import datetime
 import json
 import re
 import sys
@@ -266,40 +283,32 @@ with open(out_path, "a", encoding="utf-8") as out_f, \
         if not raw.strip():
             continue
         try:
-            line = raw.decode("utf-8", "surrogateescape")
-        except Exception as exc:
-            bad_f.write(f"{ndjson_path}:line {line_no}: decode_error: {exc}\n")
+            obj = json.loads(raw.decode("utf-8", "surrogateescape"))
+        except (UnicodeError, ValueError) as exc:
+            bad_f.write(f"{ndjson_path}:line {line_no}: json_or_utf8_error: {exc}\n")
             continue
-        try:
-            obj = json.loads(line)
-        except Exception as exc:
-            preview = line[:200].replace("\n", "\\n")
-            bad_f.write(f"{ndjson_path}:line {line_no}: json_error: {exc}: {preview!r}\n")
+        if not isinstance(obj, dict):
+            bad_f.write(f"{ndjson_path}:line {line_no}: expected a listing object\n")
             continue
         if obj.get("IsDir") is True:
             continue
-        mod_time = obj.get("ModTime", "") or ""
-        if mod_time:
-            # Keep subsecond Ceph timestamps for exact cleanup-membership checks.
-            mod_time = re.sub(r"Z$", "+00:00", mod_time)
-            mod_time = mod_time.replace(" ", "T")
-        size_val = obj.get("Size", "")
-        if size_val in ("", None):
-            size_str = ""
-        else:
-            try:
-                size_str = str(int(size_val))
-            except (TypeError, ValueError):
-                size_str = str(size_val)
-        path_val = obj.get("Path", "") or ""
+        mod_time, size, path_val = (obj.get(field) for field in ("ModTime", "Size", "Path"))
+        if not isinstance(path_val, str) or not path_val or type(size) is not int or size < 0:
+            bad_f.write(f"{ndjson_path}:line {line_no}: missing or invalid path or size\n")
+            continue
+        try:
+            if datetime.fromisoformat(mod_time).utcoffset() is None:
+                raise ValueError("timestamp has no UTC offset")
+        except (TypeError, ValueError):
+            bad_f.write(f"{ndjson_path}:line {line_no}: missing or invalid modification time\n")
+            continue
+        # Keep subsecond Ceph timestamps for exact cleanup-membership checks.
+        mod_time = re.sub(r"Z$", "+00:00", mod_time).replace(" ", "T")
         if has_surrogates(path_val):
-            path_bytes = path_val.encode("utf-8", "surrogateescape")
-            bad_f.write(
-                f"{ndjson_path}:line {line_no}: invalid_utf8_path: {path_bytes.hex()} path_repr={path_val!r}\n"
-            )
+            bad_f.write(f"{ndjson_path}:line {line_no}: invalid_utf8_path: {path_val!r}\n")
             continue
         key = f"{bucket_prefix}{extra_prefix}{path_val}"
-        writer.writerow([mod_time, key, size_str])
+        writer.writerow([mod_time, key, size])
 PY
 }
 
@@ -352,7 +361,7 @@ run_shard() {
   if [[ "$shard" == "__ROOT__" ]]; then
     out_file="$list_dir/root.ndjson"
     prefix_file="${out_file}.prefix"
-    : > "$prefix_file"
+    : > "$prefix_file" || return
     rclone_lsjson_with_retries "${remote_path} [root]" "$out_file" "max-depth-1" "$remote_path"
     return
   fi
@@ -365,7 +374,7 @@ run_shard() {
     prefix_file="${out_file}.prefix"
     shard_path="${shard_path#/}"
     shard_prefix=$(normalize_prefix "$shard_path")
-    printf '%s' "$shard_prefix" > "$prefix_file"
+    printf '%s' "$shard_prefix" > "$prefix_file" || return
 
     rclone_lsjson_with_retries "${remote_path%/}/$shard_path [files]" "$out_file" "max-depth-1" "${remote_path%/}/$shard_path"
     return
@@ -377,7 +386,7 @@ run_shard() {
   prefix_file="${out_file}.prefix"
   shard="${shard#/}"
   shard_prefix=$(normalize_prefix "$shard")
-  printf '%s' "$shard_prefix" > "$prefix_file"
+  printf '%s' "$shard_prefix" > "$prefix_file" || return
 
   rclone_lsjson_with_retries "${remote_path%/}/$shard" "$out_file" "recursive" "${remote_path%/}/$shard"
 }
@@ -519,6 +528,10 @@ mkdir -p "$LISTING_DIR"
 
 echo "📖 Reading S3 paths from ${DATA_LIFECYCLE_CONFIG_PATH}..."
 s3_paths=$(yq eval '.backup.include_paths[]' "${DATA_LIFECYCLE_CONFIG_PATH}")
+if [[ -z "$s3_paths" ]]; then
+  echo 'No source prefixes are configured for inventory.' >&2
+  exit 1
+fi
 
 echo "🔍 Found S3 paths to scan:"
 echo "$s3_paths" | sed 's/^/ - /'
@@ -526,6 +539,10 @@ echo -e "\n# Starting inventory scan..."
 
 while read -r s3_path; do
   [[ -z "$s3_path" ]] && continue
+  if [[ ! "$s3_path" =~ ^s3://[A-Za-z0-9][A-Za-z0-9.-]*(/.*)?$ ]]; then
+    echo "Invalid source inventory path: $s3_path" >&2
+    exit 1
+  fi
   echo -e "\n🔄 Processing: $s3_path"
 
   bucket=$(echo "$s3_path" | sed -E 's|s3://([^/]+).*|\1|')
@@ -554,19 +571,24 @@ while read -r s3_path; do
   ndjson_files=("$list_dir"/*.ndjson)
   shopt -u nullglob
 
-  if (( ${#ndjson_files[@]} == 0 )); then
-    echo "⚠️  No listing files found for $s3_path."
-    continue
+  expected_listings=1
+  if [[ -s "$list_dir/shards.expanded.txt" ]]; then
+    expected_listings=$(wc -l < "$list_dir/shards.expanded.txt")
+  fi
+  if (( ${#ndjson_files[@]} != expected_listings )); then
+    echo "Incomplete source inventory for $s3_path: expected $expected_listings listing files, found ${#ndjson_files[@]}." >&2
+    exit 1
   fi
 
-  bad_before=$(wc -l < "$BAD_PATHS_LOG" || echo 0)
+  bad_before=$(wc -l < "$BAD_PATHS_LOG")
   for ndjson_file in "${ndjson_files[@]}"; do
     parse_ndjson_file "$ndjson_file"
   done
-  bad_after=$(wc -l < "$BAD_PATHS_LOG" || echo 0)
+  bad_after=$(wc -l < "$BAD_PATHS_LOG")
   bad_delta=$((bad_after - bad_before))
   if (( bad_delta > 0 )); then
-    echo "⚠️  Bad paths logged to: $BAD_PATHS_LOG ($bad_delta entries for this prefix)."
+    echo "Incomplete source inventory for $s3_path: $bad_delta rejected listing records. See $BAD_PATHS_LOG." >&2
+    exit 1
   fi
 
   echo "✅ Completed: s3://${bucket}/${prefix}"
@@ -583,13 +605,16 @@ while [[ $attempts -lt $max_attempts ]]; do
     echo "✅ Successfully uploaded inventory to $OUTPUT_PATH"
     break
   fi
-  ((attempts++))
+  attempts=$((attempts + 1))
   echo "❌ Upload failed (attempt $attempts). Retrying in 5 seconds..."
-  sleep 5
+  if (( attempts < max_attempts )); then
+    sleep 5
+  fi
 done
 
 if [[ $attempts -eq $max_attempts ]]; then
-  echo "🔥 Failed to upload inventory after $max_attempts attempts."
+  echo "Failed to upload inventory after $max_attempts attempts." >&2
+  exit 1
 fi
 
 echo -e "\n✅ Done. See output files in: $LOCAL_SCRATCH_DIR"

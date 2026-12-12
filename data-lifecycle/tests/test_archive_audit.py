@@ -29,6 +29,46 @@ def s3_error(code, message='test'):
 
 
 class SelectCandidates(unittest.TestCase):
+    def test_ambiguous_source_spellings_are_reported_without_queuing_copies(self):
+        from generate_puts_deletes import main as compare
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / 'policy.yaml'
+            config.write_text(
+                'deletion:\n  s3_expire_days: 730\n  cold_storage_expire_days: 1825\n  notification_days: 60\n'
+            )
+            source = root / 'online.csv'
+            source.write_text(
+                '2026-12-01T00:00:00Z,fixture/raw/s3:/sample.nwb,42\n'
+                '2026-12-01T00:00:00Z,fixture/raw/s3://sample.nwb,64\n'
+                '2026-12-01T00:00:00Z,fixture/raw/file-with-trailing-space ,42\n'
+                '2026-12-01T00:00:00Z,fixture/raw/new.nwb,42\n'
+            )
+            archive = root / 'glacier.csv'
+            archive.write_text('archive,fixture/elsewhere,8,2026-12-02T00:00:00Z,DEEP_ARCHIVE\n')
+            puts, candidates = root / 'puts.txt', root / 'candidates.csv'
+            compare(
+                config, source, archive, puts, root / 'deletes.txt', root / 'badkeys.tsv',
+                root / 'notifications.csv', root / 'cleanup-window.csv', root / 'cleanup-summary.csv',
+                root / 'cleanup-slack.txt', progress_interval_seconds=0, archive_audit_candidates=candidates,
+            )
+            self.assertEqual(puts.read_text().splitlines(), ['fixture/raw/new.nwb'])
+            issues, summary = root / 'issues.csv', root / 'summary.json'
+            unexpected_head = self.fail
+            with ArchiveAuditReport(issues, summary) as audit:
+                audit.verify_candidates(
+                    candidates, {'fixture/raw/new.nwb'}, unexpected_head, unexpected_head,
+                    workers=2, pending_limit=2,
+                )
+            with issues.open(newline='') as stream:
+                findings = {row['bucket_key']: row['reason'] for row in csv.DictReader(stream)}
+            self.assertEqual(findings, {
+                'fixture/raw/s3://sample.nwb': 'source_key_ambiguous',
+                'fixture/raw/file-with-trailing-space': 'source_key_unverifiable',
+            })
+            self.assertEqual(json.loads(summary.read_text())['status'], 'failed')
+
     def test_raw_shared_key_candidates_include_equal_size_old_archives(self):
         source = io.StringIO(
             '2026-12-01T00:00:02Z,bucket/ephys/a/metadata.json,8\n'
@@ -171,11 +211,18 @@ class RunWorker(unittest.TestCase):
                 writes[key] += 1
                 if key == 'bucket/failed':
                     raise EndpointConnectionError(endpoint_url='https://unreachable.invalid')
-                archive[key] = head()
                 if key == 'bucket/changing':
                     source[key] = head(etag='new')
+                    # Exercise the actual callback in the transfer primitive, before closing the writer.
+                    kwargs.update(
+                        source_opener=lambda *_: io.BytesIO(b'abcdefgh'),
+                        destination_opener=lambda *_, **_kw: io.BytesIO(),
+                    )
+                    return actual_stream(source_url, destination_url, **kwargs)
+                archive[key] = head()
                 return 8
 
+            actual_stream = stage4.stream_upload
             with (
                 patch.object(sys, 'argv', argv),
                 patch.dict('os.environ', {'STAGE4_AWS_REGION': 'us-west-2'}),
@@ -206,7 +253,7 @@ class RunWorker(unittest.TestCase):
             with (root / 'activity.log').open(newline='') as handle:
                 self.assertEqual(
                     {row['BucketKey']: row['Result'] for row in csv.DictReader(handle)},
-                    {'bucket/changing': 'uploaded', 'bucket/upload': 'uploaded', 'bucket/lagged': 'already_present_skipped'},
+                    {'bucket/upload': 'uploaded', 'bucket/lagged': 'already_present_skipped'},
                 )
 
     def test_excluded_state_still_runs_ordinary_puts_and_reports_transfer_failures(self):
@@ -266,7 +313,7 @@ class RunWorker(unittest.TestCase):
 
             self.assertEqual(exit_status.exception.code, 0)
             self.assertEqual(dict(writes), {fresh: 1, failed: 1})
-            self.assertEqual(set(source_heads), {lookalike, run_artifact})
+            self.assertEqual(set(source_heads), {lookalike, run_artifact, fresh, failed})
             with issues.open(newline='') as handle:
                 self.assertEqual(
                     {row['bucket_key']: row['reason'] for row in csv.DictReader(handle)},
@@ -283,6 +330,29 @@ class RunWorker(unittest.TestCase):
                     {row['BucketKey']: row['Result'] for row in csv.DictReader(handle)},
                     {fresh: 'uploaded', seen: 'already_present_skipped'},
                 )
+
+    def test_failed_retention_marker_causes_audit_failure(self):
+        key = 'bucket/ephys/dataset/DATA_LIFECYCLE_RETENTION'
+        failed = {
+            'status': 'failed', 'error': OSError('marker write failed'), 'bytes_copied': 0,
+            'destination_key': key, 'resolved_source_key': key,
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            issues = Path(temp) / 'issues.csv'
+            summary = Path(temp) / 'summary.json'
+            with (
+                ArchiveAuditReport(issues, summary) as audit,
+                patch.object(stage4, 'copy_file', return_value=failed),
+            ):
+                stage4.process_files([key], 'archive', 1, 1, 0, 1, 1, 0, 0, None, audit)
+            with issues.open(newline='') as handle:
+                rows = [(row['bucket_key'], row['reason']) for row in csv.DictReader(handle)]
+            self.assertEqual(rows, [(key, 'upload_failed')])
+            outcome = json.loads(summary.read_text())
+            self.assertEqual(outcome['status'], 'failed')
+            self.assertEqual(outcome['control_put_failure_count'], 1)
+            self.assertEqual(outcome['put_objects_checked'], 0)
+            self.assertEqual(outcome['checks_without_issues'], 0)
 
 
 if __name__ == '__main__':

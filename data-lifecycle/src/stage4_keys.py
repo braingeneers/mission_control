@@ -2,6 +2,8 @@ import csv
 import re
 
 ARCHIVE_AUDIT_CANDIDATE_FIELDS = ['bucket_key']
+ARCHIVE_AUDIT_TAGGED_FIELDS = [*ARCHIVE_AUDIT_CANDIDATE_FIELDS, 'source_key_issue']
+SOURCE_KEY_ISSUES = frozenset({'source_key_ambiguous', 'source_key_unverifiable'})
 UNSAFE_KEY = re.compile(r'[\x00-\x1f\x7f\u2400-\u2426]')
 
 RCLONE_DOT_SEGMENT = '．'

@@ -848,6 +848,12 @@ class TestStage4PutParsing(unittest.TestCase):
 
 
 class TestStage4UploadSeam(unittest.TestCase):
+    @staticmethod
+    def _source_head(size):
+        return lambda *_args: {
+            'ContentLength': size, 'LastModified': datetime(2026, 1, 1, tzinfo=timezone.utc), 'ETag': '"source"',
+        }
+
     def _missing_head_object(self, *_args, **_kwargs):
         raise ClientError(
             {
@@ -880,17 +886,17 @@ class TestStage4UploadSeam(unittest.TestCase):
             'stage4_process_puts_deletes.get_source_s3_client',
             return_value=source_client,
         ), patch(
-            'stage4_process_puts_deletes.smart_open_aws.open',
+            'stage4_process_puts_deletes.smart_open_s3.open',
             return_value=opened,
         ) as smart_open:
-            result = open_source_object('s3://bucket/object.bin', 'rb')
+            result = open_source_object('s3://bucket/object.bin?versionId=literal', 'rb')
 
         self.assertIs(result, opened)
         smart_open.assert_called_once_with(
-            's3://bucket/object.bin',
+            'bucket',
+            'object.bin?versionId=literal',
             'rb',
-            compression='disable',
-            transport_params={'client': source_client},
+            client=source_client,
         )
 
     def test_copy_file_uploads_successfully_with_injected_transport(self):
@@ -923,6 +929,7 @@ class TestStage4UploadSeam(unittest.TestCase):
             stats=stats,
             head_object_func=self._missing_head_object,
             source_opener=self._build_source_opener({'s3://bucket/large-file.bin': payload}),
+            source_head_object_func=self._source_head(len(payload)),
             destination_opener=destination_opener,
             s3_client=object(),
             multipart_part_size_bytes=8,
@@ -967,6 +974,7 @@ class TestStage4UploadSeam(unittest.TestCase):
                 stats=stats,
                 head_object_func=self._missing_head_object,
                 source_opener=self._build_source_opener({'s3://bucket/retry-file.bin': payload}),
+                source_head_object_func=self._source_head(len(payload)),
                 destination_opener=destination_opener,
                 s3_client=object(),
                 multipart_part_size_bytes=4,
@@ -1018,6 +1026,7 @@ class TestStage4UploadSeam(unittest.TestCase):
                 stats=stats,
                 head_object_func=self._missing_head_object,
                 source_opener=self._build_source_opener({'s3://bucket/flaky-file.bin': payload}),
+                source_head_object_func=self._source_head(len(payload)),
                 destination_opener=destination_opener,
                 s3_client=object(),
                 multipart_part_size_bytes=4,
@@ -1035,7 +1044,7 @@ class TestStage4UploadSeam(unittest.TestCase):
         def visible_source_head(bucket_key, source_s3_client=None):
             self.assertEqual(bucket_key, 'bucket/head-visible-get-missing.bin')
             self.assertIsNone(source_s3_client)
-            return {'ContentLength': 123}
+            return self._source_head(123)()
 
         stats = ProgressStats(total_files=1)
         result = copy_file(
