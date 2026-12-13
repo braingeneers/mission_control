@@ -47,12 +47,21 @@ Classify what the user needs before selecting tools or deployment topology:
   [references/service-logs.md](references/service-logs.md) for reader access,
   the search contract, and coverage. Use Workflows run logs for NRP tasks.
 - **Slack conversations or notifications:** use `notification-service` to discover
-  bot-joined conversations, read history/replies, and send requested messages or
-  email. Read [references/notifications.md](references/notifications.md) and reuse
-  the authentication reference above. In each agent-written message through
-  `braingeneersbot`, identify the assistant and collaborator, for example,
-  "This is Codex (working with David)." Keep Slack messages concise; put detailed
-  results in linked artifacts when possible.
+  bot-joined conversations, read history/replies, and send messages or email. Read
+  [references/notifications.md](references/notifications.md) and reuse the
+  authentication reference above.
+  - **Approval before every send.** Before any Slack message or email, show the
+    user the exact text and the destination (conversation name, ID and members,
+    or email recipients) and wait for explicit approval of both. "Tell X" or
+    "send it to X" is not approval of the text or the destination. One approval
+    covers one message; ask again after any edit. Unattended agents (monitors,
+    background tasks, wakes) never send; they draft and leave it for the user.
+  - **Destination.** Use a group conversation that includes the user, not a
+    bot-to-person DM, unless the user names the DM.
+  - **Succinct.** A few short lines: the point or the ask first, then only what
+    the reader needs to act. No background they already have, no step-by-step
+    narration; link details instead. Identify the assistant and collaborator,
+    for example "This is Codex (working with David)."
 - **Data Explorer content:** for paths, searches, fresh listings, and downloads,
   use the `data-explorer-cli-access` skill when available. A request to find or
   verify objects is semantic data access even if the user says “on the website.”

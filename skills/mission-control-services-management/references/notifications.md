@@ -1,7 +1,9 @@
 # Slack Conversations And Email Notifications
 
 Use `notification-service` to find/read Slack conversations and send requested
-Slack messages or email. It is a shared stateless API, not an agent dispatcher,
+Slack messages or email. Every send needs the user's explicit approval of the
+exact text and the destination first (see SKILL.md, "Approval before every
+send"); prefer a group conversation that includes the user over a DM. It is a shared stateless API, not an agent dispatcher,
 workflow engine, database outbox, or MQTT adapter.
 
 - [Access boundary](#access-boundary)
@@ -51,7 +53,8 @@ mount the Slack token or DKIM key.
 }
 ```
 
-Use `user_id` instead of `channel_id` for a direct message. Requirements:
+Use `user_id` instead of `channel_id` for a bot-to-person direct message; use it
+only when the user chose a DM as the destination. Requirements:
 
 - stable Slack IDs, never display names;
 - required `text`, at most 4,000 characters;
@@ -243,7 +246,8 @@ curl --silent --show-error --fail-with-body --location --max-redirs 0 --max-time
   https://notifications.braingeneers.gi.ucsc.edu/v1/slack/conversations/G0123456789/history
 ```
 
-For a user-requested reply, after confirming the conversation and parent:
+For a reply the user approved (text and destination), after confirming the
+conversation and parent:
 
 ```bash
 curl --silent --show-error --fail-with-body --location --max-redirs 0 --max-time 60 \
