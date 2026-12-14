@@ -1,0 +1,72 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="heading">
+  <div>
+    <h1>Lab access</h1>
+    <p>View and manage access for people who sign in through CILogon.</p>
+  </div>
+  {% if g.approver %}<a class="button" href="{{ url_for('activity') }}">Access history</a>{% endif %}
+</div>
+{% if changed %}<p class="notice" role="status">Access saved.</p>{% endif %}
+{% if g.approver %}<p class="help">To add someone, have them sign in first. Approve their account here after their email is verified.</p>{% endif %}
+<section class="panel" aria-label="Lab access directory">
+  <div class="toolbar">
+    <nav aria-label="Filter by access">
+      {% for key, label in [('all', 'Everyone'), ('members', 'Members'), ('pending', 'Pending')] %}
+        <a class="tab{% if key == tab %} selected{% endif %}" href="{{ url_for('directory', tab=key, q=query or None) }}"{% if key == tab %} aria-current="page"{% endif %}>{{ label }} <span>{{ counts[key] }}</span></a>
+      {% endfor %}
+    </nav>
+    <form class="search" method="get">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <label class="sr-only" for="q">Search by name or email</label>
+      <input id="q" name="q" type="search" value="{{ query }}" placeholder="Search name or email">
+      <button>Search</button>
+    </form>
+  </div>
+  {% if users %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th scope="col">Name</th><th scope="col">Access</th>{% if roles %}<th scope="col">Roles</th>{% endif %}{% if g.approver %}<th scope="col">Actions</th>{% endif %}</tr>
+      </thead>
+      <tbody>
+      {% for user in users %}
+        <tr>
+          <th scope="row">{{ user.name }}{% if user.email %}<span class="secondary">{{ user.email }}</span>{% endif %}</th>
+          <td>
+            {% if user.admitted and user.verified %}<span class="status active">Member</span>
+            {% elif not user.enabled %}<span class="status">Disabled</span>
+            {% elif not user.verified %}<span class="status pending">Email unverified</span>
+            {% else %}<span class="status pending">Pending approval</span>{% endif %}
+          </td>
+          {% if roles %}
+          <td>
+            {% for group_id, role in roles.items() %}
+              {% if group_id in user.roles %}<span class="status">{{ role }}</span>{% endif %}
+              {% if g.approver and user.admitted and (user.verified or group_id in user.roles) %}
+                <form method="post" action="{{ url_for('membership', subject=user.id, group=group_id) }}">
+                  {% if group_id in user.roles %}<button class="subtle" name="action" value="revoke">Remove {{ role }}</button>
+                  {% else %}<button class="subtle" name="action" value="grant">Assign {{ role }}</button>{% endif %}
+                </form>
+              {% endif %}
+            {% endfor %}
+          </td>
+          {% endif %}
+          {% if g.approver %}
+          <td>
+            {% if (user.admitted and user.id != g.actor.id) or (not user.admitted and user.verified) %}
+              <form method="post" action="{{ url_for('membership', subject=user.id, group=lab) }}">
+              {% if user.admitted %}<button class="danger" name="action" value="revoke">Remove access</button>
+              {% else %}<button class="primary" name="action" value="grant">Approve access</button>{% endif %}
+              </form>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}<p class="empty">No accounts match this view.</p>{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,157 @@
+import json
+import os
+import sqlite3
+from pathlib import Path
+from uuid import UUID
+
+from flask import Flask, Response, abort, g, redirect, render_template, request, url_for
+
+from audit import Audit
+from keycloak import Keycloak, KeycloakError
+
+
+HOST = "accounts.braingeneers.gi.ucsc.edu"
+PILOT_HOST = "auth-keycloak.braingeneers.gi.ucsc.edu"
+ORIGIN = "https://" + HOST
+
+
+def group_settings():
+    settings = json.loads(Path(os.environ["ACCOUNTS_GROUPS_FILE"]).read_text(encoding="utf-8"))
+    lab = str(UUID(settings["lab"]))
+    approver = str(UUID(settings["approver"]))
+    roles = {str(UUID(group_id)): name for group_id, name in settings.get("roles", {}).items()}
+    return lab, approver, roles
+
+
+def verified(user):
+    return bool(user and user.get("enabled") is True and user.get("emailVerified") is True and user.get("email"))
+
+
+def create_app(keycloak=None, audit=None, groups=None):
+    app = Flask(__name__)
+    app.config.update(MAX_CONTENT_LENGTH=8192, TRUSTED_HOSTS=[HOST, PILOT_HOST, "localhost"])
+    if keycloak is None:
+        keycloak = Keycloak(os.environ["ACCOUNTS_KEYCLOAK_ISSUER"], os.environ["ACCOUNTS_ADMIN_CLIENT_ID"],
+                            os.environ["ACCOUNTS_ADMIN_SECRET_FILE"])
+    if audit is None:
+        audit = Audit(os.environ.get("ACCOUNTS_AUDIT_FILE", "/state/audit.sqlite"))
+    lab, approver, roles = group_settings() if groups is None else groups
+    if lab == approver or {lab, approver}.intersection(roles):
+        raise ValueError("Lab access, approver and assignable roles must be distinct groups")
+    if any(not isinstance(name, str) or not name.strip() for name in roles.values()):
+        raise ValueError("Each assignable role needs a display name")
+    managed = {lab: "Lab access", **roles}
+
+    @app.before_request
+    def identify():
+        host = request.host.split(":")[0].lower()
+        if host == "localhost":
+            if request.method == "GET" and request.path == "/healthz":
+                return Response("ok\n", mimetype="text/plain")
+            abort(404)
+
+        try:
+            actor = str(UUID(request.headers.get("X-Forwarded-User", "")))
+        except ValueError:
+            abort(401)
+
+        if host == PILOT_HOST:
+            if request.method == "GET" and request.path == "/":
+                return Response("Authenticated\n", mimetype="text/plain")
+            abort(404)
+        if host != HOST:
+            abort(404)
+
+        g.actor = keycloak.user(actor)
+        if not verified(g.actor) or not keycloak.is_linked(actor):
+            abort(403)
+        memberships = keycloak.user_groups(actor)
+        if lab not in memberships:
+            abort(403)
+        g.approver = approver in memberships
+
+    @app.after_request
+    def response_headers(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.get("/")
+    def directory():
+        memberships = {group_id: keycloak.group_members(group_id) for group_id in managed}
+        active = memberships[lab]
+        tab = request.args.get("tab", "all")
+        if tab not in {"all", "members", "pending"}:
+            abort(400)
+        query = request.args.get("q", "").strip()[:160]
+        users = []
+        counts = {"all": 0, "members": 0, "pending": 0}
+        for user in keycloak.users():
+            user_id = user["id"]
+            name = " ".join(filter(None, (user.get("firstName"), user.get("lastName"))))
+            user = dict(user, name=name or user.get("email") or user["username"], admitted=user_id in active,
+                        verified=verified(user), roles=[group_id for group_id in roles if user_id in memberships[group_id]])
+            status = "members" if user["admitted"] else "pending"
+            counts["all"] += 1
+            counts[status] += 1
+            if tab in {"all", status} and query.casefold() in f'{user["name"]} {user.get("email", "")}'.casefold():
+                users.append(user)
+        users.sort(key=lambda user: (user["name"].casefold(), user["id"]))
+        return render_template("directory.html", users=users, lab=lab, roles=roles, tab=tab, query=query,
+                               counts=counts, changed=request.args.get("changed") == "1")
+
+    @app.get("/activity")
+    def activity():
+        if not g.approver:
+            abort(403)
+        return render_template("activity.html", events=audit.latest())
+
+    @app.post("/users/<uuid:subject>/groups/<uuid:group>")
+    def membership(subject, group):
+        subject_id, group_id = str(subject), str(group)
+        if not g.approver or request.headers.get("Origin") != ORIGIN or group_id not in managed:
+            abort(403)
+        action = request.form.get("action")
+        if action not in {"grant", "revoke"}:
+            abort(400)
+        target = keycloak.user(subject_id)
+        if target is None or not keycloak.is_linked(subject_id):
+            abort(404)
+        currently = keycloak.user_groups(subject_id)
+        add = action == "grant"
+        if (add and (not verified(target) or (group_id != lab and lab not in currently))
+                or (not add and subject_id == g.actor["id"] and group_id == lab)):
+            abort(409)
+
+        event_id = audit.start(g.actor, target, managed[group_id], action)
+        if add == (group_id in currently):
+            audit.finish(event_id, "Already applied")
+        else:
+            try:
+                keycloak.set_membership(subject_id, group_id, add)
+            except KeycloakError as error:
+                if error.status is not None and 400 <= error.status < 500:
+                    audit.finish(event_id, "Rejected")
+                raise
+            audit.finish(event_id, "Applied")
+        return redirect(url_for("directory", changed=1), code=303)
+
+    @app.errorhandler(KeycloakError)
+    @app.errorhandler(sqlite3.Error)
+    def unavailable(error):
+        app.logger.warning("Accounts request failed: %s", type(error).__name__)
+        return render_template("error.html", title="Accounts is temporarily unavailable",
+                               detail="Reload the directory to confirm the current access before retrying a change."), 503
+
+    @app.errorhandler(403)
+    def forbidden(error):
+        return render_template("error.html", title="Access denied",
+                               detail="This action requires current lab access and the appropriate role."), 403
+
+    @app.errorhandler(409)
+    def conflict(error):
+        return render_template("error.html", title="This access change is unavailable",
+                               detail="Reload the directory and check the account and its current access."), 409
+
+    return app

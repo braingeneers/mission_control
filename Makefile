@@ -10,6 +10,8 @@ DOCKER_MAINTENANCE_IMAGE ?= braingeneers/docker-maintenance
 DOCKER_MAINTENANCE_TAG ?= $(IMAGE_DATE)-$(IMAGE_SHA)
 SERVICE_LOGS_IMAGE ?= braingeneers/service-logs
 SERVICE_LOGS_TAG ?= 0.5.0
+ACCOUNTS_CONSOLE_IMAGE ?= braingeneers/accounts-console
+ACCOUNTS_CONSOLE_TAG ?= $(IMAGE_DATE)-$(IMAGE_SHA)
 DATA_LIFECYCLE_IMAGE ?= braingeneers/data-lifecycle
 DATA_LIFECYCLE_VERSION ?= $(shell cat data-lifecycle/VERSION)
 DATA_LIFECYCLE_TAG ?= v$(DATA_LIFECYCLE_VERSION)
@@ -32,6 +34,7 @@ DATA_LIFECYCLE_STAGE4_POC_DESTINATION_URL ?= $(DATA_LIFECYCLE_STAGE4_POC_DESTINA
 .PHONY: docker-maintenance-build docker-maintenance-test docker-maintenance-push docker-maintenance-shell docker-maintenance-compose-test
 .PHONY: lit-map-compose-test
 .PHONY: service-logs-test service-logs-compose-test service-logs-build service-logs-push
+.PHONY: accounts-console-build accounts-console-test accounts-console-push
 
 help:
 	@printf '%s\n' \
@@ -86,6 +89,18 @@ service-logs-build:
 
 service-logs-push:
 	docker push $(SERVICE_LOGS_IMAGE):$(SERVICE_LOGS_TAG)
+
+accounts-console-build:
+	docker build --build-arg SOURCE_REVISION=$$(git rev-parse HEAD) \
+		-t $(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG) accounts-console
+
+accounts-console-test: accounts-console-build
+	docker run --rm --network none \
+		-v "$$(pwd)/accounts-console/test_app.py:/app/test_app.py:ro" \
+		$(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG) python -m unittest -v test_app
+
+accounts-console-push:
+	docker push $(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG)
 
 lit-map-compose-test:
 	./scripts/test-lit-map-compose-contract.sh

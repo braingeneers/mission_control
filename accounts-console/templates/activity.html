@@ -1,0 +1,28 @@
+{% extends "layout.html" %}
+{% block title %}Access history{% endblock %}
+{% block content %}
+<div class="heading">
+  <div><h1>Access history</h1><p>Latest membership changes recorded by this console.</p></div>
+  <a class="button" href="{{ url_for('directory') }}">Back to lab access</a>
+</div>
+<section class="panel" aria-label="Latest access activity">
+{% if events %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Changed by</th><th scope="col">Account</th><th scope="col">Action</th><th scope="col">Outcome</th></tr></thead>
+      <tbody>
+        {% for event in events %}
+        <tr>
+          <td><time datetime="{{ event.started_at }}">{{ event.started_at[:19].replace('T', ' ') }}</time></td>
+          <td>{{ event.actor_email or event.actor }}</td>
+          <td>{{ event.subject_email or event.subject }}</td>
+          <td>{{ event.action|capitalize }} · {{ event.group_name }}</td>
+          <td><span class="status{% if event.outcome == 'Applied' %} active{% elif event.outcome == 'Unknown' %} pending{% endif %}">{{ event.outcome }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% else %}<p class="empty">No access changes have been recorded.</p>{% endif %}
+</section>
+{% endblock %}
