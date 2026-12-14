@@ -1,3 +1,28 @@
-# OAuth2 Proxy serves its own callback and enforces session admission on the pilot.
+# The Keycloak OAuth2 Proxy owns authentication and the callback on both hosts.
 auth_request off;
 access_log off;
+
+# Establish the callback origin at the edge. These vhost headers replace the
+# nginx-proxy defaults, including forwarded headers supplied by clients.
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-Port $server_port;
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header Forwarded "";
+proxy_set_header X-Forwarded-Uri "";
+proxy_set_header X-Auth-Request-Redirect "";
+proxy_set_header Proxy "";
+
+# Only the Keycloak OAuth2 Proxy may establish the application's identity.
+proxy_set_header Authorization "";
+proxy_set_header X-Forwarded-User "";
+proxy_set_header X-Forwarded-Email "";
+proxy_set_header X-Forwarded-Groups "";
+proxy_set_header X-Forwarded-Preferred-Username "";
+proxy_set_header X-Forwarded-Access-Token "";
+proxy_set_header X-User "";
+proxy_set_header X-Email "";
+proxy_set_header X-Groups "";
+proxy_set_header X-Subject "";

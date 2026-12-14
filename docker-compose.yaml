@@ -126,6 +126,7 @@ services:
       - ./service-proxy/default:/etc/nginx/vhost.d/default:ro
       - ./service-proxy/auth.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/auth.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/auth-keycloak.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/auth-keycloak.braingeneers.gi.ucsc.edu:ro
+      - ./service-proxy/accounts.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/accounts.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/service-accounts.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/service-accounts.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/oauth2.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/oauth2.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/uploader.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/uploader.braingeneers.gi.ucsc.edu:ro
@@ -173,7 +174,7 @@ services:
       secret-fetcher:
         condition: service_healthy
 
-  # Opt-in pilot for Keycloak browser sign-in. No existing app routes here.
+  # Opt-in Keycloak browser path. Ordinary app routes still use Auth0.
   oauth2-proxy-keycloak:
     profiles: [keycloak-pilot]
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6-alpine@sha256:398b6e2ee5b8c9d61ae8f099236568b9eae9cdc28f5645542bb1e03d57d477ed
@@ -187,18 +188,44 @@ services:
     expose:
       - "4180"
     environment:
-      VIRTUAL_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu"
+      VIRTUAL_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu,accounts.braingeneers.gi.ucsc.edu"
       VIRTUAL_PORT: "4180"
-      LETSENCRYPT_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu"
+      LETSENCRYPT_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu,accounts.braingeneers.gi.ucsc.edu"
       LETSENCRYPT_EMAIL: "braingeneers-admins-group@ucsc.edu"
     networks:
       - braingeneers-net
+      - accounts-console-net
     volumes:
       - ./oauth2-proxy/keycloak.cfg:/etc/oauth2-proxy/oauth2-proxy.cfg:ro
       - secrets:/secrets:ro
     depends_on:
       secret-fetcher:
         condition: service_healthy
+      accounts-console:
+        condition: service_healthy
+
+  accounts-console:
+    profiles: [keycloak-pilot]
+    image: braingeneers/accounts-console:20261214-241326536800@sha256:17f0e8e1f4ea5d132b3a02d9182b4ca2ad5849da82258e371d2042cfbe12d3b4
+    restart: unless-stopped
+    environment:
+      ACCOUNTS_KEYCLOAK_ISSUER: "https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers-web"
+      ACCOUNTS_ADMIN_CLIENT_ID: "accounts-console"
+      ACCOUNTS_ADMIN_SECRET_FILE: "/secrets/accounts-console/client-secret"
+      ACCOUNTS_GROUPS_FILE: "/secrets/accounts-console/groups.json"
+    networks:
+      - accounts-console-net
+    volumes:
+      - accounts-console-state:/state
+      - secrets:/secrets:ro
+    depends_on:
+      secret-fetcher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
 
   # Self-hosted OIDC broker for MCP-only authentication experiments and future
   # platform reuse. This host is intentionally separate from the existing
@@ -1256,6 +1283,10 @@ networks:
     driver: bridge
   service-logs-ingress:
     internal: true
+  # Only the Keycloak OAuth2 Proxy can reach the trusted-header application.
+  # The console uses the bridge's outbound HTTPS for the Keycloak Admin API.
+  accounts-console-net:
+    driver: bridge
 
 # Volumes are persisted on the host machine. New services should use shared
 # service-scoped directories under local or replicated instead of creating
@@ -1268,6 +1299,9 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: size=16m,mode=0755
+
+  # Membership audit history is writable only by the accounts console.
+  accounts-console-state:
 
   # A shared volume for secrets only in-memory for security this is populated by the secret-fetcher service
   secrets:

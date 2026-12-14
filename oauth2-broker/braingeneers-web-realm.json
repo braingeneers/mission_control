@@ -23,7 +23,8 @@
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": false,
       "redirectUris": [
-        "https://auth-keycloak.braingeneers.gi.ucsc.edu/oauth2/callback"
+        "https://auth-keycloak.braingeneers.gi.ucsc.edu/oauth2/callback",
+        "https://accounts.braingeneers.gi.ucsc.edu/oauth2/callback"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256"

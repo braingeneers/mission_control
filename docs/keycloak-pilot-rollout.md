@@ -202,6 +202,10 @@ recovery and diagnosis.
 
 ## Pilot activation
 
+The original standalone canary ran at revision `d38dc15`. The opt-in profile
+now deploys the [accounts console](keycloak-accounts-rollout.md) with the
+pilot response retained. Follow that guide when deploying the current profile.
+
 ### Create the web realm
 
 In Keycloak Admin Console, choose **Create realm** and upload
