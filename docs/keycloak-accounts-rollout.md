@@ -60,6 +60,11 @@ Keep the existing first-login flow and email trust settings, and retain
 the linked CILogon identity. The mapper also handles identities such as
 ORCID that supply a URI as the incoming username and omit profile fields.
 
+In **Realm settings → User profile → username → Permissions**, set **Who
+can edit** to **Admin** only. Preserve the existing view permissions and
+validators. Keycloak enforces this permission during first sign-in review.
+The general **Edit username** switch covers returning users.
+
 Configure SMTP in **Braingeneers Web → Realm settings → Email** for
 Keycloak's verification action. Use the existing internal relay
 `notification-mail-relay` on port `25` with
@@ -73,6 +78,26 @@ Notification Service configuration change is required.
 These settings belong to the web realm. The Keycloak proxy selects CILogon
 directly at application sign-in. Administrators continue to use the native
 Keycloak Admin Console.
+
+### Enable the profile review theme
+
+The `oauth2-broker` image includes the `braingeneers` login theme. For an
+existing broker, pull the published image and recreate `oauth2-broker` in a
+quiet window. Recreation briefly interrupts new Keycloak sign-ins.
+
+```bash
+git pull --ff-only &&
+docker compose pull oauth2-broker &&
+docker compose up -d --no-deps --pull never --force-recreate oauth2-broker
+```
+
+After web realm discovery returns HTTP 200 again, select **Braingeneers Web
+→ Realm settings → Themes → Login theme → braingeneers** and save. Confirm
+the username permission above before testing first sign-in with a fresh
+CILogon account that needs to review its profile. The page should show the
+lab logo, name and email fields, and the **Continue** button. Verify that
+email verification still completes for an invitation. To switch back to
+the stock screen, restore the previous **Login theme** selection.
 
 ## Prepare the console Secret
 

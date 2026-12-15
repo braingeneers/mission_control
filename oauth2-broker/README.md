@@ -40,13 +40,18 @@ This broker gives us:
   - `postgres:16-alpine`
   - persistent data volume: `oauth2-broker-db-data`
 - `oauth2-broker`
-  - digest-pinned `quay.io/keycloak/keycloak:26.8.2-3`
+  - digest-pinned Braingeneers broker image based on Keycloak `26.8.2-3`
   - public host: `https://oauth2.braingeneers.gi.ucsc.edu`
   - internal port: `8080`
 
 The nginx override in
 `service-proxy/oauth2.braingeneers.gi.ucsc.edu` disables the existing
 `oauth2-proxy` browser-session enforcement for this host.
+
+The image adds the lab's [web realm login theme](../docs/keycloak-accounts-rollout.md#enable-the-profile-review-theme).
+The theme extends `keycloak.v2` and customizes its first-broker-login profile
+review. When upgrading Keycloak, retest this screen with an upstream identity
+that needs to complete its profile.
 
 ## Secret Files
 
