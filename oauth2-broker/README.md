@@ -53,6 +53,14 @@ The theme extends `keycloak.v2` and customizes its first-broker-login profile
 review. When upgrading Keycloak, retest this screen with an upstream identity
 that needs to complete its profile.
 
+The image also builds the Accounts invitation mailbox-proof provider
+against the bundled Keycloak version. Its Admin API operation accepts only
+the web realm's Accounts service identity and verifies only the matching
+address for the subject of an active CILogon browser-client session. The
+Accounts invitation ledger supplies mailbox possession and approval evidence.
+See the [invitation rollout](../docs/keycloak-accounts-rollout.md#redeem-an-invitation-with-one-email)
+for deployment order and rollback.
+
 ## Secret Files
 
 Create a Kubernetes secret named `oauth2-broker` that provides:

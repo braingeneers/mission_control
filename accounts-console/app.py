@@ -94,11 +94,15 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
     @app.after_request
     def response_headers(response):
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        csp = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        nonce = g.get("invitation_script_nonce")
+        if nonce:
+            csp += f"; script-src 'nonce-{nonce}'; connect-src 'self'"
+        response.headers["Content-Security-Policy"] = csp
         response.headers["X-Content-Type-Options"] = "nosniff"
         # Native form POSTs need their Origin for the CSRF check. Invitation URLs
         # retain no-referrer because they can carry an invitation or OIDC code.
-        shows_forms = request.endpoint == "directory" and response.status_code == 200
+        shows_forms = (request.endpoint == "directory" or nonce) and response.status_code == 200
         response.headers["Referrer-Policy"] = "strict-origin" if shows_forms else "no-referrer"
         return response
 

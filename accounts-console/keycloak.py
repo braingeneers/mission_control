@@ -39,7 +39,7 @@ class Keycloak:
         self.token = ""
         self.token_deadline = 0
 
-    def request(self, url, *, method="GET", token=None, form=None):
+    def request(self, url, *, method="GET", token=None, form=None, payload=None):
         headers = {"Accept": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
@@ -47,6 +47,9 @@ class Keycloak:
         if form is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             data = urlencode(form).encode()
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload).encode()
         try:
             with self.opener.open(Request(url, data, headers, method=method), timeout=8) as response:
                 return None if response.status == 204 else json.load(response)
@@ -77,14 +80,14 @@ class Keycloak:
             self.token_deadline = start + max(0, lifetime - 15)
             return token
 
-    def admin(self, path, *, method="GET"):
+    def admin(self, path, *, method="GET", payload=None):
         token = self.access_token()
         try:
-            return self.request(self.admin_url + path, method=method, token=token)
+            return self.request(self.admin_url + path, method=method, token=token, payload=payload)
         except KeycloakError as error:
             if error.status != 401:
                 raise
-        return self.request(self.admin_url + path, method=method, token=self.access_token(rejected=token))
+        return self.request(self.admin_url + path, method=method, token=self.access_token(rejected=token), payload=payload)
 
     def pages(self, path, **filters):
         start = 0
@@ -123,3 +126,7 @@ class Keycloak:
 
     def set_membership(self, user_id, group_id, add):
         self.admin(f"/users/{user_id}/groups/{group_id}", method="PUT" if add else "DELETE")
+
+    def verify_invited_email(self, user_id, email, session_id):
+        self.admin("/invitation-email-proof", method="POST",
+                   payload={"subject": user_id, "email": email, "session": session_id})

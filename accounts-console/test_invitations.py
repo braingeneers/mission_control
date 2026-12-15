@@ -66,6 +66,15 @@ class InvitationsTest(TestCase):
         self.assertEqual(winners, [pending["digest"]])
         self.assertEqual(pending["email"], INVITEE["email"])
 
+    def test_existing_records_keep_native_verification_when_column_is_added(self):
+        legacy_digest = self.issue()
+        with self.audit.connection() as connection:
+            connection.execute("ALTER TABLE invitations DROP COLUMN mailbox_proof")
+        upgraded = Invitations(self.audit)
+        self.assertEqual(upgraded.lookup(legacy_digest)["mailbox_proof"], 0)
+        fresh = upgraded.create("new@example.test", INVITER, mailbox_proof=True)
+        self.assertEqual(upgraded.lookup(token_digest(fresh))["mailbox_proof"], 1)
+
     def test_uncertain_queue_result_remains_active_until_definite_rejection(self):
         digest = self.issue()
         self.invitations.mark_delivery(digest, queued=False, uncertain=True)

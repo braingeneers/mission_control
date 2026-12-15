@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Accept your invitation · Braingeneers Accounts</title>
+</head>
+<body>
+<main>
+<h1>Accept your invitation</h1>
+<p id="instructions">Open the link from your invitation email to continue.</p>
+<noscript><p>Enable JavaScript in your browser to open this invitation.</p></noscript>
+<script nonce="{{ nonce }}">
+  const instructions = document.getElementById("instructions");
+  const token = window.location.hash.slice(1);
+  if (token) window.history.replaceState(null, "", window.location.pathname);
+  if (/^[A-Za-z0-9_-]{43}$/.test(token)) {
+    instructions.textContent = "Continuing to CILogon…";
+    fetch(window.location.pathname, {method: "POST", body: new URLSearchParams({token})})
+      .then((response) => {
+        if (!response.ok) throw new Error("Invitation unavailable");
+        return response.json();
+      })
+      .then(({location}) => window.location.assign(location))
+      .catch(() => {
+        instructions.textContent = "Open the original invitation email to try again, or ask a lab approver for a new invitation.";
+      });
+  }
+</script>
+</main>
+</body>
+</html>

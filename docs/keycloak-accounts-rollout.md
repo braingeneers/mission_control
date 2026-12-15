@@ -197,3 +197,57 @@ To restore the original pilot, use the previous release's
 `oauth2-proxy/keycloak.cfg` and pilot-only virtual host configuration, then
 recreate that proxy. Keep the accounts audit volume and any Keycloak
 membership evidence for review.
+
+## Redeem an invitation with one email
+
+New invitations use the original email link as mailbox proof after CILogon
+sign-in. Accounts binds the invitation to the signed subject and invited
+address. The broker verifies that the current CILogon session belongs to
+that subject and the address still matches before marking it verified.
+Accounts verifies the result, grants the lab group and starts a fresh
+application session. Invitations previously sent as query-string links
+continue to use native email verification.
+
+The **Verify email** switch in **Braingeneers Web → Realm settings → Login**
+must be off so Keycloak can return the signed identity before the mailbox
+proof operation. Keep the OAuth2 Proxy verified email and group checks and
+the CILogon email trust settings. The scoped Accounts service client
+continues to use its existing Admin API audience.
+
+Recreate the broker first so the mailbox-proof provider is ready before
+Accounts issues the new links.
+
+```bash
+git pull --ff-only &&
+docker compose --profile keycloak-pilot pull oauth2-broker accounts-console &&
+docker compose up -d --no-deps --pull never --force-recreate oauth2-broker
+```
+
+After the web realm discovery endpoint responds again, recreate the pilot
+proxy before Accounts so it accepts the invitation landing's POST.
+
+```bash
+docker compose --profile keycloak-pilot up -d --no-deps --pull never --force-recreate --wait oauth2-proxy-keycloak &&
+docker compose --profile keycloak-pilot up -d --no-deps --pull never --force-recreate --wait accounts-console
+```
+
+Test with a fresh approved recipient whose email starts unverified. Open
+the invitation, sign in through CILogon, and confirm that Accounts opens
+with the correct user after the one email. Check the membership activity
+and confirm the link is spent. Use an outstanding legacy invitation to
+exercise native verification if available.
+
+To switch new issuance and redemption back to Keycloak email verification
+while keeping all sent links usable, recreate Accounts with
+`ACCOUNTS_INVITATION_MAILBOX_PROOF` set to `false` and keep the updated proxy
+configuration. Keep the Accounts audit volume during this operation.
+
+```bash
+docker compose -f docker-compose.yaml -f - --profile keycloak-pilot \
+  up -d --no-deps --pull never --force-recreate --wait accounts-console <<'YAML'
+services:
+  accounts-console:
+    environment:
+      ACCOUNTS_INVITATION_MAILBOX_PROOF: "false"
+YAML
+```

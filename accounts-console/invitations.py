@@ -26,6 +26,7 @@ class Invitations:
     def __init__(self, audit):
         self.audit = audit
         with audit.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS invitations (
                     digest TEXT PRIMARY KEY,
@@ -38,14 +39,21 @@ class Invitations:
                         CHECK (delivery IN ('Unknown', 'Queued', 'Rejected')),
                     bound_subject TEXT,
                     event_id INTEGER REFERENCES membership_events(id),
+                    mailbox_proof INTEGER NOT NULL DEFAULT 0 CHECK (mailbox_proof IN (0, 1)),
                     consumed_at TEXT,
                     invalidated_at TEXT,
                     CHECK ((bound_subject IS NULL) = (event_id IS NULL)),
                     CHECK (consumed_at IS NULL OR (bound_subject IS NOT NULL AND invalidated_at IS NULL))
                 )
             """)
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(invitations)")}
+            if "mailbox_proof" not in columns:
+                connection.execute("""
+                    ALTER TABLE invitations ADD COLUMN
+                    mailbox_proof INTEGER NOT NULL DEFAULT 0 CHECK (mailbox_proof IN (0, 1))
+                """)
 
-    def create(self, email, actor):
+    def create(self, email, actor, *, mailbox_proof=False):
         """Persist an invitation and return its one-time bearer token."""
         recipient = normalized_email(email)
         if not recipient:
@@ -60,9 +68,10 @@ class Invitations:
             if duplicate is not None:
                 raise InvitationUnavailable()
             connection.execute("""
-                INSERT INTO invitations (digest, email, inviter, inviter_email, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (token_digest(token), recipient, actor["id"], actor["email"], now, now + INVITATION_LIFETIME))
+                INSERT INTO invitations (digest, email, inviter, inviter_email, created_at, expires_at, mailbox_proof)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (token_digest(token), recipient, actor["id"], actor["email"],
+                  now, now + INVITATION_LIFETIME, mailbox_proof))
         return token
 
     def mark_delivery(self, digest, queued=True, uncertain=False):
@@ -128,7 +137,7 @@ class Invitations:
                 """, (subject_id, event_id, digest))
 
     def redeem(self, digest, subject, apply):
-        """Bind to a verified subject, run the idempotent grant, then consume the invitation.
+        """Bind to the signed subject, run the idempotent grant, then consume the invitation.
 
         A callback that finds existing membership may return False. Exceptions leave the
         committed binding and Unknown audit event available to that subject for a retry.

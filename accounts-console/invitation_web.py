@@ -2,6 +2,8 @@ from datetime import timedelta
 import hmac
 import os
 from pathlib import Path
+import re
+import secrets
 from uuid import UUID
 
 from authlib.integrations.base_client import OAuthError
@@ -12,6 +14,11 @@ from joserfc.errors import JoseError
 import requests
 
 from invitations import Invitations, InvitationUnavailable, token_digest
+from keycloak import KeycloakError
+
+
+TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def normalize_email(value):
@@ -84,6 +91,7 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
             send_email(notify_url, email, link)
 
     invites = Invitations(audit)
+    mailbox_proof_enabled = os.environ.get("ACCOUNTS_INVITATION_MAILBOX_PROOF") == "true"
     bp = Blueprint("invitation", __name__)
     callback_url = origin + "/invite/callback"
 
@@ -113,12 +121,16 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
         except EmailNotValidError:
             return notice("Check the email address", "Enter the full email address for the invitation.", 400)
         try:
-            token = invites.create(email, g.actor)
+            token = invites.create(email, g.actor, mailbox_proof=mailbox_proof_enabled)
         except InvitationUnavailable:
             return notice("Invitation unavailable", "An invitation for this address is already active.", 409)
         digest = token_digest(token)
         try:
-            sender(email, origin + url_for("invitation.accept", token=token))
+            if mailbox_proof_enabled:
+                link = url_for("invitation.accept", _anchor=token)
+            else:
+                link = url_for("invitation.accept", token=token)
+            sender(email, origin + link)
         except NotificationDeliveryError as error:
             invites.mark_delivery(digest, queued=False, uncertain=error.uncertain)
             if error.uncertain:
@@ -127,17 +139,32 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
         invites.mark_delivery(digest, queued=True)
         return redirect(url_for("directory", tab="invitations", invited=1), code=303)
 
-    @bp.get("/invite/accept")
+    @bp.route("/invite/accept", methods=("GET", "POST"))
     def accept():
-        token = request.args.get("token", "")
-        if len(token) != 43 or not invites.lookup(token_digest(token)):
+        if request.method == "POST":
+            if request.headers.get("Origin") != origin:
+                abort(403)
+            token = request.form.get("token", "")
+        else:
+            token = request.args.get("token")
+            if token is None:
+                g.invitation_script_nonce = secrets.token_urlsafe(18)
+                return render_template("invitation_landing.html", nonce=g.invitation_script_nonce)
+
+        digest = token_digest(token) if TOKEN_PATTERN.fullmatch(token) else None
+        invitation = invites.lookup(digest) if digest else None
+        if invitation is None or bool(invitation["mailbox_proof"]) != (request.method == "POST"):
             return notice("Invitation unavailable", "Ask a lab approver for a new invitation.", 410)
         session.clear()
-        session["invitation"] = token_digest(token)
+        session["invitation"] = digest
+        options = {"kc_idp_hint": "cilogon", "prompt": "login"}
+        if not mailbox_proof_enabled or not invitation["mailbox_proof"]:
+            options["kc_action"] = "VERIFY_EMAIL"
         try:
-            return login.authorize_redirect(
-                callback_url, kc_idp_hint="cilogon", kc_action="VERIFY_EMAIL", prompt="login",
-            )
+            authorization = login.authorize_redirect(callback_url, **options)
+            if request.method == "POST":
+                return {"location": authorization.location}
+            return authorization
         except (OAuthError, requests.RequestException):
             session.clear()
             return notice("Sign-in is temporarily unavailable", "Open the invitation again in a few minutes.", 503)
@@ -145,27 +172,53 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
     @bp.get("/invite/callback")
     def callback():
         digest = session.pop("invitation", None)
-        if not digest or not invites.lookup(digest):
+        invitation = invites.lookup(digest) if digest else None
+        if invitation is None:
             return notice("Invitation unavailable", "Open the original invitation email to try again.", 410)
+        mailbox_proof = mailbox_proof_enabled and invitation["mailbox_proof"]
         try:
-            identity = login.authorize_access_token().get("userinfo", {})
-            subject_id = str(UUID(identity.get("sub", "")))
-            if identity.get("iss") != keycloak.issuer or identity.get("email_verified") is not True:
-                raise ValueError("Unverified identity")
-            signed_email = normalize_email(identity["email"])
+            identity = login.authorize_access_token().get("userinfo") or {}
+            if identity.get("iss") != keycloak.issuer:
+                raise ValueError("Unexpected issuer")
+            subject, email = identity["sub"], identity["email"]
+            if not isinstance(subject, str) or not isinstance(email, str):
+                raise ValueError("Unexpected identity claims")
+            subject_id = str(UUID(subject))
+            signed_email = normalize_email(email)
+            session_id = identity.get("sid")
+            if mailbox_proof and (not isinstance(session_id, str) or not SESSION_ID_PATTERN.fullmatch(session_id)):
+                raise ValueError("Invalid login session identifier")
         except (OAuthError, JoseError, requests.RequestException, ValueError, TypeError, KeyError):
-            return notice("Sign-in could not be verified", "Open the invitation again and verify your email in Keycloak.", 403)
+            return notice("Sign-in could not be verified", "Open the original invitation email to try again.", 403)
         finally:
             session.clear()
+
+        if not mailbox_proof and identity.get("email_verified") is not True:
+            return notice("Verify your email", "Open the invitation again and verify your email in Keycloak.", 403)
         user = keycloak.user(subject_id)
-        try:
-            if (not user or user.get("enabled") is not True or user.get("emailVerified") is not True
-                    or normalize_email(user.get("email") or "") != signed_email or not keycloak.is_linked(subject_id)):
-                raise ValueError("Unverified account")
-        except ValueError:
+
+        def matches_signed_address(account):
+            try:
+                return (account and account.get("enabled") is True
+                        and normalize_email(account.get("email") or "") == signed_email)
+            except ValueError:
+                return False
+
+        if (not matches_signed_address(user) or not keycloak.is_linked(subject_id)
+                or (not mailbox_proof and user.get("emailVerified") is not True)):
             return notice("Sign-in could not be verified", "Use the CILogon account with the invited email address.", 403)
 
         def grant():
+            if mailbox_proof:
+                try:
+                    keycloak.verify_invited_email(subject_id, user["email"], session_id)
+                except KeycloakError as error:
+                    if error.status == 409:
+                        raise InvitationUnavailable() from error
+                    raise
+                current = keycloak.user(subject_id)
+                if not matches_signed_address(current) or current.get("emailVerified") is not True:
+                    raise InvitationUnavailable()
             if lab in keycloak.user_groups(subject_id):
                 return False
             keycloak.set_membership(subject_id, lab, True)
@@ -175,6 +228,8 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
             invites.redeem(digest, dict(user, email=signed_email), grant)
         except InvitationUnavailable:
             return notice("Invitation unavailable", "Use the CILogon account with the invited email address or ask for a new invitation.", 403)
+        if mailbox_proof:
+            return redirect(origin + "/oauth2/start?rd=%2F", code=303)
         return redirect(origin + "/", code=303)
 
     app.register_blueprint(bp)

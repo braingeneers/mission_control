@@ -22,6 +22,7 @@ from keycloak import KeycloakError
 
 ADMIN, MEMBER, GUEST, UNVERIFIED, UNLINKED = [str(UUID(int=n)) for n in range(1, 6)]
 LAB, APPROVER, ROLE = [str(UUID(int=n)) for n in range(6, 9)]
+CILOGON_SESSION = "Q3J1WlBrcGVqV0RJRnA0Uw"
 
 
 class Directory:
@@ -37,6 +38,8 @@ class Directory:
                             UNVERIFIED: set(), UNLINKED: set()}
         self.writes = []
         self.fail = None
+        self.mailbox_proofs = []
+        self.mailbox_failure = None
 
     def user(self, user_id):
         return self.records.get(user_id)
@@ -61,6 +64,14 @@ class Directory:
             self.memberships[user_id].add(group_id)
         else:
             self.memberships[user_id].discard(group_id)
+
+    def verify_invited_email(self, user_id, email, session_id):
+        self.mailbox_proofs.append((user_id, email, session_id))
+        if self.mailbox_failure:
+            raise self.mailbox_failure
+        if self.records[user_id]["email"] != email or session_id != CILOGON_SESSION:
+            raise KeycloakError(409)
+        self.records[user_id]["emailVerified"] = True
 
 
 class AccountsTest(unittest.TestCase):
@@ -150,6 +161,7 @@ class BrowserLogin:
     def __init__(self, directory, actor):
         self.directory = directory
         self.actor = actor
+        self.session_id = CILOGON_SESSION
 
     def authorize_redirect(self, callback, **options):
         self.callback, self.options = callback, options
@@ -160,7 +172,7 @@ class BrowserLogin:
         if request.args.get("state") != session.pop("mock_oauth_state", None):
             raise ValueError("State mismatch")
         user = self.directory.records[self.actor]
-        return {"userinfo": {"iss": self.directory.issuer, "sub": self.actor,
+        return {"userinfo": {"iss": self.directory.issuer, "sub": self.actor, "sid": self.session_id,
                              "email": user["email"], "email_verified": user["emailVerified"]}}
 
 
@@ -229,6 +241,88 @@ class InviteBrowserTest(unittest.TestCase):
         self.directory.records[GUEST]["emailVerified"] = False
         self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
         self.assertEqual(self.directory.writes, [])
+
+    def configure_mailbox_proof(self, enabled=True):
+        with patch.dict("os.environ", {"ACCOUNTS_INVITATION_MAILBOX_PROOF": str(enabled).lower()}):
+            self.app = create_app(self.directory, self.audit, (LAB, APPROVER, {}),
+                                  invitation_login=self.login, send_invitation=self.deliver)
+        self.app.testing = True
+        self.client = self.app.test_client()
+
+    def submit_mailbox_link(self, link, origin=ORIGIN):
+        parsed = urlsplit(link)
+        self.assertEqual(parsed.query, "")
+        return self.client.post(parsed.path, base_url=ORIGIN, headers={"Origin": origin},
+                                data={"token": parsed.fragment})
+
+    def test_mailbox_proof_requires_signed_matching_broker_session_and_refreshes_proxy(self):
+        self.configure_mailbox_proof()
+        self.directory.records[UNVERIFIED]["email"] = "Invitee@example.org"
+        self.login.actor = UNVERIFIED
+        self.assertEqual(self.send(email="invitee@example.org").status_code, 303)
+        [(_email, link)] = self.sent
+        landing = self.client.get(link)
+        self.assertEqual(landing.status_code, 200)
+        self.assertNotIn(urlsplit(link).fragment.encode(), landing.data)
+        self.assertEqual(landing.headers["Referrer-Policy"], "strict-origin")
+        self.assertEqual(self.client.get("/invite/accept?token=" + urlsplit(link).fragment,
+                                         base_url=ORIGIN).status_code, 410)
+        self.assertEqual(self.submit_mailbox_link(link, origin="https://external.example.org").status_code, 403)
+        start = self.submit_mailbox_link(link)
+        self.assertEqual(start.json, {"location": "https://keycloak.example.test/auth"})
+        self.assertEqual(self.login.options, {"kc_idp_hint": "cilogon", "prompt": "login"})
+        self.assertEqual(self.client.get("/invite/callback?state=wrong", base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.mailbox_proofs, [])
+        self.login.session_id = "not/a/session"
+        self.submit_mailbox_link(link)
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.mailbox_proofs, [])
+
+        self.login.session_id = CILOGON_SESSION
+        self.submit_mailbox_link(link)
+        reply = self.client.get(self.callback, base_url=ORIGIN)
+        self.assertEqual((reply.status_code, reply.location), (303, ORIGIN + "/oauth2/start?rd=%2F"))
+        self.assertEqual(self.directory.mailbox_proofs, [(UNVERIFIED, "Invitee@example.org", CILOGON_SESSION)])
+        self.assertTrue(self.directory.records[UNVERIFIED]["emailVerified"])
+        self.assertEqual(self.directory.writes, [(UNVERIFIED, LAB, True)])
+        self.assertEqual(self.submit_mailbox_link(link).status_code, 410)
+        self.assertEqual(self.audit.latest()[0]["outcome"], "Applied")
+
+    def test_unverified_or_revoked_mailbox_invitation_never_grants_access(self):
+        self.configure_mailbox_proof()
+        self.assertEqual(self.send().status_code, 303)
+        [(_email, link)] = self.sent
+        self.login.actor = MEMBER
+        self.submit_mailbox_link(link)
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.mailbox_proofs, [])
+        self.login.actor = GUEST
+        self.directory.mailbox_failure = KeycloakError(409)
+        self.submit_mailbox_link(link)
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.writes, [])
+
+        digest = hashlib.sha256(urlsplit(link).fragment.encode()).hexdigest()
+        revoke = self.client.post(f"/invitations/{digest}/revoke", base_url=ORIGIN,
+                                  headers={"X-Forwarded-User": ADMIN, "Origin": ORIGIN})
+        self.assertEqual(revoke.status_code, 303)
+        self.assertEqual(self.submit_mailbox_link(link).status_code, 410)
+        self.assertEqual(self.directory.writes, [])
+
+    def test_outstanding_invite_and_disabled_proof_both_use_native_verification(self):
+        self.assertEqual(self.send().status_code, 303)
+        [(_email, original)] = self.sent
+        self.configure_mailbox_proof()
+        self.assertEqual(self.client.get(original).status_code, 302)
+        self.assertEqual(self.login.options["kc_action"], "VERIFY_EMAIL")
+        self.assertEqual(self.send(email="unverified@example.org").status_code, 303)
+        new_link = self.sent[-1][1]
+        self.configure_mailbox_proof(enabled=False)
+        self.assertEqual(self.submit_mailbox_link(new_link).status_code, 200)
+        self.assertEqual(self.login.options["kc_action"], "VERIFY_EMAIL")
+        self.login.actor = UNVERIFIED
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.mailbox_proofs, [])
 
     def test_only_approver_can_send_and_manage_invitations(self):
         self.assertEqual(self.send(actor=MEMBER).status_code, 403)
