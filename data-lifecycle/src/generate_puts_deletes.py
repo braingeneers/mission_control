@@ -162,7 +162,7 @@ def identify_source_key_issues(raw_keys, trimmed_keys, canonical_keys):
 
 def load_inventories(
     prp_inventory_path, aws_inventory_path, stats=None, *, preserve_raw_keys=False,
-    audit_bad_source_keys=None, audit_source_key_issues=None,
+    audit_bad_source_keys=None, audit_source_key_issues=None, preserve_prefix_payloads=False,
 ):
     stats = stats if stats is not None else {}
     try:
@@ -244,6 +244,11 @@ def load_inventories(
         normalized_bucket_keys = bucket_keys.str.strip()
         drop_empty = normalized_bucket_keys.isna() | (normalized_bucket_keys.str.len() == 0)
         drop_prefix_markers = normalized_bucket_keys.str.endswith('/', na=False)
+        if preserve_prefix_payloads:
+            # Zero-byte prefix placeholders are not data. Some trailing-slash
+            # keys hold payloads and need the same coverage as any other key.
+            sizes = pd.to_numeric(filtered['Size'], errors='coerce')
+            drop_prefix_markers &= ~sizes.gt(0).fillna(False)
         drop_mask = drop_empty | drop_prefix_markers
         dropped = int(drop_mask.sum())
         stats[f'{inventory_name.lower()}_prefix_marker_or_empty_rows'] = dropped
@@ -294,12 +299,15 @@ def build_comparison_summary(
     bad_keys,
     no_backup_prefixes,
     inventory_stats=None,
+    *,
+    prefix_payload_counts=(0, 0, 0, 0),
 ):
+    extra_local_rows, extra_archive_rows, extra_eligible, extra_archive = prefix_payload_counts
     eligible_keys = scientific_inventory(prp_inventory)['BucketKey']
     if no_backup_prefixes:
         eligible_keys = eligible_keys[~eligible_keys.str.startswith(tuple(no_backup_prefixes))]
 
-    eligible_distinct = int(eligible_keys.nunique(dropna=True))
+    eligible_distinct = int(eligible_keys.nunique(dropna=True)) + extra_eligible
     pending_distinct = int(puts.nunique(dropna=True))
     pending_control_mask = puts.astype('string').map(lambda value: is_retention_marker(str(value)))
     pending_data_puts = puts[~pending_control_mask]
@@ -309,12 +317,12 @@ def build_comparison_summary(
     return {
         'schema_version': 1,
         'generated_at_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-        'local_inventory_rows': int(len(prp_inventory)),
-        'glacier_inventory_rows': int(len(aws_inventory)),
+        'local_inventory_rows': len(prp_inventory) + extra_local_rows,
+        'glacier_inventory_rows': len(aws_inventory) + extra_archive_rows,
         'eligible_local_distinct_objects': eligible_distinct,
         'glacier_distinct_objects': int(
             scientific_inventory(aws_inventory)['BucketKey'].nunique(dropna=True)
-        ),
+        ) + extra_archive,
         'pending_put_rows': int(len(puts)),
         'pending_put_distinct_objects': pending_distinct,
         'pending_data_put_rows': int(len(pending_data_puts)),
@@ -409,6 +417,7 @@ def write_archive_audit_candidates(
                 source['Size'].isna() | archive_size.isna() | (source['Size'] < 0) | (archive_size < 0)
                 | (source['Size'] != archive_size) | source_time.isna() | archive_time.isna()
                 | (source_time > archive_time) | source['BucketKey'].isin(duplicates)
+                | source['BucketKey'].str.endswith('/', na=False)
             )
             write_keys(source.loc[suspect, 'BucketKey'])
 
@@ -833,6 +842,12 @@ def output_puts_deletes_and_notifications(puts,
         print(cleanup_slack_message)
 
 
+def separate_prefix_payloads(inventory):
+    keys = inventory['BucketKey']
+    payloads = keys.str.endswith('/', na=False)
+    return (inventory.loc[~payloads] if payloads.any() else inventory), keys.loc[payloads]
+
+
 def main(config: str,
          prp_inventory: str,
          aws_inventory: str,
@@ -866,6 +881,7 @@ def main(config: str,
             stats=inventory_stats,
             audit_bad_source_keys=audit_bad_source_keys,
             audit_source_key_issues=source_key_issues,
+            preserve_prefix_payloads=archive_audit_candidates is not None,
         )
         no_backup_prefixes = find_no_backup_prefixes(df_prp_inventory)
         if archive_audit_candidates is not None:
@@ -875,6 +891,15 @@ def main(config: str,
                 no_backup_prefixes, audit_bad_source_keys, archive_audit_exclude,
                 source_key_issues=source_key_issues,
             )
+        # Folder-named payloads are backed up but stay out of retention dates
+        # and deletion proposals until their policy and UI can represent them.
+        df_prp_inventory, local_prefix_payloads = separate_prefix_payloads(df_prp_inventory)
+        df_aws_inventory, archive_prefix_payloads = separate_prefix_payloads(df_aws_inventory)
+        eligible_prefix_payloads = local_prefix_payloads
+        if no_backup_prefixes and not eligible_prefix_payloads.empty:
+            eligible_prefix_payloads = eligible_prefix_payloads.loc[
+                ~eligible_prefix_payloads.str.startswith(tuple(no_backup_prefixes), na=False)
+            ]
         progress.set_phase(
             'apply_atomic_timestamps',
             local_rows=len(df_prp_inventory),
@@ -915,6 +940,9 @@ def main(config: str,
             no_backup_prefixes,
             backup_config.get('atomic_directories') or [],
         )
+        if not eligible_prefix_payloads.empty:
+            prefix_puts = eligible_prefix_payloads.loc[~eligible_prefix_payloads.isin(archive_prefix_payloads)]
+            puts = pd.concat([puts, prefix_puts], ignore_index=True)
         if source_key_issues:
             puts = puts[~puts.isin(source_key_issues)]
         progress.set_phase('build_cleanup_window', pending_put_rows=len(puts), delete_rows=len(deletes))
@@ -947,6 +975,10 @@ def main(config: str,
             bad_keys,
             no_backup_prefixes,
             inventory_stats=inventory_stats,
+            prefix_payload_counts=(
+                len(local_prefix_payloads), len(archive_prefix_payloads),
+                eligible_prefix_payloads.nunique(), archive_prefix_payloads.nunique(),
+            ),
         )
         progress.set_phase('write_outputs')
         output_puts_deletes_and_notifications(

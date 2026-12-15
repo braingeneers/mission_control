@@ -293,7 +293,12 @@ with open(out_path, "a", encoding="utf-8") as out_f, \
         if obj.get("IsDir") is True:
             continue
         mod_time, size, path_val = (obj.get(field) for field in ("ModTime", "Size", "Path"))
-        if not isinstance(path_val, str) or not path_val or type(size) is not int or size < 0:
+        # An object named exactly like a recursive listing prefix has an
+        # empty relative Path. The prefix itself is the literal object key.
+        if (
+            not isinstance(path_val, str) or (not path_val and not (prefix or extra_prefix))
+            or type(size) is not int or size < 0
+        ):
             bad_f.write(f"{ndjson_path}:line {line_no}: missing or invalid path or size\n")
             continue
         try:
@@ -588,6 +593,9 @@ while read -r s3_path; do
   bad_delta=$((bad_after - bad_before))
   if (( bad_delta > 0 )); then
     echo "Incomplete source inventory for $s3_path: $bad_delta rejected listing records. See $BAD_PATHS_LOG." >&2
+    first_bad=$((bad_before + 1))
+    last_sample=$((bad_delta > 5 ? bad_before + 5 : bad_after))
+    sed -n "${first_bad},${last_sample}p" "$BAD_PATHS_LOG" >&2
     exit 1
   fi
 

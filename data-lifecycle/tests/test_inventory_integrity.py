@@ -153,6 +153,21 @@ sys.exit(int(os.environ.get("PUBLISH_EXIT", "0")))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "publish.log").exists())
 
+    def test_empty_relative_path_identifies_the_exact_listed_prefix(self):
+        (self.root / "listing.txt").write_text("[\n" + json.dumps({**VALID_ROW, "Path": ""}) + "\n]\n")
+        result = self.stage(2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.disk / "local_inventory.csv").read_text(),
+                         "2026-12-08T00:00:00.123456789+00:00,fixture/online/,42\n")
+
+    def test_empty_path_at_bare_bucket_still_reports_a_rejected_row(self):
+        self.config.write_text("backup:\n  include_paths: ['s3://fixture/']\n")
+        (self.root / "listing.txt").write_text("[\n" + json.dumps({**VALID_ROW, "Path": ""}) + "\n]\n")
+        result = self.stage(2)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or invalid path or size", result.stderr)
+        self.assertFalse((self.root / "publish.log").exists())
+
     def test_source_listing_alias_publishes_only_on_success(self):
         (self.root / "listing.txt").write_text("[]\n")
         result = self.stage(2, PUBLISH_EXIT="73")

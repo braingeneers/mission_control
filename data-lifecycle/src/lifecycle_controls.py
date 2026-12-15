@@ -219,14 +219,6 @@ def marker_upload_mask(
 ) -> pd.Series:
     """Select local markers absent from Glacier or newer than its marker copy."""
 
-    glacier_dates = (
-        glacier_inventory[["BucketKey", "LastModified"]]
-        .assign(LastModified=lambda frame: pd.to_datetime(frame["LastModified"], errors="coerce", utc=True))
-        .groupby("BucketKey")["LastModified"]
-        .max()
-    )
-    local_dates = pd.to_datetime(local_inventory["LastModified"], errors="coerce", utc=True)
-    destination_dates = local_inventory["BucketKey"].map(glacier_dates)
     keys = local_inventory["BucketKey"].astype("string")
     is_marker = keys.str.endswith(FILE_RETENTION_SUFFIX, na=False)
     atomic_candidates = keys.str.endswith(f"/{RETENTION_MARKER_NAME}", na=False)
@@ -235,4 +227,19 @@ def marker_upload_mask(
             lambda value: retention_marker_target(str(value), atomic_directories) is not None
         )
         is_marker.loc[atomic_candidates] = valid_atomic
-    return is_marker & (destination_dates.isna() | (local_dates > destination_dates))
+    if not is_marker.any():
+        return is_marker
+
+    glacier_markers = glacier_inventory.loc[retention_marker_mask(glacier_inventory["BucketKey"])]
+    if glacier_markers.empty:
+        return is_marker
+    glacier_dates = (
+        glacier_markers[["BucketKey", "LastModified"]]
+        .assign(LastModified=lambda frame: pd.to_datetime(frame["LastModified"], errors="coerce", utc=True))
+        .groupby("BucketKey")["LastModified"]
+        .max()
+    )
+    local_dates = pd.to_datetime(local_inventory.loc[is_marker, "LastModified"], errors="coerce", utc=True)
+    destination_dates = keys.loc[is_marker].map(glacier_dates)
+    is_marker.loc[is_marker] = destination_dates.isna() | (local_dates > destination_dates)
+    return is_marker

@@ -71,6 +71,8 @@ production Nextflow workflow launches the stages as separate Kubernetes tasks:
 2. `stage1_prep_inventory_files.sh` verifies the AWS inventory manifest, schema, and each compressed shard before combining them.
 3. `stage2_generate_nrp_inventory.sh` inventories configured Ceph prefixes with
    parallel `rclone` shards and requires a complete listing for every prefix.
+   A nonzero object named exactly like a listed prefix keeps its literal
+   trailing slash. Zero-byte folder markers stay excluded from coverage.
 4. `stage3_generate_puts_deletes.sh` compares canonicalized inventories and
    produces report and pending-upload artifacts.
 5. `stage4_process_puts_deletes.py` uploads missing objects to Glacier with a
@@ -99,7 +101,9 @@ timestamps to select existing archive keys that need a live check. The
 comparison excludes lifecycle control files and current `NOBACKUP` prefixes.
 Retention renewal and the latest timestamp of an atomic group still apply to
 cleanup dates. Keys with unsafe or ambiguous source spellings are reported without guessing
-which source object to copy.
+which source object to copy. Folder-named payloads are verified and copied
+as backup data. Retention reports and cleanup proposals keep their existing
+folder-marker exclusions.
 
 Stage 4 accepts the candidate path together with `--archive-audit-issues PATH`
 and `--archive-audit-summary PATH`. It checks selected existing archive

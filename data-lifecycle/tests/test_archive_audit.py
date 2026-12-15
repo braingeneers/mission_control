@@ -29,6 +29,49 @@ def s3_error(code, message='test'):
 
 
 class SelectCandidates(unittest.TestCase):
+    def test_prefix_payloads_get_backup_coverage_without_cleanup_eligibility(self):
+        from generate_puts_deletes import main as compare
+        from stage4_keys import load_put_keys
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / 'policy.yaml'
+            config.write_text(
+                'deletion:\n  s3_expire_days: 730\n  cold_storage_expire_days: 1825\n  notification_days: 60\n'
+            )
+            source = root / 'online.csv'
+            source.write_text(
+                '2023-09-22T00:21:26Z,fixture/covered/,2658\n'
+                '2023-09-22T00:21:26Z,fixture/missing/,2658\n'
+                '2023-09-22T00:21:26Z,fixture/placeholder/,0\n'
+            )
+            archive = root / 'glacier.csv'
+            archive.write_text(
+                'archive,fixture/covered/,2658,2026-02-20T09:42:58Z,DEEP_ARCHIVE\n'
+                'archive,fixture/archive-only/,300,2012-01-01T00:00:00Z,DEEP_ARCHIVE\n'
+            )
+            puts, candidates = root / 'puts.txt', root / 'candidates.csv'
+            summary = root / 'comparison-summary.json'
+            deletes, cleanup = root / 'deletes.txt', root / 'cleanup-window.csv'
+            compare(
+                config, source, archive, puts, deletes, root / 'badkeys.tsv',
+                root / 'notifications.csv', cleanup, root / 'cleanup-summary.csv',
+                root / 'cleanup-slack.txt', comparison_summary_output=summary,
+                progress_interval_seconds=0, archive_audit_candidates=candidates,
+            )
+            self.assertEqual(load_put_keys(puts), ['fixture/missing/'])
+            with candidates.open(newline='') as stream:
+                self.assertEqual(list(csv.DictReader(stream)), [
+                    {'bucket_key': 'fixture/covered/', 'source_key_issue': ''},
+                ])
+            self.assertEqual(deletes.read_text(), '')
+            with cleanup.open(newline='') as stream:
+                self.assertEqual(list(csv.DictReader(stream)), [])
+            counts = json.loads(summary.read_text())
+            self.assertEqual(counts['eligible_local_distinct_objects'], 2)
+            self.assertEqual(counts['glacier_distinct_objects'], 2)
+            self.assertEqual(counts['pending_data_put_distinct_objects'], 1)
+
     def test_ambiguous_source_spellings_are_reported_without_queuing_copies(self):
         from generate_puts_deletes import main as compare
 
