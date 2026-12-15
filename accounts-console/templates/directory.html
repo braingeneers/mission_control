@@ -8,7 +8,15 @@
   {% if g.approver %}<a class="button" href="{{ url_for('activity') }}">Access history</a>{% endif %}
 </div>
 {% if changed %}<p class="notice" role="status">Access saved.</p>{% endif %}
-{% if g.approver %}<p class="help">To add someone, have them sign in first. Approve their account here after their email is verified.</p>{% endif %}
+{% if invited %}<p class="notice" role="status">Invitation email queued.</p>{% endif %}
+{% if g.approver and invites_enabled %}
+<form class="invite" method="post" action="{{ url_for('invitation.send') }}">
+  <label for="invite-email">Invite by email</label>
+  <input id="invite-email" name="email" type="email" required maxlength="254" placeholder="researcher@ucsc.edu">
+  <button class="primary">Send invitation</button>
+  <a class="button" href="{{ url_for('invitation.pending') }}">Pending invitations</a>
+</form>
+{% endif %}
 <section class="panel" aria-label="Lab access directory">
   <div class="toolbar">
     <nav aria-label="Filter by access">

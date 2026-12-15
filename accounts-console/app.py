@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sqlite3
 from pathlib import Path
 from uuid import UUID
@@ -7,6 +8,7 @@ from uuid import UUID
 from flask import Flask, Response, abort, g, redirect, render_template, request, url_for
 
 from audit import Audit
+from invitation_web import add_invitation_routes
 from keycloak import Keycloak, KeycloakError
 
 
@@ -27,10 +29,12 @@ def verified(user):
     return bool(user and user.get("enabled") is True and user.get("emailVerified") is True and user.get("email"))
 
 
-def create_app(keycloak=None, audit=None, groups=None):
+def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, send_invitation=None):
     app = Flask(__name__)
     app.config.update(MAX_CONTENT_LENGTH=8192, TRUSTED_HOSTS=[HOST, PILOT_HOST, "localhost"])
+    trusted_proxy = None
     if keycloak is None:
+        trusted_proxy = os.environ["ACCOUNTS_TRUSTED_PROXY"]
         keycloak = Keycloak(os.environ["ACCOUNTS_KEYCLOAK_ISSUER"], os.environ["ACCOUNTS_ADMIN_CLIENT_ID"],
                             os.environ["ACCOUNTS_ADMIN_SECRET_FILE"])
     if audit is None:
@@ -41,6 +45,9 @@ def create_app(keycloak=None, audit=None, groups=None):
     if any(not isinstance(name, str) or not name.strip() for name in roles.values()):
         raise ValueError("Each assignable role needs a display name")
     managed = {lab: "Lab access", **roles}
+    invites_enabled = add_invitation_routes(
+        app, audit, keycloak, lab, ORIGIN, invitation_login, send_invitation,
+    )
 
     @app.before_request
     def identify():
@@ -49,6 +56,19 @@ def create_app(keycloak=None, audit=None, groups=None):
             if request.method == "GET" and request.path == "/healthz":
                 return Response("ok\n", mimetype="text/plain")
             abort(404)
+
+        if trusted_proxy:
+            try:
+                peers = socket.getaddrinfo(trusted_proxy, None, type=socket.SOCK_STREAM)
+            except socket.gaierror:
+                abort(503)
+            if request.remote_addr not in {peer[4][0] for peer in peers}:
+                abort(403)
+
+        if request.endpoint in {"invitation.accept", "invitation.callback"}:
+            if host != HOST:
+                abort(404)
+            return
 
         try:
             actor = str(UUID(request.headers.get("X-Forwarded-User", "")))
@@ -75,6 +95,7 @@ def create_app(keycloak=None, audit=None, groups=None):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     @app.get("/")
@@ -99,7 +120,8 @@ def create_app(keycloak=None, audit=None, groups=None):
                 users.append(user)
         users.sort(key=lambda user: (user["name"].casefold(), user["id"]))
         return render_template("directory.html", users=users, lab=lab, roles=roles, tab=tab, query=query,
-                               counts=counts, changed=request.args.get("changed") == "1")
+                               counts=counts, changed=request.args.get("changed") == "1",
+                               invites_enabled=invites_enabled, invited=request.args.get("invited") == "1")
 
     @app.get("/activity")
     def activity():

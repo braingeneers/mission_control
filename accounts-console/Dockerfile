@@ -8,7 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && install -d -o 10001 -g 10001 -m 0700 /state
-COPY app.py audit.py keycloak.py ./
+COPY app.py audit.py invitation_web.py invitations.py keycloak.py ./
 COPY templates/ templates/
 COPY static/ static/
 

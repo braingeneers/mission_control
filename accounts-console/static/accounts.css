@@ -24,6 +24,8 @@ main { padding-block: clamp(1.8rem, 6vw, 3.5rem); }
 h1 { font-size: clamp(2rem, 5vw, 3rem); margin: 0; letter-spacing: -.045em; line-height: 1.15; }
 p { margin: .55rem 0 0; color: var(--muted); }
 .help { margin: 0 0 .9rem; font-size: .9rem; }
+.invite { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.invite label { font-size: .9rem; font-weight: 650; }
 .notice { margin: 0 0 1rem; background: #213834; color: var(--accent); padding: .65rem .9rem; border-radius: .4rem; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: .7rem; overflow: hidden; }
 .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; padding: .95rem 1rem; border-bottom: 1px solid var(--line); }
@@ -34,7 +36,7 @@ p { margin: .55rem 0 0; color: var(--muted); }
 .button, button { background: #20313b; border: 1px solid #415560; display: inline-block; }
 button { cursor: pointer; }
 .button:hover, button:hover { border-color: var(--accent); }
-input[type="search"] { padding: .45rem .6rem; border: 1px solid #415560; background: var(--background); color: var(--text); border-radius: .4rem; font: inherit; font-size: .875rem; width: min(13rem, 100%); }
+input[type="search"], input[type="email"] { padding: .45rem .6rem; border: 1px solid #415560; background: var(--background); color: var(--text); border-radius: .4rem; font: inherit; font-size: .875rem; width: min(13rem, 100%); }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
 thead { background: #131d24; }

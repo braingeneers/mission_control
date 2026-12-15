@@ -1,10 +1,22 @@
+import base64
+import hashlib
+import json
 import tempfile
+from time import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
+
+from flask import redirect, request, session
+from joserfc import jwt
+from joserfc.jwk import RSAKey
+from requests import Response
 
 from app import HOST, ORIGIN, PILOT_HOST, create_app
 from audit import Audit
+from invitation_web import NotificationDeliveryError
 from keycloak import KeycloakError
 
 
@@ -18,7 +30,7 @@ class Directory:
         for user_id, name in [(ADMIN, "Admin"), (MEMBER, "Member"), (GUEST, "Guest"),
                               (UNVERIFIED, "Unverified"), (UNLINKED, "Unlinked")]:
             self.records[user_id] = dict(
-                id=user_id, username=name.lower(), firstName=name, email=name.lower() + "@example.test",
+                id=user_id, username=name.lower(), firstName=name, email=name.lower() + "@example.org",
                 enabled=True, emailVerified=user_id != UNVERIFIED,
             )
         self.memberships = {ADMIN: {LAB, APPROVER}, MEMBER: {LAB}, GUEST: set(),
@@ -93,9 +105,9 @@ class AccountsTest(unittest.TestCase):
 
     def test_approval_roles_and_revocation_are_applied_and_audited(self):
         page = self.get("/?tab=pending", ADMIN)
-        self.assertIn(b"guest@example.test", page.data)
+        self.assertIn(b"guest@example.org", page.data)
         self.assertIn(b"Email unverified", page.data)
-        self.assertNotIn(b"unlinked@example.test", page.data)
+        self.assertNotIn(b"unlinked@example.org", page.data)
         self.assertEqual(self.change(group=ROLE).status_code, 409)
         self.assertEqual(self.change().status_code, 303)
         self.assertEqual(self.get("/", GUEST).status_code, 200)
@@ -110,7 +122,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual((event["actor"], event["subject"], event["action"], event["outcome"]),
                          (ADMIN, GUEST, "revoke", "Applied"))
         self.assertIn("Already applied", [item["outcome"] for item in earlier])
-        self.assertIn(b"guest@example.test", self.get("/activity", ADMIN).data)
+        self.assertIn(b"guest@example.org", self.get("/activity", ADMIN).data)
 
     def test_write_guards(self):
         self.assertEqual(self.change(subject=UNVERIFIED).status_code, 409)
@@ -132,6 +144,176 @@ class AccountsTest(unittest.TestCase):
         self.directory.fail = KeycloakError(403)
         self.assertEqual(self.change().status_code, 503)
         self.assertEqual(self.audit.latest()[0]["outcome"], "Rejected")
+
+
+class BrowserLogin:
+    def __init__(self, directory, actor):
+        self.directory = directory
+        self.actor = actor
+
+    def authorize_redirect(self, callback, **options):
+        self.callback, self.options = callback, options
+        session["mock_oauth_state"] = "fixture"
+        return redirect("https://keycloak.example.test/auth")
+
+    def authorize_access_token(self):
+        if request.args.get("state") != session.pop("mock_oauth_state", None):
+            raise ValueError("State mismatch")
+        user = self.directory.records[self.actor]
+        return {"userinfo": {"iss": self.directory.issuer, "sub": self.actor,
+                             "email": user["email"], "email_verified": user["emailVerified"]}}
+
+
+class InviteBrowserTest(unittest.TestCase):
+    callback = "/invite/callback?state=fixture&code=fixture"
+
+    def setUp(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.audit = Audit(Path(state.name) / "audit.sqlite")
+        self.directory = Directory()
+        self.directory.issuer = "https://keycloak.example.test/realms/braingeneers-web"
+        self.sent = []
+        self.failure = None
+        self.login = BrowserLogin(self.directory, GUEST)
+        self.app = create_app(self.directory, self.audit, (LAB, APPROVER, {}),
+                              invitation_login=self.login, send_invitation=self.deliver)
+        self.app.testing = True
+        self.client = self.app.test_client()
+
+    def deliver(self, email, link):
+        if self.failure is not None:
+            raise self.failure
+        self.sent.append((email, link))
+
+    def send(self, actor=ADMIN, email="guest@example.org", origin=ORIGIN):
+        return self.client.post(
+            "/invitations", base_url=ORIGIN, data={"email": email},
+            headers={"X-Forwarded-User": actor, "Origin": origin},
+        )
+
+    def test_invitation_preapproves_first_verified_sign_in(self):
+        self.assertEqual(self.send(email="newcomer@example.org").status_code, 303)
+        [(email, link)] = self.sent
+        self.assertEqual(email, "newcomer@example.org")
+        newcomer = str(UUID(int=12))
+        self.directory.records[newcomer] = {
+            "id": newcomer, "email": email, "enabled": True, "emailVerified": True,
+        }
+        self.directory.memberships[newcomer] = set()
+        self.login.actor = newcomer
+        self.assertEqual(self.client.get(link).status_code, 302)
+        self.assertEqual(self.login.callback, ORIGIN + "/invite/callback")
+        self.assertEqual(self.login.options, {"kc_idp_hint": "cilogon", "kc_action": "VERIFY_EMAIL", "prompt": "login"})
+        result = self.client.get(self.callback, base_url=ORIGIN)
+        self.assertEqual((result.status_code, result.location), (303, ORIGIN + "/"))
+        self.assertEqual(self.directory.writes, [(newcomer, LAB, True)])
+        [event] = self.audit.latest()
+        self.assertEqual((event["actor"], event["subject"], event["outcome"]), (ADMIN, newcomer, "Applied"))
+        self.directory.memberships[newcomer].remove(LAB)
+        self.assertEqual(self.client.get(link).status_code, 410)
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 410)
+        self.assertEqual(self.directory.writes, [(newcomer, LAB, True)])
+
+    def test_invite_rejects_wrong_account_unverified_address_and_session(self):
+        self.assertEqual(self.send().status_code, 303)
+        [(_email, link)] = self.sent
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 410)
+        self.client.get(link)
+        self.assertEqual(self.client.get("/invite/callback?state=wrong", base_url=ORIGIN).status_code, 403)
+        self.client.get(link)
+        self.login.actor = MEMBER
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.client.get(link)
+        self.login.actor = GUEST
+        self.directory.records[GUEST]["emailVerified"] = False
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.writes, [])
+
+    def test_only_approver_can_send_and_manage_invitations(self):
+        self.assertEqual(self.send(actor=MEMBER).status_code, 403)
+        self.assertEqual(self.send(origin="https://" + PILOT_HOST).status_code, 403)
+        self.assertEqual(self.send(email="person@example.org\nCc: elsewhere@example.org").status_code, 400)
+        self.assertEqual(self.send().status_code, 303)
+        [(_email, link)] = self.sent
+        self.assertEqual(self.send().status_code, 409)
+        self.assertEqual(self.client.get(link.replace(HOST, PILOT_HOST)).status_code, 404)
+        self.assertEqual(self.client.get("/invitations", base_url=ORIGIN).status_code, 401)
+        page = self.client.get("/invitations", base_url=ORIGIN, headers={"X-Forwarded-User": ADMIN})
+        self.assertIn(b"guest@example.org", page.data)
+        self.assertNotIn(link.encode(), page.data)
+
+    def test_known_email_rejection_allows_retry_but_uncertain_acceptance_does_not(self):
+        self.failure = NotificationDeliveryError(uncertain=False)
+        self.assertEqual(self.send().status_code, 503)
+        self.failure = NotificationDeliveryError(uncertain=True)
+        self.assertEqual(self.send().status_code, 503)
+        self.failure = None
+        self.assertEqual(self.send().status_code, 409)
+        self.assertEqual(self.sent, [])
+
+    def test_real_oidc_client_requires_nonce_and_redeems_with_pkce(self):
+        fixture_secret = Path(self.state_directory()) / "web.env"
+        fixture_secret.write_text("OAUTH2_PROXY_CLIENT_SECRET=independent-test-value\n")
+        issuer = self.directory.issuer
+        key = RSAKey.generate_key(2048, parameters={"kid": "fixture"})
+        observed = {}
+
+        def oidc_service(method, uri, **options):
+            if uri.endswith("/.well-known/openid-configuration"):
+                result = {
+                    "issuer": issuer, "authorization_endpoint": issuer + "/auth",
+                    "token_endpoint": issuer + "/token", "jwks_uri": issuer + "/keys",
+                    "id_token_signing_alg_values_supported": ["RS256"],
+                }
+            elif uri == issuer + "/keys":
+                result = {"keys": [key.as_dict()]}
+            elif uri == issuer + "/token":
+                self.assertEqual(method, "POST")
+                data = options["data"]
+                self.assertEqual(data["redirect_uri"], ORIGIN + "/invite/callback")
+                self.assertEqual(data["code"], "fixture-code")
+                challenge = hashlib.sha256(data["code_verifier"].encode()).digest()
+                self.assertEqual(base64.urlsafe_b64encode(challenge).decode().rstrip("="), observed["challenge"])
+                now = int(time())
+                signed = jwt.encode(
+                    {"alg": "RS256", "kid": "fixture"}, {
+                        "iss": issuer, "sub": GUEST, "aud": "mission-control-web",
+                        "nonce": observed["nonce"], "iat": now, "exp": now + 60,
+                        "email_verified": True, "email": "guest@example.org",
+                    }, key,
+                )
+                result = {"token_type": "Bearer", "access_token": "fixture", "id_token": signed}
+            else:
+                self.fail("Unexpected OIDC fixture endpoint")
+            response = Response()
+            response.status_code = 200
+            response._content = json.dumps(result).encode()
+            response.headers["Content-Type"] = "application/json"
+            return response
+
+        with patch.dict("os.environ", {"ACCOUNTS_INVITATION_CLIENT_ENV_FILE": str(fixture_secret)}):
+            self.app = create_app(self.directory, self.audit, (LAB, APPROVER, {}), send_invitation=self.deliver)
+        self.client = self.app.test_client()
+        self.assertEqual(self.send().status_code, 303)
+        [(_email, link)] = self.sent
+        for valid_nonce in (False, True):
+            with patch("requests.sessions.Session.request", side_effect=oidc_service):
+                start = self.client.get(link)
+                params = parse_qs(urlsplit(start.location).query)
+                self.assertEqual(params["kc_idp_hint"], ["cilogon"])
+                self.assertEqual(params["kc_action"], ["VERIFY_EMAIL"])
+                self.assertEqual(params["code_challenge_method"], ["S256"])
+                observed["challenge"] = params["code_challenge"][0]
+                observed["nonce"] = params["nonce"][0] if valid_nonce else "different-nonce"
+                callback = self.client.get("/invite/callback", base_url=ORIGIN, query_string={
+                    "state": params["state"][0], "code": "fixture-code",
+                })
+                self.assertEqual(callback.status_code, 303 if valid_nonce else 403)
+        self.assertEqual(self.directory.writes, [(GUEST, LAB, True)])
+
+    def state_directory(self):
+        return Path(self.audit.path).parent
 
 
 if __name__ == "__main__":
