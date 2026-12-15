@@ -233,6 +233,7 @@ class InviteBrowserTest(unittest.TestCase):
     def test_only_approver_can_send_and_manage_invitations(self):
         self.assertEqual(self.send(actor=MEMBER).status_code, 403)
         self.assertEqual(self.send(origin="https://" + PILOT_HOST).status_code, 403)
+        self.assertEqual(self.send(origin="null").status_code, 403)
         self.assertEqual(self.send(email="person@example.org\nCc: elsewhere@example.org").status_code, 400)
         self.assertEqual(self.send().status_code, 303)
         [(_email, link)] = self.sent
@@ -242,6 +243,16 @@ class InviteBrowserTest(unittest.TestCase):
         page = self.client.get("/invitations", base_url=ORIGIN, headers={"X-Forwarded-User": ADMIN})
         self.assertIn(b"guest@example.org", page.data)
         self.assertNotIn(link.encode(), page.data)
+
+    def test_document_policy_preserves_form_origin_and_hides_invitation_urls(self):
+        for path in ("/", "/invitations"):
+            page = self.client.get(path, base_url=ORIGIN, headers={"X-Forwarded-User": ADMIN})
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(page.headers["Referrer-Policy"], "strict-origin")
+        self.assertEqual(self.send().status_code, 303)
+        [(_email, link)] = self.sent
+        self.assertEqual(self.client.get(link).headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).headers["Referrer-Policy"], "no-referrer")
 
     def test_known_email_rejection_allows_retry_but_uncertain_acceptance_does_not(self):
         self.failure = NotificationDeliveryError(uncertain=False)
