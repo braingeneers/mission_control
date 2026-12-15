@@ -208,6 +208,11 @@ data-lifecycle-test: data-lifecycle-build
 			src.generate_puts_deletes_test \
 			tests.test_archive_audit \
 			tests.test_archive_generations \
+			tests.test_archive_generation_coverage \
+			tests.test_source_inventory_identity \
+			tests.test_source_inventory_snapshot \
+			tests.test_source_generation_plan \
+			tests.test_stage4_generation_protection \
 			tests.test_inventory_integrity \
 			tests.test_stage4_byte_preservation \
 			tests.test_generate_cleanup_report \

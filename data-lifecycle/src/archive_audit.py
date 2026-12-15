@@ -143,6 +143,7 @@ class ArchiveAuditReport:
         self.checked = Counter()
         self.reasons = Counter()
         self.handle = None
+        self.generation_protection = None
 
     def __enter__(self):
         self.handle = open(self.issues_path, 'w', encoding='utf8', newline='')
@@ -168,6 +169,8 @@ class ArchiveAuditReport:
             'checks_without_issues': sum(self.checked.values()) - issue_count,
             'issues_by_reason': dict(sorted(self.reasons.items())),
         }
+        if self.generation_protection is not None:
+            summary['generation_protection'] = self.generation_protection
         with open(self.summary_path, 'w', encoding='utf8') as handle:
             json.dump(summary, handle, indent=2)
             handle.write('\n')
@@ -181,12 +184,21 @@ class ArchiveAuditReport:
             self.reasons[reason] += 1
             self.writer.writerow({'bucket_key': bucket_key, **result})
 
-    def verify_candidates(self, path, put_keys, source_head, archive_head, *, workers, pending_limit):
+    def verify_candidates(self, path, put_keys, source_head, archive_head, *, workers, pending_limit,
+                          generation_check=None):
         candidates = read_candidates(path, put_keys, self.exclusions)
+
+        def check(key):
+            if generation_check is not None:
+                generation_result = generation_check(key)
+                if generation_result is not None:
+                    return generation_result
+            return verify_archive_candidate(key, source_head, archive_head)
+
         with ThreadPoolExecutor(max_workers=workers) as executor:
             while batch := list(islice(candidates, pending_limit)):
                 futures = [
-                    executor.submit(verify_archive_candidate, key, source_head, archive_head)
+                    executor.submit(check, key)
                     if not reason else None
                     for key, reason in batch
                 ]

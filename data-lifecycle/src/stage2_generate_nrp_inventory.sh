@@ -2,6 +2,7 @@
 set -euo pipefail
 
 LOCAL_INVENTORY="${LOCAL_SCRATCH_DIR}/local_inventory.csv"
+SOURCE_IDENTITIES="${LOCAL_SCRATCH_DIR}/source-identities.csv.gz"
 ERROR_LOG="${LOCAL_SCRATCH_DIR}/rclone_errors.log"
 FULL_LOG="${LOCAL_SCRATCH_DIR}/rclone_full.log"
 LISTING_DIR="${LOCAL_SCRATCH_DIR}/rclone_list"
@@ -513,96 +514,104 @@ run_sharded_listing() {
 echo -e "\n#"
 echo   "# Stage 2: Scan NRP/S3 and generate inventory."
 echo   "#"
-echo ""
-echo "📂 Output files will be written to:"
-echo " - Inventory CSV (local):     $LOCAL_INVENTORY"
-echo " - Compressed upload target:  $OUTPUT_PATH"
-echo " - Error log:                 $ERROR_LOG"
-echo " - Full rclone log:           $FULL_LOG"
-echo " - Raw rclone listings dir:   $LISTING_DIR"
-echo " - Bad paths log:             $BAD_PATHS_LOG"
-echo " - Upload activity log:       ${LOCAL_SCRATCH_DIR}/activity.log"
-echo ""
+if [[ "${STAGE2_CAPTURE_SOURCE_GENERATIONS:-0}" == "1" ]]; then
+  python "$SCRIPT_DIR/source_inventory_snapshot.py" \
+    --config "$DATA_LIFECYCLE_CONFIG_PATH" \
+    --inventory "$LOCAL_INVENTORY" \
+    --identities "$SOURCE_IDENTITIES"
+else
+  echo ""
+  echo "📂 Output files will be written to:"
+  echo " - Inventory CSV (local):     $LOCAL_INVENTORY"
+  echo " - Compressed upload target:  $OUTPUT_PATH"
+  echo " - Error log:                 $ERROR_LOG"
+  echo " - Full rclone log:           $FULL_LOG"
+  echo " - Raw rclone listings dir:   $LISTING_DIR"
+  echo " - Bad paths log:             $BAD_PATHS_LOG"
+  echo " - Upload activity log:       ${LOCAL_SCRATCH_DIR}/activity.log"
+  echo ""
 
-echo "🔧 Initializing output files..."
-: > "$LOCAL_INVENTORY"
-: > "$ERROR_LOG"
-: > "$BAD_PATHS_LOG"
-rm -rf "$LISTING_DIR"
-mkdir -p "$LISTING_DIR"
+  echo "🔧 Initializing output files..."
+  : > "$LOCAL_INVENTORY"
+  : > "$ERROR_LOG"
+  : > "$BAD_PATHS_LOG"
+  rm -rf "$LISTING_DIR"
+  mkdir -p "$LISTING_DIR"
 
-echo "📖 Reading S3 paths from ${DATA_LIFECYCLE_CONFIG_PATH}..."
-s3_paths=$(yq eval '.backup.include_paths[]' "${DATA_LIFECYCLE_CONFIG_PATH}")
-if [[ -z "$s3_paths" ]]; then
-  echo 'No source prefixes are configured for inventory.' >&2
-  exit 1
+  echo "📖 Reading S3 paths from ${DATA_LIFECYCLE_CONFIG_PATH}..."
+  s3_paths=$(yq eval '.backup.include_paths[]' "${DATA_LIFECYCLE_CONFIG_PATH}")
+  if [[ -z "$s3_paths" ]]; then
+    echo 'No source prefixes are configured for inventory.' >&2
+    exit 1
+  fi
+
+  echo "🔍 Found S3 paths to scan:"
+  echo "$s3_paths" | sed 's/^/ - /'
+  echo -e "\n# Starting inventory scan..."
+
+  while read -r s3_path; do
+    [[ -z "$s3_path" ]] && continue
+    if [[ ! "$s3_path" =~ ^s3://[A-Za-z0-9][A-Za-z0-9.-]*(/.*)?$ ]]; then
+      echo "Invalid source inventory path: $s3_path" >&2
+      exit 1
+    fi
+    echo -e "\n🔄 Processing: $s3_path"
+
+    bucket=$(echo "$s3_path" | sed -E 's|s3://([^/]+).*|\1|')
+    prefix=$(echo "$s3_path" | sed -E 's|s3://[^/]+/?(.*)|\1|')
+    prefix=$(normalize_prefix "$prefix")
+    remote_path="s3west:${bucket}/${prefix}"
+
+    echo "🟢 Scanning remote path: $remote_path"
+
+    list_label=$(label_for_listing "$bucket" "$prefix")
+    list_dir="$LISTING_DIR/$list_label"
+    rm -rf "$list_dir"
+    mkdir -p "$list_dir"
+
+    echo "⏳ Listing in progress. This may take some time."
+    echo "👀 Listing files will appear in: $list_dir"
+
+    if (( RCLONE_SHARD_JOBS > 1 )); then
+      run_sharded_listing "$remote_path" "$list_dir"
+    else
+      run_single_listing "$remote_path" "$list_dir"
+    fi
+
+    echo "📦 Parsing listing NDJSON to CSV..."
+    shopt -s nullglob
+    ndjson_files=("$list_dir"/*.ndjson)
+    shopt -u nullglob
+
+    expected_listings=1
+    if [[ -s "$list_dir/shards.expanded.txt" ]]; then
+      expected_listings=$(wc -l < "$list_dir/shards.expanded.txt")
+    fi
+    if (( ${#ndjson_files[@]} != expected_listings )); then
+      echo "Incomplete source inventory for $s3_path: expected $expected_listings listing files, found ${#ndjson_files[@]}." >&2
+      exit 1
+    fi
+
+    bad_before=$(wc -l < "$BAD_PATHS_LOG")
+    for ndjson_file in "${ndjson_files[@]}"; do
+      parse_ndjson_file "$ndjson_file"
+    done
+    bad_after=$(wc -l < "$BAD_PATHS_LOG")
+    bad_delta=$((bad_after - bad_before))
+    if (( bad_delta > 0 )); then
+      echo "Incomplete source inventory for $s3_path: $bad_delta rejected listing records. See $BAD_PATHS_LOG." >&2
+      first_bad=$((bad_before + 1))
+      last_sample=$((bad_delta > 5 ? bad_before + 5 : bad_after))
+      sed -n "${first_bad},${last_sample}p" "$BAD_PATHS_LOG" >&2
+      exit 1
+    fi
+
+    echo "✅ Completed: s3://${bucket}/${prefix}"
+  done <<< "$s3_paths"
+
+  echo -e "\n🧾 Inventory scan complete."
+
 fi
-
-echo "🔍 Found S3 paths to scan:"
-echo "$s3_paths" | sed 's/^/ - /'
-echo -e "\n# Starting inventory scan..."
-
-while read -r s3_path; do
-  [[ -z "$s3_path" ]] && continue
-  if [[ ! "$s3_path" =~ ^s3://[A-Za-z0-9][A-Za-z0-9.-]*(/.*)?$ ]]; then
-    echo "Invalid source inventory path: $s3_path" >&2
-    exit 1
-  fi
-  echo -e "\n🔄 Processing: $s3_path"
-
-  bucket=$(echo "$s3_path" | sed -E 's|s3://([^/]+).*|\1|')
-  prefix=$(echo "$s3_path" | sed -E 's|s3://[^/]+/?(.*)|\1|')
-  prefix=$(normalize_prefix "$prefix")
-  remote_path="s3west:${bucket}/${prefix}"
-
-  echo "🟢 Scanning remote path: $remote_path"
-
-  list_label=$(label_for_listing "$bucket" "$prefix")
-  list_dir="$LISTING_DIR/$list_label"
-  rm -rf "$list_dir"
-  mkdir -p "$list_dir"
-
-  echo "⏳ Listing in progress. This may take some time."
-  echo "👀 Listing files will appear in: $list_dir"
-
-  if (( RCLONE_SHARD_JOBS > 1 )); then
-    run_sharded_listing "$remote_path" "$list_dir"
-  else
-    run_single_listing "$remote_path" "$list_dir"
-  fi
-
-  echo "📦 Parsing listing NDJSON to CSV..."
-  shopt -s nullglob
-  ndjson_files=("$list_dir"/*.ndjson)
-  shopt -u nullglob
-
-  expected_listings=1
-  if [[ -s "$list_dir/shards.expanded.txt" ]]; then
-    expected_listings=$(wc -l < "$list_dir/shards.expanded.txt")
-  fi
-  if (( ${#ndjson_files[@]} != expected_listings )); then
-    echo "Incomplete source inventory for $s3_path: expected $expected_listings listing files, found ${#ndjson_files[@]}." >&2
-    exit 1
-  fi
-
-  bad_before=$(wc -l < "$BAD_PATHS_LOG")
-  for ndjson_file in "${ndjson_files[@]}"; do
-    parse_ndjson_file "$ndjson_file"
-  done
-  bad_after=$(wc -l < "$BAD_PATHS_LOG")
-  bad_delta=$((bad_after - bad_before))
-  if (( bad_delta > 0 )); then
-    echo "Incomplete source inventory for $s3_path: $bad_delta rejected listing records. See $BAD_PATHS_LOG." >&2
-    first_bad=$((bad_before + 1))
-    last_sample=$((bad_delta > 5 ? bad_before + 5 : bad_after))
-    sed -n "${first_bad},${last_sample}p" "$BAD_PATHS_LOG" >&2
-    exit 1
-  fi
-
-  echo "✅ Completed: s3://${bucket}/${prefix}"
-done <<< "$s3_paths"
-
-echo -e "\n🧾 Inventory scan complete."
 
 attempts=0
 max_attempts=10

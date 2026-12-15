@@ -37,7 +37,7 @@ from botocore.exceptions import (
 )
 from archive_audit import (
     ArchiveAuditReport, audit_result, compare_observations, head_missing_error, parse_head, read_head,
-    read_source_head, verify_archive_candidate,
+    read_candidates, read_source_head, verify_archive_candidate,
 )
 from badkeys import (
     SOURCE_GET_FAILED_AFTER_HEAD_SUCCESS,
@@ -50,6 +50,7 @@ from badkeys import (
 )
 from stage4_keys import archive_audit_exclusion_uri, build_source_lookup_candidates, load_put_keys
 from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
+from stage4_generation_protection import GenerationProtection, validate_generation_plan
 
 GLACIER_BUCKET = os.getenv('GLACIER_BUCKET')
 LOCAL_SCRATCH_DIR = os.getenv('LOCAL_SCRATCH_DIR')
@@ -951,6 +952,7 @@ def process_files(
     progress_stall_alert_seconds,
     activity_logger,
     archive_audit=None,
+    generation_check=None,
 ):
     total_files = len(file_list)
     stats = ProgressStats(total_files=total_files)
@@ -972,6 +974,28 @@ def process_files(
         )
         progress_thread.start()
 
+    def process(key):
+        if generation_check is not None:
+            proof = generation_check(key)
+            if proof is not None:
+                detail = proof['reason']
+                return {
+                    'destination_key': key,
+                    'resolved_source_key': key,
+                    'status': 'failed' if detail else 'skipped_existing',
+                    'error': detail,
+                    'bytes_copied': 0,
+                    'archive_audit': proof,
+                }
+        return copy_file(
+            key, glacier_bucket, retries, retry_base_seconds, retry_max_seconds, stats,
+            **(
+                {'archive_audit': True}
+                if archive_audit is not None and not archive_audit.exclusions.matches(key)
+                else {}
+            ),
+        )
+
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             file_iter = iter(file_list)
@@ -984,20 +1008,7 @@ def process_files(
                 except StopIteration:
                     return False
 
-                future = executor.submit(
-                    copy_file,
-                    source_key,
-                    glacier_bucket,
-                    retries,
-                    retry_base_seconds,
-                    retry_max_seconds,
-                    stats,
-                    **(
-                        {'archive_audit': True}
-                        if archive_audit is not None and not archive_audit.exclusions.matches(source_key)
-                        else {}
-                    ),
-                )
+                future = executor.submit(process, source_key)
                 pending[future] = source_key
                 return True
 
@@ -1280,6 +1291,10 @@ def main():
         help='Fail before uploading when pending distinct PUTs exceed this fraction of eligible local objects',
     )
     parser.add_argument('--archive-audit-candidates', help='Stage 3 archive audit candidates CSV')
+    parser.add_argument('--generation-plan', help='Verified Stage 3 new and changed source identities')
+    parser.add_argument('--generation-run-id', help='Stable UUID for generation batch publication')
+    parser.add_argument('--generation-catalog-bucket', help='Ceph bucket for the live recovery catalog')
+    parser.add_argument('--generation-coverage', help='Write verified logical-to-archive coverage rows to this CSV')
     parser.add_argument('--archive-audit-issues', help='Write unresolved archive audit findings to this CSV')
     parser.add_argument('--archive-audit-summary', help='Write archive audit outcome to this JSON file')
     parser.add_argument(
@@ -1291,6 +1306,11 @@ def main():
     audit_enabled = all(audit_paths)
     if (any(audit_paths) or args.archive_audit_exclude) and not audit_enabled:
         parser.error('all three --archive-audit paths must be provided together')
+
+    generation_paths = (args.generation_plan, args.generation_run_id, args.generation_catalog_bucket,
+                        args.generation_coverage)
+    if any(generation_paths) and (not all(generation_paths) or not audit_enabled or not args.comparison_summary):
+        parser.error('Generation protection requires a plan, run ID, catalog bucket and coverage and audit outputs')
 
     if args.workers < 1:
         parser.error('--workers must be >= 1')
@@ -1326,9 +1346,10 @@ def main():
         )
         sys.exit(EXIT_STAGE4_PUTS_LOAD_FAILURE)
 
+    comparison = None
     if args.comparison_summary is not None:
         try:
-            validate_upload_fraction_guard(file_list, args.comparison_summary, args.max_upload_fraction)
+            comparison = validate_upload_fraction_guard(file_list, args.comparison_summary, args.max_upload_fraction)
         except UploadFractionGuardError as error:
             print(
                 f'Fatal stage4 upload-fraction guard: {error}',
@@ -1336,6 +1357,8 @@ def main():
                 flush=True,
             )
             sys.exit(EXIT_STAGE4_UPLOAD_FRACTION_GUARD)
+    if comparison is not None and ('generation_plan' in comparison) != bool(args.generation_plan):
+        parser.error('Generation protection does not match the comparison summary')
     if audit_enabled:
         # Stage 3 normally emits distinct canonical keys. Preserve legacy unverified callers.
         file_list = list(dict.fromkeys(file_list))
@@ -1375,6 +1398,38 @@ def main():
                 if audit_enabled else nullcontext()
             )
             with context as audit:
+                generation_check = None
+                if args.generation_plan:
+                    put_keys = set(file_list)
+                    audit_keys = {
+                        key for key, reason in read_candidates(
+                            args.archive_audit_candidates, put_keys, audit.exclusions,
+                        ) if not reason
+                    }
+                    plan = validate_generation_plan(
+                        args.generation_plan, comparison, put_keys, audit_keys,
+                        exclusions=audit.exclusions,
+                    )
+                    protected = GenerationProtection(
+                        get_source_s3_client(), get_s3_client(), archive_bucket=GLACIER_BUCKET,
+                        catalog_bucket=args.generation_catalog_bucket, run_id=args.generation_run_id,
+                        wanted=audit_keys | {key for key in put_keys if not is_lifecycle_control_key(key)
+                                             and not audit.exclusions.matches(key)},
+                    )
+                    outcomes = protected.protect(
+                        plan, put_keys, args.workers,
+                        eligible_count=comparison['eligible_local_distinct_objects'],
+                        max_upload_fraction=args.max_upload_fraction,
+                    )
+                    audit.generation_protection = {
+                        'plan_sha256': comparison['generation_plan']['sha256'],
+                        'planned_objects': len(plan),
+                        'failed_objects': sum(result['reason'] is not None for result in outcomes.values()),
+                    }
+
+                    def generation_check(key):
+                        return outcomes[key] if key in outcomes else protected.audit(key)
+
                 process_result = process_files(
                     file_list=file_list,
                     glacier_bucket=GLACIER_BUCKET,
@@ -1386,7 +1441,7 @@ def main():
                     progress_interval_seconds=args.progress_interval_seconds,
                     progress_stall_alert_seconds=args.progress_stall_alert_seconds,
                     activity_logger=activity_logger,
-                    archive_audit=audit,
+                    archive_audit=audit, generation_check=generation_check,
                 )
                 update_source_access_artifacts(process_result.get('source_access_bad_keys', []))
                 if audit is not None:
@@ -1394,7 +1449,10 @@ def main():
                         args.archive_audit_candidates, set(file_list), audit_head_source,
                         lambda key: head_object_exists(GLACIER_BUCKET, key),
                         workers=args.workers, pending_limit=args.max_pending_tasks,
+                        generation_check=generation_check,
                     )
+                if args.generation_plan:
+                    audit.generation_protection['coverage'] = protected.write_coverage(args.generation_coverage)
         finally:
             activity_logger.close()
     except Exception as error:

@@ -154,7 +154,10 @@ class Archive:
     def upload_part(self, **request):
         check('UploadPart', request)
         self.guard_destination(request)
-        data, number = request['Body'], request['PartNumber']
+        body, number = request['Body'], request['PartNumber']
+        if not body.seekable() or body.tell() != 0:
+            raise AssertionError('Multipart body must be a fresh, seekable stream')
+        data = body.read()
         checksum = full_checksum(data)
         if checksum != request['ChecksumSHA256']:
             raise failure(400, 'UploadPart', 'BadDigest')

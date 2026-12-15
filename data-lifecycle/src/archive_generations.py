@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 import json
 import re
 from uuid import UUID
@@ -18,9 +19,11 @@ PREFIX = f'{ARCHIVE_GENERATIONS_PREFIX}v1'
 HOT_PREFIX = ARCHIVE_GENERATION_CATALOG_KEY_PREFIX.partition('/')[2] + 'v1'
 MAX_CATALOG_BYTES = 32 * 2**20
 MAX_RECEIPT_BYTES = 16 * 2**10
+MAX_PARTS = 10_000
+MAX_PART_SIZE = 5 * 2**30
 SHA256 = re.compile(r'[a-f0-9]{64}')
 MIN_PART_SIZE = 5 * 2**20
-PART_SIZE = 64 * 2**20
+PART_SIZE = MIN_PART_SIZE
 
 
 class VerificationError(ValueError):
@@ -135,9 +138,10 @@ def confirm_source(online, generation):
     require(current == generation, 'Source changed during capture')
 
 
-def put_generation(online, archive, archive_bucket, generation, part_size, storage_class):
+def put_generation(online, archive, archive_bucket, archive_key, generation, part_size, storage_class):
     confirm_source(online, generation)
-    destination = {'Bucket': archive_bucket, 'Key': generation.archive_key}
+    destination = {'Bucket': archive_bucket, 'Key': archive_key}
+    part_size = transfer_part_size(part_size, generation.size)
     source_request = generation.source_location
     if generation.etag is not None:
         source_request['IfMatch'] = generation.etag
@@ -173,7 +177,7 @@ def put_generation(online, archive, archive_bucket, generation, part_size, stora
             checksum_type = 'COMPOSITE'
     current = head(archive, destination)
     verify_archive(current, generation.size, checksum, checksum_type, generation.identity)
-    return {'source': asdict(generation), 'archive_key': generation.archive_key,
+    return {'source': asdict(generation), 'archive_key': archive_key,
             'full_sha256': digest.hex(), 'checksum_sha256': checksum, 'checksum_type': checksum_type}
 
 
@@ -194,8 +198,12 @@ def multipart_generation(online, archive, destination, generation, parts, alread
             digests.append(digest)
             if upload is not None:
                 checksum = base64_digest(digest)
-                result = archive.upload_part(**destination, UploadId=upload, PartNumber=number,
-                                             ChecksumSHA256=checksum, Body=data)
+                # The established backup upload passes a seekable stream.
+                # This preserves the signed checksum while the HTTP client
+                # writes bounded chunks and can rewind the body for retries.
+                with BytesIO(data) as part:
+                    result = archive.upload_part(**destination, UploadId=upload, PartNumber=number,
+                                                 ChecksumSHA256=checksum, Body=part)
                 require(result.get('ChecksumSHA256') == checksum and result.get('ETag'),
                         'Archive part checksum differs')
                 completed.append({'PartNumber': number, 'ETag': result['ETag'], 'ChecksumSHA256': checksum})
@@ -269,47 +277,68 @@ def catalog_location(bucket, batch_id, *, cold=False, receipt=False):
     return {'Bucket': bucket, 'Key': f'{prefix}/{category}/{UUID(batch_id)}.json'}
 
 
+def transfer_part_size(minimum_part_size, size):
+    # Round up to full MiB only when necessary to stay below AWS's part count.
+    mib = 2**20
+    return max(minimum_part_size, ((size + MAX_PARTS * mib - 1) // (MAX_PARTS * mib)) * mib)
+
+
+def generation_plan_digest(part_size, identities, canonical_source_keys=()):
+    plan = {'part_size': part_size, 'generations': identities}
+    if canonical_source_keys:
+        plan['canonical_source_keys'] = sorted(canonical_source_keys)
+    return sha256(encode(plan))
+
+
 def verify_catalog(payload, *, archive_bucket, batch_id, plan_digest):
     catalog = json.loads(payload)
     require(isinstance(catalog, dict) and catalog.get('schema_version') == 1 and catalog.get('batch_id') == batch_id
             and catalog.get('archive_bucket') == archive_bucket and catalog.get('plan_sha256') == plan_digest,
             'Catalog identifies a different batch, archive or plan')
     part_size = catalog.get('part_size')
-    require(type(part_size) is int and MIN_PART_SIZE <= part_size <= 5 * 2**30, 'Catalog has invalid part size')
+    require(type(part_size) is int and MIN_PART_SIZE <= part_size <= MAX_PART_SIZE, 'Catalog has invalid part size')
     require(isinstance(plan_digest, str) and SHA256.fullmatch(plan_digest), 'Catalog has an invalid plan digest')
     require(isinstance(catalog.get('entries'), list) and catalog['entries'], 'Catalog has no entries')
+    canonical_keys = catalog.get('canonical_source_keys', [])
+    require(isinstance(canonical_keys, list) and all(isinstance(key, str) for key in canonical_keys)
+            and canonical_keys == sorted(set(canonical_keys)), 'Catalog has invalid canonical key choices')
+    canonical_keys = set(canonical_keys)
     entries = {}
     for entry in catalog['entries']:
         generation = Generation(**entry['source'])
         generation.source_location
-        require(type(generation.size) is int and 0 <= generation.size <= 10_000 * part_size
+        require(type(generation.size) is int and 0 <= generation.size <= MAX_PARTS * MAX_PART_SIZE
                 and (generation.etag or generation.version_id), 'Catalog has invalid source generation')
-        require(generation.source_key not in entries and entry.get('archive_key') == generation.archive_key,
+        expected_key = generation.source_key if generation.source_key in canonical_keys else generation.archive_key
+        require(generation.source_key not in entries and entry.get('archive_key') == expected_key,
                 'Catalog has a duplicate or incorrect object mapping')
         digest = entry.get('full_sha256')
         require(isinstance(digest, str) and SHA256.fullmatch(digest), 'Catalog has no complete data digest')
-        if generation.size <= part_size:
+        object_part_size = transfer_part_size(part_size, generation.size)
+        if generation.size <= object_part_size:
             require(entry.get('checksum_type') == 'FULL_OBJECT'
                     and entry.get('checksum_sha256') == base64_digest(bytes.fromhex(digest)),
                     'Catalog has invalid full-object checksum')
         else:
-            part_count = (generation.size + part_size - 1) // part_size
+            part_count = (generation.size + object_part_size - 1) // object_part_size
             checksum = entry.get('checksum_sha256')
             require(entry.get('checksum_type') == 'COMPOSITE' and isinstance(checksum, str)
                     and re.fullmatch(r'[A-Za-z0-9+/]{43}=-' + str(part_count), checksum),
                     'Catalog has invalid multipart checksum')
         entries[generation.source_key] = (generation, entry)
+    require(canonical_keys <= entries.keys(), 'Catalog has unmatched canonical key choices')
     return part_size, entries
 
 
 def verify_catalog_objects(archive, archive_bucket, entries):
     for generation, entry in entries.values():
-        metadata = head(archive, {'Bucket': archive_bucket, 'Key': generation.archive_key})
+        metadata = head(archive, {'Bucket': archive_bucket, 'Key': entry['archive_key']})
         verify_archive(metadata, generation.size, entry['checksum_sha256'], entry['checksum_type'], generation.identity)
 
 
 def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket, batch_id,
-                        generations, max_bytes, max_objects, part_size=PART_SIZE, storage_class='STANDARD'):
+                        generations, max_bytes, max_objects, part_size=PART_SIZE, storage_class='STANDARD',
+                        canonical_source_keys=()):
     batch_id = str(UUID(batch_id))
     require(archive_bucket != catalog_bucket, 'Expected separate archive and live catalog buckets')
     require(storage_class in {'STANDARD', 'DEEP_ARCHIVE'}, 'Unsupported archive storage class')
@@ -317,13 +346,15 @@ def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket,
     require(0 < len(planned) <= max_objects and sum(item.size for item in planned) <= max_bytes,
             'Batch exceeds the approved object or byte bound')
     require(len({item.source_key for item in planned}) == len(planned), 'Multiple generations for one batch key')
-    require(MIN_PART_SIZE <= part_size <= 5 * 2**30 and
-            all(type(item.size) is int and 0 <= item.size <= 10_000 * part_size for item in planned),
+    require(MIN_PART_SIZE <= part_size <= MAX_PART_SIZE and
+            all(type(item.size) is int and 0 <= item.size <= MAX_PARTS * MAX_PART_SIZE for item in planned),
             'Unsupported multipart shape')
     for generation in planned:
         generation.source_location
     identities = {item.source_key: item.identity for item in planned}
-    plan_digest = sha256(encode({'part_size': part_size, 'generations': identities}))
+    canonical_keys = frozenset(canonical_source_keys)
+    require(canonical_keys <= identities.keys(), 'Canonical option does not identify a reviewed source')
+    plan_digest = generation_plan_digest(part_size, identities, canonical_keys)
     hot_location = catalog_location(catalog_bucket, batch_id)
     cold_location = catalog_location(archive_bucket, batch_id, cold=True)
     hot_receipt = catalog_location(catalog_bucket, batch_id, receipt=True)
@@ -343,14 +374,22 @@ def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket,
         require(cold_metadata.get('Metadata', {}).get('plan-sha256') == plan_digest,
                 'Archive catalog belongs to a different repair plan')
     else:
-        entries = [put_generation(online, archive, archive_bucket, item, part_size, storage_class) for item in planned]
-        payload = encode({'schema_version': 1, 'batch_id': batch_id, 'archive_bucket': archive_bucket,
-                          'part_size': part_size, 'plan_sha256': plan_digest, 'entries': entries})
+        entries = []
+        for item in planned:
+            archive_key = item.source_key if item.source_key in canonical_keys else item.archive_key
+            entries.append(put_generation(online, archive, archive_bucket, archive_key, item, part_size, storage_class))
+        catalog = {'schema_version': 1, 'batch_id': batch_id, 'archive_bucket': archive_bucket,
+                   'part_size': part_size, 'plan_sha256': plan_digest, 'entries': entries}
+        if canonical_keys:
+            catalog['canonical_source_keys'] = sorted(canonical_keys)
+        payload = encode(catalog)
     require(len(payload) <= MAX_CATALOG_BYTES, 'Catalog exceeds the supported size')
     actual_part_size, entries = verify_catalog(payload, archive_bucket=archive_bucket, batch_id=batch_id,
                                                plan_digest=plan_digest)
     require(actual_part_size == part_size and
-            {item.source_key: item.identity for item, _ in entries.values()} == identities,
+            {item.source_key: item.identity for item, _ in entries.values()} == identities and
+            {item.source_key for item, entry in entries.values() if entry['archive_key'] == item.source_key}
+            == canonical_keys,
             'Catalog entries disagree with the reviewed plan')
     if cold_metadata is not None:
         verify_catalog_objects(archive, archive_bucket, entries)
@@ -404,10 +443,11 @@ def restore_state(metadata):
 
 
 def restore_generation(archive, archive_bucket, generation, entry, destination):
-    metadata = head(archive, {'Bucket': archive_bucket, 'Key': generation.archive_key})
+    require(entry['archive_key'] in (generation.archive_key, generation.source_key), 'Invalid recovery object mapping')
+    metadata = head(archive, {'Bucket': archive_bucket, 'Key': entry['archive_key']})
     verify_archive(metadata, generation.size, entry['checksum_sha256'], entry['checksum_type'], generation.identity)
     require(restore_state(metadata) == 'ready', 'Deep Archive restore is not ready')
-    response = archive.get_object(Bucket=archive_bucket, Key=generation.archive_key)
+    response = archive.get_object(Bucket=archive_bucket, Key=entry['archive_key'])
     with closing(response['Body']) as stream:
         require(response.get('ContentLength') == generation.size, 'Restored object reports a different size')
         digest = hashlib.sha256()

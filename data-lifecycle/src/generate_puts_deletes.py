@@ -3,6 +3,7 @@ import csv
 import json
 import math
 import os
+from pathlib import Path
 import threading
 import time
 import pandas as pd
@@ -16,12 +17,14 @@ from stage4_keys import (
 from lifecycle_constants import ARCHIVE_GENERATIONS_PREFIX, ARCHIVE_GENERATION_CATALOG_KEY_PREFIX
 from lifecycle_controls import (
     apply_effective_last_modified,
+    is_lifecycle_control_key,
     is_retention_marker,
     lifecycle_control_mask,
     marker_upload_mask,
     normalize_atomic_directories,
     scientific_inventory,
 )
+from source_generation_plan import file_sha256, write_generation_plan
 from urllib.parse import unquote
 
 CONTROL_CHAR_PATTERN = UNSAFE_KEY
@@ -124,6 +127,10 @@ def parse_arguments():
         help='Path to the machine-readable inventory comparison summary',
     )
     parser.add_argument('--archive-audit-candidates', help='Path to the optional archive audit candidates CSV')
+    parser.add_argument('--source-identities', help='Source identity projection produced alongside the live inventory')
+    parser.add_argument('--generation-baseline', help='Immutable legacy source identity snapshot')
+    parser.add_argument('--generation-baseline-sha256', help='Expected SHA-256 of the legacy identity snapshot')
+    parser.add_argument('--generation-plan', help='Output plan for new and replaced source generations')
     parser.add_argument(
         '--archive-audit-exclude', action='append', type=archive_audit_exclusion_uri, default=[],
         help='Skip a canonical S3 URI in the archive audit only. A trailing slash denotes a prefix.',
@@ -137,6 +144,11 @@ def parse_arguments():
     args = parser.parse_args()
     if args.archive_audit_exclude and args.archive_audit_candidates is None:
         parser.error('--archive-audit-exclude requires --archive-audit-candidates')
+    generation_options = (args.source_identities, args.generation_baseline, args.generation_baseline_sha256,
+                          args.generation_plan)
+    if any(generation_options) and (not all(generation_options) or not args.archive_audit_candidates
+                                    or not args.comparison_summary_output):
+        parser.error('Generation planning requires all identity, digest and plan options and the audit outputs')
     return args
 
 
@@ -389,6 +401,7 @@ def find_no_backup_prefixes(prp_inventory: pd.DataFrame):
 
 def write_archive_audit_candidates(
     path, local, archive, no_backup_prefixes, bad_source_keys, excluded_uris=(), *, source_key_issues=None,
+    generation_keys=(),
 ):
     exclusions = ArchiveAuditExclusions(excluded_uris)
     excluded_prefixes = (*no_backup_prefixes, *exclusions.prefixes)
@@ -440,6 +453,7 @@ def write_archive_audit_candidates(
             )
             write_keys(source.loc[suspect, 'BucketKey'])
 
+        write_keys(generation_keys)
         keys = pd.Series(bad_source_keys, dtype='string')
         write_keys(keys.loc[eligible_keys(keys)])
         keys = pd.Series(list(source_key_issues), dtype='string')
@@ -880,7 +894,8 @@ def main(config: str,
          comparison_summary_output: str = None,
          progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
          archive_audit_candidates: str = None,
-         archive_audit_exclude=()):
+         archive_audit_exclude=(),
+         source_identities=None, generation_baseline=None, generation_baseline_sha256=None, generation_plan=None):
     progress = Stage3ProgressReporter(progress_interval_seconds)
     progress.start()
     inventory_stats = {}
@@ -903,12 +918,33 @@ def main(config: str,
             preserve_prefix_payloads=archive_audit_candidates is not None,
         )
         no_backup_prefixes = find_no_backup_prefixes(df_prp_inventory)
+        generation_keys = {}
+        if generation_plan is not None:
+            progress.set_phase('select_source_generations')
+            exclusions = ArchiveAuditExclusions(archive_audit_exclude)
+            no_backup = tuple(no_backup_prefixes)
+
+            def eligible_generation(key):
+                canonical = normalize_bucket_object_key(key)
+                if not canonical or is_lifecycle_control_key(canonical) or exclusions.matches(canonical):
+                    return False
+                if canonical.startswith(no_backup):
+                    return False
+                if canonical != key or UNSAFE_KEY.search(key):
+                    source_key_issues.setdefault(canonical, 'source_key_unverifiable')
+                    return False
+                return canonical not in source_key_issues
+
+            generation_keys = write_generation_plan(
+                generation_plan, baseline=generation_baseline, baseline_sha256=generation_baseline_sha256,
+                current=source_identities, inventory=prp_inventory, eligible=eligible_generation,
+            )
         if archive_audit_candidates is not None:
             progress.set_phase('select_archive_audit_candidates')
             write_archive_audit_candidates(
                 archive_audit_candidates, df_prp_inventory, df_aws_inventory,
                 no_backup_prefixes, audit_bad_source_keys, archive_audit_exclude,
-                source_key_issues=source_key_issues,
+                source_key_issues=source_key_issues, generation_keys=generation_keys,
             )
         # Folder-named payloads are backed up but stay out of retention dates
         # and deletion proposals until their policy and UI can represent them.
@@ -999,6 +1035,14 @@ def main(config: str,
                 eligible_prefix_payloads.nunique(), archive_prefix_payloads.nunique(),
             ),
         )
+        if generation_plan is not None:
+            comparison_summary['generation_plan'] = {
+                'rows': len(generation_keys),
+                'bytes': sum(generation_keys.values()),
+                'sha256': file_sha256(Path(generation_plan)),
+                'baseline_sha256': generation_baseline_sha256,
+                'source_identities_sha256': file_sha256(Path(source_identities)),
+            }
         progress.set_phase('write_outputs')
         output_puts_deletes_and_notifications(
             puts=puts,
@@ -1040,4 +1084,8 @@ if __name__ == "__main__":
         args.progress_interval_seconds,
         args.archive_audit_candidates,
         args.archive_audit_exclude,
+        args.source_identities,
+        args.generation_baseline,
+        args.generation_baseline_sha256,
+        args.generation_plan,
     )

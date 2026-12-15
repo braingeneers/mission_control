@@ -34,8 +34,8 @@ def read_cold_catalog(archive, args):
 
 def object_locations(archive, args):
     return {
-        generation.identity: {'Bucket': args.archive_bucket, 'Key': generation.archive_key}
-        for generation, _ in read_cold_catalog(archive, args).values()
+        generation.identity: {'Bucket': args.archive_bucket, 'Key': entry['archive_key']}
+        for generation, entry in read_cold_catalog(archive, args).values()
     }
 
 

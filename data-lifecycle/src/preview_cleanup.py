@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -24,7 +26,10 @@ import yaml
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from archive_generation_coverage import CoverageRecord, iter_committed_generations, validate_generation
+from archive_generations import Generation, verify_archive
 from cleanup_membership import Member, candidate_identifier, membership_sha256, utc_datetime
+from lifecycle_constants import ARCHIVE_GENERATION_CATALOG_KEY_PREFIX
 from lifecycle_controls import (
     NOBACKUP_MARKER_NAME,
     atomic_group_for_key,
@@ -33,6 +38,7 @@ from lifecycle_controls import (
     is_lifecycle_control_key,
     is_nobackup_marker,
 )
+from stage4_generation_protection import COVERAGE_FIELDS
 from stage4_keys import normalize_bucket_object_key
 
 REPORT_BUCKET = "braingeneers"
@@ -66,9 +72,10 @@ class StorageReader:
     def __init__(self, client):
         self._client = client
 
-    def head(self, bucket: str, key: str) -> dict | None:
+    def head(self, bucket: str, key: str, *, checksum=False) -> dict | None:
+        arguments = {'ChecksumMode': 'ENABLED'} if checksum else {}
         try:
-            return self._client.head_object(Bucket=bucket, Key=key)
+            return self._client.head_object(Bucket=bucket, Key=key, **arguments)
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
                 return None
@@ -77,6 +84,66 @@ class StorageReader:
     def list(self, bucket: str, prefix: str):
         for page in self._client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
             yield from page.get("Contents", ())
+
+    def generation_receipts(self, archive, catalog_bucket):
+        return iter_committed_generations(
+            archive._client, self._client, archive_bucket=ARCHIVE_BUCKET, catalog_bucket=catalog_bucket,
+        )
+
+    def bounded_backup_file(self, key, limit):
+        response = self._client.get_object(Bucket=REPORT_BUCKET, Key=key)
+        with response["Body"] as body:
+            if not 0 < response["ContentLength"] <= limit:
+                raise ValidationError("backup evidence is empty or exceeds the preview read limit")
+            data = body.read(limit + 1)
+        if len(data) != response["ContentLength"]:
+            raise ValidationError("backup evidence could not be read in full")
+        return data
+
+    def backup_coverage(self, run_id, artifact):
+        key = f"services/data-lifecycle/runs/{run_id}/generation-coverage.csv.gz"
+        if (artifact.get("schema_version") != 1 or artifact.get("compression") != "gzip"
+                or artifact.get("uri") != f"s3://{REPORT_BUCKET}/{key}"
+                or not DIGEST.fullmatch(artifact.get("sha256", ""))
+                or type(artifact.get("row_count")) is not int or artifact["row_count"] < 0):
+            raise ValidationError("notice backup generation coverage has an invalid reference")
+        data = self.bounded_backup_file(key, MAX_REPORT_BYTES)
+        if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+            raise ValidationError("notice generation coverage differs from the pinned SHA-256")
+        return data
+
+    def unresolved_backup_keys(self):
+        root = "services/data-lifecycle/"
+        report = json.loads(self.bounded_backup_file(root + "latest-backup-verification.json", 1024 * 1024))
+        run_id = report.get("run_id", "")
+        count = report.get("issue_count")
+        artifact = report.get("artifacts", {}).get("issues", {})
+        key = f"{root}runs/{run_id}/backup-verification-issues.csv.gz"
+        if (type(report.get("schema_version")) is not int or report["schema_version"] != 1
+                or report.get("status") not in {"passed", "failed"}
+                or str(UUID(run_id)) != run_id or type(count) is not int or count < 0
+                or (count and report["status"] == "passed")
+                or artifact.get("uri") != f"s3://{REPORT_BUCKET}/{key}"
+                or artifact.get("compression") != "gzip"
+                or not DIGEST.fullmatch(artifact.get("sha256", ""))):
+            raise ValidationError("latest backup verification has an invalid issue reference")
+        data = self.bounded_backup_file(key, MAX_REPORT_BYTES)
+        if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+            raise ValidationError("latest backup issue list differs from the pinned SHA-256")
+        findings = set()
+        with gzip.open(io.BytesIO(data), "rt", encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            if reader.fieldnames != ["bucket_key", "reason", "source_size", "archive_size",
+                                     "source_last_modified", "archive_last_modified"]:
+                raise ValidationError("latest backup issue list has an unknown shape")
+            for row in reader:
+                object_name = row["bucket_key"]
+                if None in row or not object_name or object_name in findings or len(findings) >= count:
+                    raise ValidationError("latest backup issue list has invalid or repeated keys")
+                findings.add(object_name)
+        if len(findings) != count:
+            raise ValidationError("latest backup issue count does not reconcile")
+        return findings
 
     def report_file(self, run_id: str, filename: str, published_at: datetime) -> bytes:
         key = f"{REPORT_PREFIX}{run_id}/{filename}"
@@ -132,7 +199,7 @@ def maturity_cutoff(as_of: datetime) -> datetime:
     return datetime(year, month + 1, 15, 9, tzinfo=PACIFIC).astimezone(timezone.utc)
 
 
-def load_candidates(online: StorageReader, publication: ReportPublication) -> tuple[list[dict], dict]:
+def load_candidates(online: StorageReader, publication: ReportPublication) -> tuple[list[dict], dict, dict]:
     run_id = publication.run_id
     root = f"s3://{REPORT_BUCKET}/{REPORT_PREFIX}{run_id}/"
     manifest = json.loads(online.report_file(run_id, COMPLETION_FILE, publication.published_at))
@@ -187,7 +254,7 @@ def load_candidates(online: StorageReader, publication: ReportPublication) -> tu
         "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
         "csv_sha256": hashlib.sha256(csv_data).hexdigest(),
     }
-    return candidates, proof
+    return candidates, proof, report.get("backup_state") or {}
 
 
 def member(key: str, length: int, modified: datetime) -> Member:
@@ -229,8 +296,66 @@ def ancestors(key: str):
         yield f"{'/'.join(parts[:end])}/{NOBACKUP_MARKER_NAME}"
 
 
+def noticed_generations(online, backup_state, cache):
+    if not isinstance(backup_state, dict) or not isinstance(backup_state.get("artifacts", {}), dict):
+        raise ValidationError("notice backup state has an invalid shape")
+    coverage = backup_state.get("artifacts", {}).get("generation_coverage")
+    if coverage is None:
+        return {}
+    run_id = backup_state.get("run_id", "")
+    if (str(UUID(run_id)) != run_id or backup_state.get("status") != "complete"
+            or not isinstance(coverage, dict)):
+        raise ValidationError("notice recovery coverage must reference a completed backup")
+    cache_key = run_id, coverage.get("sha256")
+    if cache_key in cache:
+        return cache[cache_key]
+    data = online.backup_coverage(run_id, coverage)
+    records = {}
+    previous = ""
+    with gzip.open(io.BytesIO(data), "rt", encoding="utf-8", newline="") as payload:
+        reader = csv.DictReader(payload, strict=True)
+        if tuple(reader.fieldnames or ()) != COVERAGE_FIELDS:
+            raise ValidationError("notice recovery coverage has an unsupported header")
+        for row in reader:
+            name = row["bucket_key"]
+            generation = Generation(name, int(row["source_size"]), row["source_last_modified"],
+                                    row["source_etag"] or None, row["source_version_id"] or None)
+            validate_generation(generation)
+            if (name <= previous or not (generation.etag or generation.version_id)
+                    or row["source_generation"] != generation.identity
+                    or row["archive_key"] not in (name, generation.archive_key)
+                    or not DIGEST.fullmatch(row["full_sha256"]) or not DIGEST.fullmatch(row["receipt_sha256"])
+                    or len(records) >= coverage["row_count"]):
+                raise ValidationError("notice recovery coverage has contradictory or malformed rows")
+            records[name] = CoverageRecord(
+                row["batch_id"], row["receipt_sha256"], generation, row["archive_key"],
+                row["full_sha256"], row["checksum_sha256"], row["checksum_type"],
+            )
+            previous = name
+    if len(records) != coverage["row_count"]:
+        raise ValidationError("notice generation coverage row count does not reconcile")
+    cache[cache_key] = records
+    return records
+
+
+def target_generation_records(records, ordered_keys, candidate):
+    target = candidate["target"]
+    if candidate["phase"] != "s3":
+        return {}
+    if candidate["target_type"] == "file":
+        return {target: records[target]} if target in records else {}
+    selected = {}
+    for position in range(bisect_left(ordered_keys, target), len(ordered_keys)):
+        name = ordered_keys[position]
+        if not name.startswith(target):
+            break
+        selected[name] = records[name]
+    return selected
+
+
 class CandidateValidator:
-    def __init__(self, config: dict, online: StorageReader, archive: StorageReader, as_of: datetime):
+    def __init__(self, config: dict, online: StorageReader, archive: StorageReader, as_of: datetime,
+                 receipts=(), unresolved_keys=()):
         self.atomic = config["backup"]["atomic_directories"]
         self.allowed = tuple(path.removeprefix("s3://") for path in config["backup"]["include_paths"])
         self.ages = {"s3": int(config["deletion"]["s3_expire_days"]), "glacier": int(config["deletion"]["cold_storage_expire_days"])}
@@ -238,6 +363,45 @@ class CandidateValidator:
         self.archive = archive
         self.as_of = as_of
         self.marker = lru_cache(maxsize=32768)(self._marker)
+        self.receipts = {}
+        self.unresolved_keys = frozenset(unresolved_keys)
+        by_generation = {}
+        for record in receipts:
+            content = (record.archive_key, record.full_sha256, record.checksum_sha256, record.checksum_type)
+            prior = by_generation.setdefault(record.generation, content)
+            if prior != content:
+                raise ValidationError("conflicting committed archive receipts for one source generation")
+            self.receipts.setdefault(record.generation.source_key, set()).add(record)
+
+    def verify_glacier_copy(self, name, info, noticed):
+        if name in self.unresolved_keys:
+            raise ValidationError(f"latest backup verification reports unresolved coverage for {name}")
+        if noticed is None:
+            if name in self.receipts:
+                raise ValidationError(f"completed notice does not identify the archived source generation for {name}")
+            archived = self.archive.head(ARCHIVE_BUCKET, name)
+            if archived is None:
+                raise ValidationError(f"required Glacier copy is missing for {name}")
+            if (archived.get("StorageClass") not in ARCHIVE_CLASSES or archived["ContentLength"] != info.size
+                    or utc_datetime(archived["LastModified"]) < info.modified):
+                raise ValidationError(f"required Glacier copy has unexpected size, tier or age for {name}")
+            return
+        if noticed not in self.receipts.get(name, ()):
+            raise ValidationError(f"notice recovery mapping has no matching committed receipt for {name}")
+        bucket, _, key = name.partition("/")
+        original = self.online.head(bucket, key)
+        generation = noticed.generation
+        if (original is None or Generation.observed(name, original) != generation
+                or generation.size != info.size):
+            raise ValidationError(f"live source generation differs from the noticed copy for {name}")
+        archived = self.archive.head(ARCHIVE_BUCKET, noticed.archive_key, checksum=True)
+        if archived is None or archived.get("StorageClass") not in ARCHIVE_CLASSES:
+            raise ValidationError(f"required generation copy is missing or has the wrong tier for {name}")
+        verify_archive(archived, info.size, noticed.checksum_sha256, noticed.checksum_type, generation.identity)
+        current = self.online.head(bucket, key)
+        if current is None or Generation.observed(name, current) != generation:
+            raise ValidationError(f"source generation changed while checking the archive for {name}")
+
 
     def _marker(self, bucket: str, key: str) -> Member | None:
         response = self.online.head(bucket, key)
@@ -248,14 +412,15 @@ class CandidateValidator:
             raise ValidationError(f"nonzero lifecycle control object {found.key}")
         return found
 
-    def validate(self, candidate: dict, report_run_id: str) -> tuple[str, list[dict]]:
+    def validate(self, candidate: dict, report_run_id: str, generation_records=None) -> tuple[str, list[dict]]:
         phase, target, kind = (candidate[key] for key in ("phase", "target", "target_type"))
         eligible = utc_datetime(candidate["policy_eligible_at"])
         effective = utc_datetime(candidate["effective_last_modified"])
         scope = atomic_group_for_key(target, self.atomic)
         if (
             phase not in self.ages or normalize_bucket_object_key(target) != target
-            or not target.startswith(self.allowed) or is_lifecycle_control_key(target) or UNSAFE_KEY.search(target)
+            or not target.startswith(self.allowed) or target.startswith(ARCHIVE_GENERATION_CATALOG_KEY_PREFIX)
+            or is_lifecycle_control_key(target) or UNSAFE_KEY.search(target)
             or (kind == "atomic_dataset" and (not target.endswith("/") or scope != target))
             or (kind == "file" and (target.endswith("/") or scope is not None))
             or kind not in {"atomic_dataset", "file"}
@@ -309,15 +474,7 @@ class CandidateValidator:
         operations = []
         for name, info in sorted(members.items()):
             if phase == "s3":
-                archived = self.archive.head(ARCHIVE_BUCKET, name)
-                if archived is None:
-                    raise ValidationError(f"required Glacier copy is missing for {name}")
-                if (
-                    archived.get("StorageClass") not in ARCHIVE_CLASSES
-                    or archived["ContentLength"] != info.size
-                    or utc_datetime(archived["LastModified"]) < info.modified
-                ):
-                    raise ValidationError(f"required Glacier copy has unexpected size, tier or age for {name}")
+                self.verify_glacier_copy(name, info, (generation_records or {}).get(name))
             operations.append({
                 "operation": f"would_delete_{phase}",
                 "bucket": bucket if phase == "s3" else ARCHIVE_BUCKET,
@@ -336,13 +493,13 @@ def failed_read(error: Exception) -> str:
     return str(error)
 
 
-READ_FAILURES = (BotoCoreError, ClientError, csv.Error, KeyError, TypeError, ValueError)
+READ_FAILURES = (BotoCoreError, ClientError, csv.Error, EOFError, KeyError, TypeError, ValueError)
 PREVIEW_FAILURES = (*READ_FAILURES, OSError, yaml.YAMLError)
 
 
 def preview(
     config_path: Path, nrp_endpoint: str, *, s3_mode: str = "dry_run", glacier_mode: str = "dry_run",
-    as_of: datetime | None = None, make_readers=build_readers,
+    as_of: datetime | None = None, make_readers=build_readers, catalog_bucket: str | None = None,
 ) -> tuple[dict, list[dict]]:
     report = {"schema_version": 1, "status": "blocked", "deletion_enabled": False, "errors": []}
     try:
@@ -361,26 +518,34 @@ def preview(
         if not publications:
             raise ValidationError("no completed prior monthly retention report in S3")
         selected = {}
+        coverage_cache = {}
         for publication in publications:
-            candidates, proof = load_candidates(online, publication)
+            candidates, proof, backup_state = load_candidates(online, publication)
             report["prior_reports"].append(proof)
             if publication.published_at.astimezone(PACIFIC).date() > cutoff_date:
                 continue
+            noticed = noticed_generations(online, backup_state, coverage_cache) if catalog_bucket else {}
+            noticed_keys = sorted(noticed)
             for candidate in candidates:
                 target = candidate["phase"], candidate["target"]
                 prior = selected.get(target)
-                identity = candidate["candidate_id"], candidate["membership_sha256"]
-                if prior is None or (prior[0]["candidate_id"], prior[0]["membership_sha256"]) != identity:
-                    selected[target] = candidate, publication.run_id
-        validator = CandidateValidator(config, online, archive, as_of)
+                generations = target_generation_records(noticed, noticed_keys, candidate)
+                identity = (candidate["candidate_id"], candidate["membership_sha256"],
+                            tuple((key, proof.generation.identity) for key, proof in generations.items()))
+                if prior is None or prior[0] != identity:
+                    selected[target] = identity, candidate, publication.run_id, generations
+        check_online_generations = catalog_bucket and any(phase == 's3' for phase, _ in selected)
+        receipts = online.generation_receipts(archive, catalog_bucket) if check_online_generations else ()
+        unresolved_keys = online.unresolved_backup_keys() if check_online_generations else ()
+        validator = CandidateValidator(config, online, archive, as_of, receipts, unresolved_keys)
     except PREVIEW_FAILURES as error:
         report["errors"].append(failed_read(error))
         return report, []
 
     def verify(pair):
-        candidate, report_run_id = pair
+        _, candidate, report_run_id, generations = pair
         try:
-            outcome, operations = validator.validate(candidate, report_run_id)
+            outcome, operations = validator.validate(candidate, report_run_id, generations)
             return outcome, operations, None
         except READ_FAILURES as error:
             return "blocked", [], f"{candidate['phase']} {candidate['target']}: {failed_read(error)}"
@@ -430,12 +595,14 @@ def write_preview(output: Path, report: dict, rows: list[dict]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--s3-mode", default="dry_run")
+    parser.add_argument("--generation-catalog-bucket")
     parser.add_argument("--glacier-mode", default="dry_run")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--nrp-endpoint", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
-    report, rows = preview(args.config, args.nrp_endpoint, s3_mode=args.s3_mode, glacier_mode=args.glacier_mode)
+    report, rows = preview(args.config, args.nrp_endpoint, s3_mode=args.s3_mode, glacier_mode=args.glacier_mode,
+                           catalog_bucket=args.generation_catalog_bucket)
     write_preview(args.output_dir, report, rows)
 
 

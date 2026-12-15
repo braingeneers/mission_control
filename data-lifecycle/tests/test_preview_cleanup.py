@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import sys
@@ -16,8 +17,13 @@ from botocore.exceptions import ClientError
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
+from archive_generation_coverage import CoverageRecord
+from archive_generations import Generation, base64_digest
 from cleanup_membership import Member, candidate_identifier, membership_sha256, utc_datetime
-from preview_cleanup import ARCHIVE_BUCKET, REPORT_PREFIX, StorageReader, maturity_cutoff, preview, write_preview
+from preview_cleanup import (
+    ARCHIVE_BUCKET, REPORT_PREFIX, CandidateValidator, StorageReader, ValidationError, maturity_cutoff, preview,
+    write_preview,
+)
 
 RUN_ID = "50476cfd-1d37-4b10-9a67-d6ea0ab4fff0"
 STAMP = datetime(2026, 1, 4, 10, tzinfo=timezone.utc)
@@ -37,8 +43,10 @@ class RecordingStorage:
     def __getattr__(self, operation):
         raise AssertionError(f"unexpected storage API call {operation}")
 
-    def head_object(self, Bucket, Key):
+    def head_object(self, Bucket, Key, ChecksumMode=None):
         self.calls.append(("head_object", Bucket, Key))
+        if ChecksumMode is not None:
+            self.calls.append(("checksum_mode", Bucket, Key, ChecksumMode))
         if (Bucket, Key) in self.errors:
             raise ClientError({"Error": {"Code": self.errors[(Bucket, Key)]}}, "HeadObject")
         if (Bucket, Key) not in self.objects:
@@ -272,6 +280,63 @@ class CleanupPreviewTest(unittest.TestCase):
         self.online.add("braingeneers", "ephys/run/deeper/NOBACKUP", 0)
         result, rows = self.walk([group])
         self.assertEqual(result["target_outcomes"], {"excluded_by_nobackup": 1})
+
+    def test_managed_notice_verifies_the_exact_current_immutable_copy(self):
+        candidate = self.add_standard()
+        name = candidate["target"]
+        local_key = ("braingeneers", "personal/files.bin")
+        self.online.objects[local_key]["ETag"] = '"current-2"'
+        generation = Generation.observed(name, self.online.objects[local_key])
+        digest = hashlib.sha256(b"12345678").digest()
+        checksum = base64_digest(digest)
+        proof = CoverageRecord(RUN_ID, "a" * 64, generation, generation.archive_key, digest.hex(),
+                               checksum, "FULL_OBJECT")
+        # The canonical object is stale, but the verified separate copy is current.
+        self.archive.objects[ARCHIVE_BUCKET, name]["ContentLength"] = 6
+        self.archive.add(ARCHIVE_BUCKET, generation.archive_key, 8, StorageClass="DEEP_ARCHIVE",
+                         ChecksumSHA256=checksum, ChecksumType="FULL_OBJECT",
+                         Metadata={"source-generation": generation.identity})
+        owned = CandidateValidator(CONFIG, StorageReader(self.online), StorageReader(self.archive),
+                                   utc_datetime(AS_OF), [proof])
+        outcome, operations = owned.validate(candidate, RUN_ID, {name: proof})
+        self.assertEqual(outcome, "verified")
+        self.assertEqual([row["key"] for row in operations], ["personal/files.bin"])
+        self.assertIn(("checksum_mode", ARCHIVE_BUCKET, generation.archive_key, "ENABLED"), self.archive.calls)
+        with self.assertRaisesRegex(ValidationError, "notice does not identify"):
+            owned.validate(candidate, RUN_ID)
+        # A same-size overwrite within the timestamp's granularity cannot inherit the notice.
+        self.online.objects[local_key]["ETag"] = '"replacement-2"'
+        with self.assertRaisesRegex(ValidationError, "differs from the noticed copy"):
+            owned.validate(candidate, RUN_ID, {name: proof})
+
+    def test_notice_mapping_cannot_bypass_missing_or_corrupt_current_proof(self):
+        candidate = self.add_standard()
+        name = candidate["target"]
+        local_key = ("braingeneers", "personal/files.bin")
+        self.online.objects[local_key]["ETag"] = '"current"'
+        generation = Generation.observed(name, self.online.objects[local_key])
+        digest = hashlib.sha256(b"12345678").digest()
+        proof = CoverageRecord(RUN_ID, "a" * 64, generation, generation.archive_key, digest.hex(),
+                               base64_digest(digest), "FULL_OBJECT")
+        validator = CandidateValidator(CONFIG, StorageReader(self.online), StorageReader(self.archive),
+                                       utc_datetime(AS_OF))
+        with self.assertRaisesRegex(ValidationError, "no matching committed receipt"):
+            validator.validate(candidate, RUN_ID, {name: proof})
+        validator = CandidateValidator(CONFIG, StorageReader(self.online), StorageReader(self.archive),
+                                       utc_datetime(AS_OF), [proof])
+        self.archive.add(ARCHIVE_BUCKET, generation.archive_key, 8, StorageClass="DEEP_ARCHIVE",
+                         ChecksumSHA256="wrong", ChecksumType="FULL_OBJECT",
+                         Metadata={"source-generation": generation.identity})
+        with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+            validator.validate(candidate, RUN_ID, {name: proof})
+
+    def test_latest_backup_issue_blocks_candidate_even_if_canonical_size_matches(self):
+        good = self.add_standard()
+        validator = CandidateValidator(CONFIG, StorageReader(self.online), StorageReader(self.archive),
+                                       utc_datetime(AS_OF), unresolved_keys=[good["target"]])
+        with self.assertRaisesRegex(ValidationError, "latest backup verification reports unresolved coverage"):
+            validator.validate(good, RUN_ID)
+        self.assertEqual(self.archive.calls, [])
 
     def test_glacier_only_requires_fresh_online_absence(self):
         key = "braingeneers/personal/archive.bin"
