@@ -55,7 +55,9 @@ is complete.
 
 Each report bundle contains interactive HTML, printable PDF, machine-readable
 CSV and JSON, and a bounded Slack announcement for data owners. The
-announcement explains why owners and users are being asked to review their data,
+PDF starts with the retention ages from its run configuration, links to the
+policy documentation, and starts the compact candidate listing on page one.
+The Slack announcement explains why owners and users are being asked to review their data,
 links to the report PDF and complete candidate CSV near the top, and groups
 candidates by the earliest date cleanup could begin in UTC. It explains how to keep a dataset online
 in Data Explorer and how to request restoration from Glacier after the online

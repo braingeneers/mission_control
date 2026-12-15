@@ -18,7 +18,9 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
-from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
+from matplotlib.font_manager import FontProperties  # noqa: E402
+from matplotlib.patches import Rectangle  # noqa: E402
+from matplotlib.textpath import TextToPath  # noqa: E402
 
 from cleanup_membership import Member, candidate_identifier, membership_sha256
 from generate_puts_deletes import (
@@ -48,7 +50,17 @@ SOURCE_IDS = {
 }
 MAX_SLACK_TEXT_CHARS = 3_500
 MAX_PDF_CANDIDATES = 240
-PDF_ROWS_PER_PAGE = 18
+PDF_PAGE_SIZE = (11, 8.5)
+PDF_TABLE_LEFT = 0.06
+PDF_TABLE_WIDTH = 0.88
+PDF_TABLE_BOTTOM = 0.09
+PDF_FIRST_TABLE_TOP = 0.53
+PDF_TABLE_TOP = 0.90
+PDF_ROW_HEIGHT = 0.021
+PDF_COLUMNS = (0.16, 0.12, 0.62, 0.10)
+PDF_CELL_PADDING = 0.04
+PDF_LIST_FONT_SIZE = 8.6
+POLICY_URL = "https://github.com/braingeneers/mission_control/tree/main/data-lifecycle#retention-controls"
 PDF_NAVY = "#123047"
 PDF_TEAL = "#168C8C"
 PDF_ORANGE = "#E08A32"
@@ -324,175 +336,172 @@ def _pdf_footer(figure, page_number: int, page_count: int) -> None:
     )
 
 
+def _pdf_table_capacity(top: float) -> int:
+    return int((top - PDF_TABLE_BOTTOM) / PDF_ROW_HEIGHT) - 1  # Reserve the header row.
+
+
+def _pdf_candidate_table(figure, top, candidates, names) -> None:
+    # Fit paths to the printed column, including names with many wide characters.
+    font = FontProperties(size=PDF_LIST_FONT_SIZE)
+    measure = TextToPath()
+    width_points = PDF_PAGE_SIZE[0] * 72 * PDF_TABLE_WIDTH * PDF_COLUMNS[2]
+    name_width = width_points * (1 - 2 * PDF_CELL_PADDING)
+
+    rows = []
+    for item, name in zip(candidates, names):
+        name = name.replace("\r", r"\r").replace("\n", r"\n").replace("\t", r"\t")
+        limit = 74
+        shortened = _shorten_middle(name, limit)
+        while measure.get_text_width_height_descent(shortened, font, ismath=False)[0] > name_width:
+            limit -= 2
+            shortened = _shorten_middle(name, limit)
+        rows.append([
+            _display_date(item["policy_eligible_at"]),
+            _candidate_source(item),
+            shortened,
+            f"{int(item['object_count']):,}",
+        ])
+
+    height = (len(rows) + 1) * PDF_ROW_HEIGHT
+    axis = figure.add_axes([PDF_TABLE_LEFT, top - height, PDF_TABLE_WIDTH, height])
+    axis.axis("off")
+    table = axis.table(
+        cellText=rows,
+        colLabels=["Cleanup from (UTC)", "Storage", "Dataset or file", "Objects"],
+        colWidths=PDF_COLUMNS,
+        cellLoc="left",
+        colLoc="left",
+        bbox=[0, 0, 1, 1],
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(PDF_LIST_FONT_SIZE)
+    for (row_index, column_index), cell in table.get_celld().items():
+        cell.set_edgecolor(PDF_RULE)
+        cell.set_linewidth(0.5)
+        cell.PAD = PDF_CELL_PADDING
+        cell_text = cell.get_text()
+        cell_text.set_parse_math(False)
+        if row_index == 0:
+            cell.set_facecolor(PDF_NAVY)
+            cell_text.set_color("white")
+            cell_text.set_weight("bold")
+        else:
+            cell.set_facecolor("white" if row_index % 2 else PDF_PALE)
+            cell_text.set_color(PDF_INK)
+        if column_index == 3:
+            cell_text.set_ha("right")
+
+
 def render_pdf(
     path: Path,
     generated_at: datetime,
     candidates: list[dict[str, object]],
     cost_rows: list[dict[str, object]],
+    *,
+    s3_expire_days: int,
+    cold_storage_expire_days: int,
+    notification_days: int,
+    notice_window: tuple[pd.Timestamp, pd.Timestamp] | None,
 ) -> None:
     displayed_candidates = candidates[:MAX_PDF_CANDIDATES]
-    candidate_page_count = max(
-        0,
-        (len(displayed_candidates) + PDF_ROWS_PER_PAGE - 1) // PDF_ROWS_PER_PAGE,
-    )
-    page_count = 1 + candidate_page_count + (1 if cost_rows else 0)
+    first_page_capacity = _pdf_table_capacity(PDF_FIRST_TABLE_TOP)
+    continuation_capacity = _pdf_table_capacity(PDF_TABLE_TOP)
+    offsets = [0, *range(first_page_capacity, len(displayed_candidates), continuation_capacity)]
+    page_count = len(offsets) + bool(cost_rows)
     phase_counts = Counter(str(item.get("phase")) for item in candidates)
     dataset_count = sum(item.get("target_type") == "atomic_dataset" for item in candidates)
     file_count = len(candidates) - dataset_count
     object_count = sum(int(item.get("object_count") or 0) for item in candidates)
     compact_names = compact_candidate_names(displayed_candidates)
 
+    if notice_window is None:
+        window_label = f"This report covers the next {notification_days:,} days."
+    else:
+        start, end = notice_window
+        last_date = end - pd.Timedelta(days=1)
+        window_label = f"This report covers {_display_date(start)} through {_display_date(last_date)} (UTC)."
+
     with PdfPages(path) as pdf:
-        figure = plt.figure(figsize=(11, 8.5), facecolor="white")
-        figure.add_artist(
-            Rectangle((0, 0.825), 1, 0.175, transform=figure.transFigure, color=PDF_NAVY, linewidth=0)
-        )
-        figure.text(0.06, 0.925, "DATA LIFECYCLE", fontsize=9, weight="bold", color="#9FD6D5")
-        figure.text(0.06, 0.865, "Data retention policy report", fontsize=24, weight="bold", color="white")
-        figure.text(
-            0.94,
-            0.873,
-            generated_at.strftime("Generated %Y-%m-%d\n%H:%M UTC"),
-            fontsize=9,
-            color="#D8E8EF",
-            ha="right",
-            linespacing=1.4,
-        )
+        for page_index, offset in enumerate(offsets, start=1):
+            figure = plt.figure(figsize=PDF_PAGE_SIZE, facecolor="white")
+            first_page = page_index == 1
+            table_top = PDF_FIRST_TABLE_TOP if first_page else PDF_TABLE_TOP
+            stop = min(offset + _pdf_table_capacity(table_top), len(displayed_candidates))
+            listing_y = table_top + 0.038
 
-        card_values = [len(candidates), dataset_count, file_count, object_count]
-        card_labels = ["Affected items", "Datasets", "Individual files", "Underlying objects"]
-        card_colors = [PDF_TEAL, PDF_NAVY, PDF_NAVY, PDF_ORANGE]
-        for index, (value, label, accent) in enumerate(zip(card_values, card_labels, card_colors)):
-            x = 0.06 + index * 0.225
-            figure.add_artist(
-                FancyBboxPatch(
-                    (x, 0.62),
-                    0.195,
-                    0.135,
-                    boxstyle="round,pad=0.008,rounding_size=0.012",
-                    transform=figure.transFigure,
-                    facecolor="white",
-                    edgecolor=PDF_RULE,
-                    linewidth=1.1,
+            if first_page:
+                figure.add_artist(
+                    Rectangle((0, 0.875), 1, 0.125, transform=figure.transFigure, color=PDF_NAVY, linewidth=0)
                 )
-            )
-            figure.add_artist(
-                Rectangle((x, 0.62), 0.008, 0.135, transform=figure.transFigure, color=accent, linewidth=0)
-            )
-            figure.text(x + 0.025, 0.692, f"{value:,}", fontsize=21, weight="bold", color=PDF_INK)
-            figure.text(x + 0.025, 0.648, label.upper(), fontsize=8.5, weight="bold", color=PDF_MUTED)
-
-        figure.text(0.06, 0.535, "SCHEDULE", fontsize=9, weight="bold", color=PDF_TEAL)
-        if candidates:
-            first_date = _display_date(candidates[0]["policy_eligible_at"])
-            last_date = _display_date(candidates[-1]["policy_eligible_at"])
-            date_window = first_date if first_date == last_date else f"{first_date} to {last_date}"
-            figure.text(0.06, 0.49, date_window, fontsize=17, weight="bold", color=PDF_INK)
-            figure.text(
-                0.06,
-                0.447,
-                f"{phase_counts.get('s3', 0):,} Ceph/S3 item(s)  |  "
-                f"{phase_counts.get('glacier', 0):,} Glacier-only item(s)",
-                fontsize=10.5,
-                color=PDF_MUTED,
-            )
-        else:
-            figure.text(0.06, 0.49, "No deletions scheduled", fontsize=17, weight="bold", color=PDF_INK)
-            figure.text(0.06, 0.447, "No datasets or files fall within this reporting window.", fontsize=10.5, color=PDF_MUTED)
-
-        figure.add_artist(
-            FancyBboxPatch(
-                (0.06, 0.18),
-                0.88,
-                0.185,
-                boxstyle="round,pad=0.012,rounding_size=0.012",
-                transform=figure.transFigure,
-                facecolor=PDF_PALE,
-                edgecolor="none",
-            )
-        )
-        figure.text(0.085, 0.315, "ABOUT THIS REPORT", fontsize=9, weight="bold", color=PDF_TEAL)
-        figure.text(
-            0.085,
-            0.267,
-            "- Atomic datasets are listed once, with their underlying object count.\n"
-            "- Individual files are listed separately when they are outside a configured atomic dataset.\n"
-            "- The CSV and JSON artifacts retain complete paths, evidence, and stable identifiers.",
-            fontsize=10,
-            color=PDF_INK,
-            linespacing=1.65,
-            va="top",
-        )
-        _pdf_footer(figure, 1, page_count)
-        pdf.savefig(figure)
-        plt.close(figure)
-
-        for page_index, offset in enumerate(range(0, len(displayed_candidates), PDF_ROWS_PER_PAGE), start=2):
-            page_rows = displayed_candidates[offset : offset + PDF_ROWS_PER_PAGE]
-            page_names = compact_names[offset : offset + PDF_ROWS_PER_PAGE]
-            figure, axis = plt.subplots(figsize=(11, 8.5), facecolor="white")
-            axis.axis("off")
-            figure.text(0.06, 0.925, "SCHEDULED DELETIONS", fontsize=9, weight="bold", color=PDF_TEAL)
-            figure.text(
-                0.06,
-                0.875,
-                f"Items {offset + 1:,}-{offset + len(page_rows):,} of {len(candidates):,}",
-                fontsize=19,
-                weight="bold",
-                color=PDF_INK,
-            )
-            figure.text(0.06, 0.835, "Compact names are shown here; complete paths remain in the HTML, CSV, and JSON artifacts.", fontsize=9.5, color=PDF_MUTED)
-            table_rows = [
-                [
-                    _display_date(item["policy_eligible_at"]),
-                    _candidate_source(item),
-                    _shorten_middle(name, 74),
-                    f"{int(item['object_count']):,}",
-                ]
-                for item, name in zip(page_rows, page_names)
-            ]
-            table_height = 0.68 * (len(page_rows) + 1) / (PDF_ROWS_PER_PAGE + 1)
-            table = axis.table(
-                cellText=table_rows,
-                colLabels=["Delete on", "Source", "Dataset or file", "Objects"],
-                colWidths=[0.17, 0.13, 0.59, 0.11],
-                cellLoc="left",
-                colLoc="left",
-                loc="center",
-                bbox=[0.055, 0.80 - table_height, 0.89, table_height],
-            )
-            table.auto_set_font_size(False)
-            table.set_fontsize(8.6)
-            for (row_index, column_index), cell in table.get_celld().items():
-                cell.set_edgecolor(PDF_RULE)
-                cell.set_linewidth(0.7)
-                cell.PAD = 0.045
-                if row_index == 0:
-                    cell.set_facecolor(PDF_NAVY)
-                    cell.get_text().set_color("white")
-                    cell.get_text().set_weight("bold")
-                    cell.set_height(0.052)
-                else:
-                    cell.set_facecolor("white" if row_index % 2 else PDF_PALE)
-                    cell.get_text().set_color(PDF_INK)
-                    cell.set_height(0.047)
-                if column_index == 3:
-                    cell.get_text().set_ha("right")
-            if len(candidates) > len(displayed_candidates) and offset + len(page_rows) == len(displayed_candidates):
+                figure.text(0.06, 0.924, "Data retention policy report", fontsize=24, weight="bold", color="white")
                 figure.text(
-                    0.06,
-                    0.085,
-                    f"Showing the first {len(displayed_candidates):,} candidates; CSV and JSON contain all {len(candidates):,}.",
-                    fontsize=8.5,
-                    color=PDF_MUTED,
+                    0.94, 0.924, generated_at.astimezone(timezone.utc).strftime("Generated %Y-%m-%d  %H:%M UTC"),
+                    fontsize=9, color="#D8E8EF", ha="right",
+                )
+                figure.text(
+                    0.06, 0.828,
+                    f"{len(candidates):,} affected items  |  {dataset_count:,} datasets  |  "
+                    f"{file_count:,} standalone files  |  {object_count:,} underlying objects",
+                    fontsize=12, weight="bold", color=PDF_INK,
+                )
+                figure.text(
+                    0.06, 0.800,
+                    f"{phase_counts['s3']:,} online S3 items  |  {phase_counts['glacier']:,} Glacier-only items",
+                    fontsize=9.5, color=PDF_MUTED,
+                )
+                figure.text(0.06, 0.753, "RETENTION POLICY", fontsize=9, weight="bold", color=PDF_TEAL)
+                figure.text(
+                    0.94, 0.753, "Policy documentation", fontsize=9, color=PDF_TEAL, ha="right", url=POLICY_URL,
+                )
+                figure.text(
+                    0.06, 0.725,
+                    f"Online S3 (Ceph) can be cleaned up after {s3_expire_days:,} days without activity and with a confirmed Glacier backup.",
+                    fontsize=10, color=PDF_INK,
+                )
+                figure.text(
+                    0.06, 0.698,
+                    f"Glacier-only copies become eligible {cold_storage_expire_days:,} days after the archive copy's last update.",
+                    fontsize=10, color=PDF_INK,
+                )
+                figure.text(
+                    0.06, 0.671,
+                    "Grouped datasets use their latest activity. In Data Explorer, Keep data longer renews online retention from today.",
+                    fontsize=10, color=PDF_INK,
+                )
+                figure.text(
+                    0.06, 0.644, "Cleanup also requires prior notice and checks against current storage.",
+                    fontsize=10, color=PDF_INK,
+                )
+                figure.text(0.06, 0.607, window_label, fontsize=9.5, color=PDF_MUTED)
+
+            if stop > offset:
+                figure.text(
+                    0.06, listing_y, f"Cleanup candidates {offset + 1:,}-{stop:,} of {len(candidates):,}",
+                    fontsize=13, weight="bold", color=PDF_INK,
+                )
+                if first_page:
+                    figure.text(
+                        0.94, listing_y, "Exact times and full paths are in the CSV and JSON.",
+                        fontsize=9, color=PDF_MUTED, ha="right",
+                    )
+                _pdf_candidate_table(figure, table_top, displayed_candidates[offset:stop], compact_names[offset:stop])
+            else:
+                figure.text(0.06, listing_y, "No cleanup candidates in this window", fontsize=13, weight="bold", color=PDF_INK)
+
+            if len(candidates) > len(displayed_candidates) and stop == len(displayed_candidates):
+                table_bottom = table_top - (stop - offset + 1) * PDF_ROW_HEIGHT
+                figure.text(
+                    0.06, table_bottom - 0.023,
+                    f"Showing the first {stop:,} candidates. The CSV and JSON contain all {len(candidates):,}.",
+                    fontsize=8.5, color=PDF_MUTED,
                 )
             _pdf_footer(figure, page_index, page_count)
             pdf.savefig(figure)
             plt.close(figure)
 
         if cost_rows:
-            appendix_page = 2 + candidate_page_count
-            figure = plt.figure(figsize=(11, 8.5), facecolor="white")
+            appendix_page = page_count
+            figure = plt.figure(figsize=PDF_PAGE_SIZE, facecolor="white")
             figure.text(0.06, 0.925, "COST APPENDIX", fontsize=9, weight="bold", color=PDF_TEAL)
             figure.text(0.06, 0.875, "Glacier retention and estimated storage cost", fontsize=19, weight="bold", color=PDF_INK)
             figure.text(0.06, 0.835, "Storage-only estimates based on the inventory snapshot and Deep Archive storage assumptions.", fontsize=9.5, color=PDF_MUTED)
@@ -724,14 +733,17 @@ def main(args: argparse.Namespace) -> None:
         authoritative_markers=local,
     )
     deletion = config.get("deletion") or {}
+    s3_expire_days = int(deletion["s3_expire_days"])
+    cold_storage_expire_days = int(deletion["cold_storage_expire_days"])
+    notification_days = int(deletion["notification_days"])
     months = deletion.get("notification_months")
     notice_window = monthly_notice_window(generated_at, int(months)) if months is not None else None
     cleanup = build_cleanup_window_entries(
         local,
         glacier,
-        s3_expire_days=int(deletion["s3_expire_days"]),
-        cold_storage_expire_days=int(deletion["cold_storage_expire_days"]),
-        notification_days=int(deletion["notification_days"]),
+        s3_expire_days=s3_expire_days,
+        cold_storage_expire_days=cold_storage_expire_days,
+        notification_days=notification_days,
         atomic_directories=(config.get("backup") or {}).get("atomic_directories") or [],
         now_utc=generated_at,
         notice_window=notice_window,
@@ -743,7 +755,7 @@ def main(args: argparse.Namespace) -> None:
         Path(args.glacier_inventory),
         output / "glacier-retention-cost.csv",
         generated_at,
-        int(deletion["cold_storage_expire_days"]),
+        cold_storage_expire_days,
     )
     write_candidates_csv(output / "cleanup-candidates.csv", candidates)
     report = {
@@ -758,7 +770,13 @@ def main(args: argparse.Namespace) -> None:
     }
     (output / "cleanup-report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     render_html(output / "cleanup-report.html", args.run_id, generated_at, candidates, cost_rows)
-    render_pdf(output / "cleanup-report.pdf", generated_at, candidates, cost_rows)
+    render_pdf(
+        output / "cleanup-report.pdf", generated_at, candidates, cost_rows,
+        s3_expire_days=s3_expire_days,
+        cold_storage_expire_days=cold_storage_expire_days,
+        notification_days=notification_days,
+        notice_window=notice_window,
+    )
 
     report_url = args.report_url or f"{args.report_uri.rstrip('/')}/cleanup-report.pdf"
     render_slack_summary(

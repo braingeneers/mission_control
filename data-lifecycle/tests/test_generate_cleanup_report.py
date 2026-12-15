@@ -8,8 +8,10 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pandas as pd
 from unittest.mock import patch
+
+import pandas as pd
+from matplotlib.backends.backend_pdf import PdfPages
 
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -23,6 +25,7 @@ from generate_cleanup_report import (  # noqa: E402
     main,
     monthly_notice_window,
     parse_args,
+    render_pdf,
     render_slack_summary,
 )
 
@@ -128,8 +131,19 @@ deletion:
                 "2026-01-01T00:00:00Z",
             ]
 
-            with patch.object(sys, "argv", argv):
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(PdfPages, "savefig", autospec=True, side_effect=PdfPages.savefig) as save_page,
+            ):
                 main(parse_args())
+
+            self.assertEqual(save_page.call_count, 2)  # First listing page and cost appendix.
+            first_page = save_page.call_args_list[0].args[1]
+            first_page_text = "\n".join(text.get_text() for text in first_page.texts)
+            self.assertIn("30 days without activity", first_page_text)
+            self.assertIn("Glacier-only copies become eligible 365 days", first_page_text)
+            self.assertIn("This report covers the next 90 days.", first_page_text)
+            self.assertIn("Cleanup candidates 1-3 of 3", first_page_text)
 
             report = json.loads((output_dir / "cleanup-report.json").read_text(encoding="utf-8"))
             self.assertFalse(report["deletion_enabled"])
@@ -187,6 +201,47 @@ deletion:
             self.assertIn("Scheduled deletions", html_report)
             self.assertNotIn("Automatic deletion", html_report)
             self.assertGreater((output_dir / "cleanup-report.pdf").stat().st_size, 0)
+
+    def test_pdf_paginates_all_displayed_candidates_in_order(self):
+        candidates = [
+            {
+                "phase": "s3",
+                "target_type": "file",
+                "target": f"bucket/recording-{index:03}.h5",
+                "object_count": 1,
+                "policy_eligible_at": "2027-02-15T00:00:00+00:00",
+            }
+            for index in range(61)
+        ]
+        generated_at = datetime(2026, 12, 15, tzinfo=timezone.utc)
+        with (
+            patch("generate_cleanup_report.PdfPages") as pdf_pages,
+            patch("generate_cleanup_report.MAX_PDF_CANDIDATES", 60),
+        ):
+            render_pdf(
+                Path("unused.pdf"), generated_at, candidates, [],
+                s3_expire_days=2531,
+                cold_storage_expire_days=3650,
+                notification_days=90,
+                notice_window=monthly_notice_window(generated_at, 2),
+            )
+
+        pages = [call.args[0] for call in pdf_pages.return_value.__enter__.return_value.savefig.call_args_list]
+        self.assertEqual(len(pages), 3)
+        rendered_names = []
+        for index, page in enumerate(pages, start=1):
+            self.assertIn(f"Page {index} of 3", [text.get_text() for text in page.texts])
+            table = page.axes[0].tables[0].get_celld()
+            row_count = len(table) // 4 - 1  # Each row has four cells, including the header.
+            rendered_names.extend(table[row, 2].get_text().get_text() for row in range(1, row_count + 1))
+            if index == 2:
+                self.assertGreaterEqual(row_count, 36)
+
+        self.assertEqual(rendered_names, [f"recording-{index:03}.h5" for index in range(60)])
+        first_page_text = "\n".join(text.get_text() for text in pages[0].texts)
+        self.assertIn("Dec 16, 2026 through Feb 15, 2027 (UTC)", first_page_text)
+        last_page_text = "\n".join(text.get_text() for text in pages[-1].texts)
+        self.assertIn("Showing the first 60 candidates. The CSV and JSON contain all 61.", last_page_text)
 
     def test_slack_summary_handles_an_empty_report(self):
         with tempfile.TemporaryDirectory() as temp_dir:
