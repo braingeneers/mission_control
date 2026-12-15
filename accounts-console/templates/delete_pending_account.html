@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+{% block title %}Delete pending account{% endblock %}
+{% block content %}
+<div class="heading">
+  <div>
+    <h1>Delete pending account</h1>
+    <p>Delete the saved sign-in for <strong>{{ account.email }}</strong>? This cannot be undone.</p>
+    <p>Revoke any open invitation from the Invitations tab if you also want to cancel it.</p>
+  </div>
+</div>
+<form class="invite" method="post" action="{{ url_for('delete_pending_account', subject=account.id) }}">
+  <input type="hidden" name="email" value="{{ account.email }}">
+  <button class="danger" type="submit">Delete pending account</button>
+  <a class="button" href="{{ url_for('directory', tab='pending') }}">Cancel</a>
+</form>
+{% endblock %}

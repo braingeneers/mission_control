@@ -8,6 +8,7 @@
   {% if g.approver %}<a class="button" href="{{ url_for('activity') }}">Access history</a>{% endif %}
 </div>
 {% if changed %}<p class="notice" role="status">Access saved.</p>{% endif %}
+{% if deleted %}<p class="notice" role="status">Pending account deleted.</p>{% endif %}
 {% if invited %}<p class="notice" role="status">Invitation email queued.</p>{% endif %}
 {% if show_invites %}
 <form class="invite" method="post" action="{{ url_for('invitation.send') }}">
@@ -71,6 +72,9 @@
               {% if user.admitted %}<button class="danger" name="action" value="revoke">Remove access</button>
               {% else %}<button class="primary" name="action" value="grant">Approve access</button>{% endif %}
               </form>
+            {% endif %}
+            {% if not user.admitted and not user.previously_approved and not user.roles and user.email %}
+              <a class="button danger" href="{{ url_for('delete_pending_account', subject=user.id) }}">Delete pending account</a>
             {% endif %}
           </td>
           {% endif %}

@@ -130,3 +130,6 @@ class Keycloak:
     def verify_invited_email(self, user_id, email, session_id):
         self.admin("/invitation-email-proof", method="POST",
                    payload={"subject": user_id, "email": email, "session": session_id})
+
+    def delete_pending_account(self, user_id, email):
+        self.admin("/pending-account-removal", method="POST", payload={"subject": user_id, "email": email})

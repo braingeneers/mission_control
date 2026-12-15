@@ -123,7 +123,8 @@ class Invitations:
             invitation = self._pending(connection, digest)
             subject_id = subject["id"]
             if (invitation is None or not subject_id or invitation["email"] != normalized_email(subject["email"])
-                    or invitation["bound_subject"] not in (None, subject_id)):
+                    or invitation["bound_subject"] not in (None, subject_id)
+                    or self.audit.has_pending_removal(connection, subject_id)):
                 raise InvitationUnavailable()
             if invitation["bound_subject"] is None:
                 event_id = connection.execute("""

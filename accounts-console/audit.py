@@ -3,6 +3,16 @@ from datetime import datetime, timezone
 import sqlite3
 
 
+class AccountRemovalPending(ValueError):
+    pass
+
+
+APPROVAL_EVIDENCE = """(
+    (action IN ('grant', 'accept invitation') AND outcome != 'Rejected')
+    OR (action = 'revoke' AND outcome IN ('Applied', 'Unknown'))
+)"""
+
+
 def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -38,6 +48,10 @@ class Audit:
 
     def start(self, actor, subject, group_name, action):
         with self.connection() as connection:
+            if action == "grant":
+                connection.execute("BEGIN IMMEDIATE")
+                if self.has_pending_removal(connection, subject["id"]):
+                    raise AccountRemovalPending()
             return connection.execute("""
                 INSERT INTO membership_events (
                     started_at, actor, actor_email, subject, subject_email, group_name, action, outcome
@@ -56,3 +70,24 @@ class Audit:
             return connection.execute("""
                 SELECT * FROM membership_events ORDER BY id DESC LIMIT 50
             """).fetchall()
+
+    def has_admission_history(self, connection, subject):
+        return connection.execute(f"""
+            SELECT 1 FROM membership_events
+            WHERE subject = ? AND {APPROVAL_EVIDENCE}
+            LIMIT 1
+        """, (subject,)).fetchone() is not None
+
+    def admitted_subjects(self):
+        with self.connection() as connection:
+            return {row["subject"] for row in connection.execute(f"""
+                SELECT DISTINCT subject FROM membership_events
+                WHERE {APPROVAL_EVIDENCE}
+            """)}
+
+    def has_pending_removal(self, connection, subject):
+        return connection.execute("""
+            SELECT 1 FROM membership_events
+            WHERE subject = ? AND action = 'delete pending account' AND outcome = 'Unknown'
+            LIMIT 1
+        """, (subject,)).fetchone() is not None

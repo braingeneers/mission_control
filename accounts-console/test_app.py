@@ -40,6 +40,8 @@ class Directory:
         self.fail = None
         self.mailbox_proofs = []
         self.mailbox_failure = None
+        self.deleted = []
+        self.delete_failure = None
 
     def user(self, user_id):
         return self.records.get(user_id)
@@ -73,6 +75,15 @@ class Directory:
             raise KeycloakError(409)
         self.records[user_id]["emailVerified"] = True
 
+    def delete_pending_account(self, user_id, email):
+        if self.delete_failure:
+            raise self.delete_failure
+        if self.records[user_id]["email"] != email or self.memberships[user_id]:
+            raise KeycloakError(409)
+        self.deleted.append(user_id)
+        del self.records[user_id]
+        del self.memberships[user_id]
+
 
 class AccountsTest(unittest.TestCase):
     def setUp(self):
@@ -93,6 +104,13 @@ class AccountsTest(unittest.TestCase):
         return self.client.post(
             f"/users/{subject}/groups/{group}", base_url=ORIGIN,
             headers={"Origin": origin, "X-Forwarded-User": actor}, data={"action": action},
+        )
+
+    def delete(self, subject=UNVERIFIED, actor=ADMIN, email=None, origin=ORIGIN):
+        return self.client.post(
+            f"/users/{subject}/delete", base_url=ORIGIN,
+            headers={"Origin": origin, "X-Forwarded-User": actor},
+            data={"email": email if email is not None else self.directory.records[subject]["email"]},
         )
 
     def test_member_can_read_but_cannot_mutate(self):
@@ -145,6 +163,61 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(self.change().status_code, 403)
         self.assertEqual(self.directory.writes, [])
         self.assertEqual(self.audit.latest(), [])
+
+    def test_pending_account_deletion_confirms_exact_address_and_audits_approver(self):
+        action = f"/users/{UNVERIFIED}/delete"
+        self.assertIn(action.encode(), self.get("/?tab=pending", ADMIN).data)
+        self.assertNotIn(action.encode(), self.get("/?tab=pending", MEMBER).data)
+        self.assertEqual(self.get(action, MEMBER).status_code, 403)
+        confirmation = self.get(action, ADMIN)
+        self.assertEqual(confirmation.status_code, 200)
+        self.assertEqual(confirmation.headers["Referrer-Policy"], "strict-origin")
+        self.assertIn(b"unverified@example.org", confirmation.data)
+        self.assertEqual(self.delete(actor=MEMBER).status_code, 403)
+        self.assertEqual(self.delete(origin="null").status_code, 403)
+        self.assertEqual(self.delete(email="old@example.org").status_code, 409)
+        self.assertEqual(self.delete(subject=UNLINKED).status_code, 404)
+        self.assertEqual(self.directory.deleted, [])
+        self.assertEqual(self.audit.latest(), [])
+
+        reply = self.delete()
+        self.assertEqual((reply.status_code, reply.location), (303, "/?tab=pending&deleted=1"))
+        self.assertEqual(self.directory.deleted, [UNVERIFIED])
+        self.assertNotIn(b"unverified@example.org", self.get(reply.location, ADMIN).data)
+        [event] = self.audit.latest()
+        self.assertEqual((event["actor"], event["subject"], event["action"], event["outcome"]),
+                         (ADMIN, UNVERIFIED, "delete pending account", "Applied"))
+
+    def test_pending_account_deletion_rejects_current_and_former_members(self):
+        self.assertEqual(self.delete(subject=ADMIN).status_code, 403)
+        self.assertEqual(self.delete(subject=MEMBER).status_code, 409)
+        self.assertEqual(self.change().status_code, 303)
+        self.assertEqual(self.change(action="revoke").status_code, 303)
+        self.assertNotIn(f"/users/{GUEST}/delete".encode(), self.get("/?tab=pending", ADMIN).data)
+        self.assertEqual(self.delete(subject=GUEST).status_code, 409)
+        self.assertEqual(self.directory.deleted, [])
+
+    def test_pending_account_deletion_rejects_an_unresolved_approval(self):
+        self.audit.start(self.directory.records[ADMIN], self.directory.records[GUEST], "Lab access", "grant")
+        self.assertEqual(self.delete(subject=GUEST).status_code, 409)
+        self.assertEqual(self.directory.deleted, [])
+
+    def test_pending_account_deletion_preserves_a_prior_membership_revoked_in_accounts(self):
+        self.assertEqual(self.change(subject=MEMBER, action="revoke").status_code, 303)
+        self.assertNotIn(f"/users/{MEMBER}/delete".encode(), self.get("/?tab=pending", ADMIN).data)
+        self.assertEqual(self.delete(subject=MEMBER).status_code, 409)
+        self.assertEqual(self.directory.deleted, [])
+
+    def test_uncertain_deletion_retains_audit_and_blocks_grant_until_resolved(self):
+        self.directory.delete_failure = KeycloakError()
+        self.assertEqual(self.delete(subject=GUEST).status_code, 503)
+        self.assertEqual(self.change().status_code, 409)
+        self.assertEqual(self.directory.writes, [])
+        [event] = self.audit.latest()
+        self.assertEqual((event["action"], event["outcome"]), ("delete pending account", "Unknown"))
+        self.directory.delete_failure = None
+        self.assertEqual(self.delete(subject=GUEST).status_code, 303)
+        self.assertEqual(self.directory.deleted, [GUEST])
 
     def test_uncertain_remote_outcome_is_not_recorded_as_rejected(self):
         self.directory.fail = KeycloakError()

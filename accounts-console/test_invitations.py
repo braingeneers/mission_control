@@ -116,6 +116,18 @@ class InvitationsTest(TestCase):
         self.assertEqual(self.audit.latest(), [])
         apply.assert_not_called()
 
+    def test_invitation_cannot_bind_while_account_removal_is_unresolved(self):
+        digest = self.issue()
+        event = self.audit.start(INVITER, INVITEE, "Lab access", "delete pending account")
+        apply = Mock(return_value=True)
+        with self.assertRaises(InvitationUnavailable):
+            self.invitations.redeem(digest, INVITEE, apply)
+        apply.assert_not_called()
+        self.assertIsNone(self.invitations.lookup(digest)["bound_subject"])
+        self.audit.finish(event, "Rejected")
+        self.invitations.redeem(digest, INVITEE, apply)
+        apply.assert_called_once_with()
+
     def test_consumed_invitation_cannot_regrant_revoked_membership(self):
         digest = self.issue()
         apply = Mock(return_value=True)

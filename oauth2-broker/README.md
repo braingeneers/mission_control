@@ -61,6 +61,11 @@ Accounts invitation ledger supplies mailbox possession and approval evidence.
 See the [invitation rollout](../docs/keycloak-accounts-rollout.md#redeem-an-invitation-with-one-email)
 for deployment order and rollback.
 
+The same image provides [pending account deletion](../docs/keycloak-accounts-rollout.md#delete-a-pending-account).
+It accepts requests from the Accounts service identity and checks the
+current email, CILogon link, and stored group and role assignments before
+removing a local profile. Accounts separately protects its approval history.
+
 ## Secret Files
 
 Create a Kubernetes secret named `oauth2-broker` that provides:

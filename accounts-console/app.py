@@ -8,7 +8,7 @@ from uuid import UUID
 
 from flask import Flask, Response, abort, g, redirect, render_template, request, url_for
 
-from audit import Audit
+from audit import AccountRemovalPending, Audit
 from invitation_web import add_invitation_routes
 from keycloak import Keycloak, KeycloakError
 
@@ -102,7 +102,7 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         response.headers["X-Content-Type-Options"] = "nosniff"
         # Native form POSTs need their Origin for the CSRF check. Invitation URLs
         # retain no-referrer because they can carry an invitation or OIDC code.
-        shows_forms = (request.endpoint == "directory" or nonce) and response.status_code == 200
+        shows_forms = (request.endpoint in {"directory", "delete_pending_account"} or nonce) and response.status_code == 200
         response.headers["Referrer-Policy"] = "strict-origin" if shows_forms else "no-referrer"
         return response
 
@@ -125,6 +125,7 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
             ]
 
         active = keycloak.group_members(lab)
+        approval_history = audit.admitted_subjects() if g.approver and tab != "invitations" else set()
         role_members = {group_id: keycloak.group_members(group_id) for group_id in roles} if tab != "invitations" else {}
         users = []
         counts = {"all": 0, "members": 0, "pending": 0, "invitations": len(invite_rows)}
@@ -139,10 +140,12 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
                 name = name or user.get("email") or user["username"]
                 if query.casefold() in f'{name} {user.get("email", "")}'.casefold():
                     users.append(dict(user, name=name, admitted=admitted, verified=verified(user),
+                                      previously_approved=user_id in approval_history,
                                       roles=[group_id for group_id, members in role_members.items() if user_id in members]))
         users.sort(key=lambda user: (user["name"].casefold(), user["id"]))
         return render_template("directory.html", users=users, lab=lab, roles=roles, tab=tab, query=query,
                                counts=counts, changed=request.args.get("changed") == "1",
+                               deleted=request.args.get("deleted") == "1",
                                show_invites=show_invites, invitations=invitations,
                                invited=request.args.get("invited") == "1")
 
@@ -151,6 +154,54 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         if not g.approver:
             abort(403)
         return render_template("activity.html", events=audit.latest())
+
+    @app.route("/users/<uuid:subject>/delete", methods=("GET", "POST"))
+    def delete_pending_account(subject):
+        subject_id = str(subject)
+        submitting = request.method == "POST"
+        if (not g.approver or subject_id == g.actor["id"]
+                or (submitting and request.headers.get("Origin") != ORIGIN)):
+            abort(403)
+        target = keycloak.user(subject_id)
+        if target is None or not target.get("email") or not keycloak.is_linked(subject_id):
+            abort(404)
+
+        def conflict():
+            return render_template(
+                "error.html", title="Account cannot be deleted",
+                detail="The account changed, has access, or has an approval on record. Return to the directory to review it.",
+            ), 409
+
+        with audit.connection() as connection:
+            if audit.has_admission_history(connection, subject_id):
+                return conflict()
+        if keycloak.user_groups(subject_id):
+            return conflict()
+
+        if not submitting:
+            return render_template("delete_pending_account.html", account=target)
+        if request.form.get("email") != target["email"]:
+            return conflict()
+
+        event_id = audit.start(g.actor, target, "Lab access", "delete pending account")
+        try:
+            with audit.connection() as connection:
+                # Creation of an approval's audit event must happen before its write.
+                # Keep the lock from the last history check through Keycloak removal.
+                connection.execute("BEGIN IMMEDIATE")
+                blocked = audit.has_admission_history(connection, subject_id)
+                if not blocked:
+                    keycloak.delete_pending_account(subject_id, target["email"])
+        except KeycloakError as error:
+            if error.status is not None and 400 <= error.status < 500:
+                audit.finish(event_id, "Rejected")
+            if error.status == 409:
+                return conflict()
+            raise
+        audit.finish(event_id, "Rejected" if blocked else "Applied")
+        if blocked:
+            return conflict()
+        return redirect(url_for("directory", tab="pending", deleted=1), code=303)
 
     @app.post("/users/<uuid:subject>/groups/<uuid:group>")
     def membership(subject, group):
@@ -169,7 +220,11 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
                 or (not add and subject_id == g.actor["id"] and group_id == lab)):
             abort(409)
 
-        event_id = audit.start(g.actor, target, managed[group_id], action)
+        try:
+            event_id = audit.start(g.actor, target, managed[group_id], action)
+        except AccountRemovalPending:
+            return render_template("error.html", title="Account removal is unresolved",
+                                   detail="Reload the directory and review the pending account before granting access."), 409
         if add == (group_id in currently):
             audit.finish(event_id, "Already applied")
         else:

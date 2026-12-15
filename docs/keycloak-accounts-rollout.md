@@ -251,3 +251,25 @@ services:
       ACCOUNTS_INVITATION_MAILBOX_PROOF: "false"
 YAML
 ```
+
+## Delete a pending account
+
+In **Awaiting approval**, an approver can open **Delete pending account**,
+review the email address, and confirm. This removes the local Keycloak
+profile and its CILogon link. The person can sign in through CILogon again
+to start a fresh profile. Revoke an open invitation from **Invitations**
+if you also need to cancel it.
+
+The broker checks for current group and role assignments before deleting.
+Accounts retains its audit history and protects anyone with a recorded
+approval. Prior grants made directly in Keycloak may be absent from
+Accounts history. Review the external record before removing such a profile.
+**Remove access** continues to revoke a member's access while retaining
+their account.
+
+Deploy the broker update and wait for web realm discovery before recreating
+Accounts. If the [one-email invitation release](#redeem-an-invitation-with-one-email)
+still needs to be deployed, follow its full sequence, including the pilot
+proxy recreation. Test with a disposable pending profile. Confirm that the
+profile disappears, the deletion appears in **Access history**, and the same
+CILogon identity can begin a fresh sign-in.
