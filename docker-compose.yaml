@@ -208,7 +208,7 @@ services:
 
   accounts-console:
     profiles: [keycloak-pilot]
-    image: braingeneers/accounts-console:20261215-a6beb2fa342b@sha256:38b1c329da7d181f51e9cd46a21b40125e1ea6981c7252c59adea6ea56928343
+    image: braingeneers/accounts-console:20261215-51664b7c3d52@sha256:0a847008cafa56317b6b8a2456d8c3c91e7088e4f8c467e8b92ff788944f2e63
     restart: unless-stopped
     command:
       - gunicorn
@@ -225,6 +225,7 @@ services:
       ACCOUNTS_ADMIN_SECRET_FILE: "/secrets/accounts-console/client-secret"
       ACCOUNTS_GROUPS_FILE: "/secrets/accounts-console/groups.json"
       ACCOUNTS_INVITATION_CLIENT_ENV_FILE: "/secrets/oauth2-proxy-keycloak/oauth2.env"
+      ACCOUNTS_INVITATION_MAILBOX_PROOF: "true"
       ACCOUNTS_NOTIFICATION_EMAIL_URL: "http://notification-service:8000/v1/email"
       ACCOUNTS_TRUSTED_PROXY: "accounts-gateway"
     networks:
@@ -280,7 +281,7 @@ services:
   # Keycloak runs as the new MCP-focused OIDC broker. It is expected to broker
   # upstream login to CILogon and issue downstream tokens for MCP clients.
   oauth2-broker:
-    image: braingeneers/oauth2-broker:20261215-e7a948c10f3c@sha256:86aa45efc89ba2126ab4fe88a72aeeea6056f94dc273c3c33b4825fe0464e114
+    image: braingeneers/oauth2-broker:20261215-51664b7c3d52@sha256:e4f04fc06e105d0674e28dcca1ef281a8f7105718f218c6e6711aca8d620eb71
     container_name: oauth2-broker
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
