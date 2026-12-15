@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
 import hashlib
+from heapq import merge
 from pathlib import Path
 
 from lifecycle_constants import ARCHIVE_GENERATION_CATALOG_KEY_PREFIX
@@ -106,22 +107,27 @@ def matched_source_rows(identities, inventory):
         raise ValueError('Source identity inventory ended before the ordinary inventory')
 
 
-def write_generation_plan(path, *, baseline, baseline_sha256, current, inventory, eligible):
+def write_generation_plan(path, *, baseline, baseline_sha256, current, inventory, eligible, repair=()):
     """Plan future source versions while preserving the original legacy enrollment."""
     baseline = Path(baseline)
     path = Path(path)
     if file_sha256(baseline) != baseline_sha256:
         raise ValueError('Legacy source identity baseline SHA-256 differs from its pinned digest')
+    selected_repairs = {item.key: item for item in repair}
+    if any(not eligible(key) for key in selected_repairs):
+        raise ValueError('Reviewed repair plan contains a key outside the current allowed backup scope')
     planned = {}
     with (open_source_identities(baseline) as previous,
           open_source_identities(current, inventory=inventory) as observed,
           path.open('w', encoding='utf-8', newline='') as output):
         writer = csv.writer(output, lineterminator='\n')
         writer.writerow(GENERATION_PLAN_FIELDS)
-        for change, source in changed_source_identities(previous, observed):
-            if eligible(source.key):
-                writer.writerow((source.key, source.last_modified, source.size, source.etag, change))
-                planned[source.key] = source.size
+        changed = ((change, source) for change, source in changed_source_identities(previous, observed)
+                   if source.key not in selected_repairs and eligible(source.key))
+        reviewed = (('repair', source) for source in selected_repairs.values())
+        for change, source in merge(changed, reviewed, key=lambda item: item[1].key):
+            writer.writerow((source.key, source.last_modified, source.size, source.etag, change))
+            planned[source.key] = source.size
     return planned
 
 
@@ -141,8 +147,20 @@ def load_generation_plan(path):
             size = int(row['size'])
             observed = datetime.fromisoformat(row['last_modified'])
             if (not bucket or not object_key or key <= previous or size < 0 or observed.utcoffset() is None
-                    or not OPAQUE_ETAG.fullmatch(row['etag']) or row['change'] not in ('new', 'changed')):
+                    or not OPAQUE_ETAG.fullmatch(row['etag']) or row['change'] not in ('new', 'changed', 'repair')):
                 raise ValueError('Invalid generation plan row')
             planned[key] = (row['change'], SourceIdentity(key, row['last_modified'], size, row['etag']))
             previous = key
     return planned
+
+
+def load_reviewed_repairs(path, *, digest, max_bytes):
+    path = Path(path)
+    if path.stat().st_size > 128 * 2**20 or file_sha256(path) != digest:
+        raise ValueError('Reviewed repair plan is oversized or differs from its pinned SHA-256')
+    rows = load_generation_plan(path)
+    if not rows or any(change != 'repair' for change, _ in rows.values()):
+        raise ValueError('Reviewed repair plan must contain only exact repair identities')
+    if sum(identity.size for _, identity in rows.values()) > max_bytes:
+        raise ValueError('Reviewed repair plan exceeds its authorized source byte ceiling')
+    return tuple(identity for _, identity in rows.values())

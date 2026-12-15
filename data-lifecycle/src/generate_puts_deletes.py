@@ -24,7 +24,7 @@ from lifecycle_controls import (
     normalize_atomic_directories,
     scientific_inventory,
 )
-from source_generation_plan import file_sha256, write_generation_plan
+from source_generation_plan import file_sha256, load_reviewed_repairs, write_generation_plan
 from urllib.parse import unquote
 
 CONTROL_CHAR_PATTERN = UNSAFE_KEY
@@ -131,6 +131,9 @@ def parse_arguments():
     parser.add_argument('--generation-baseline', help='Immutable legacy source identity snapshot')
     parser.add_argument('--generation-baseline-sha256', help='Expected SHA-256 of the legacy identity snapshot')
     parser.add_argument('--generation-plan', help='Output plan for new and replaced source generations')
+    parser.add_argument('--reviewed-repair-plan', help='Separately reviewed batch of exact production repair identities')
+    parser.add_argument('--reviewed-repair-sha256', help='Expected SHA-256 of the reviewed batch')
+    parser.add_argument('--reviewed-repair-max-bytes', type=int, help='Authorized repair byte ceiling for this run')
     parser.add_argument(
         '--archive-audit-exclude', action='append', type=archive_audit_exclusion_uri, default=[],
         help='Skip a canonical S3 URI in the archive audit only. A trailing slash denotes a prefix.',
@@ -149,6 +152,11 @@ def parse_arguments():
     if any(generation_options) and (not all(generation_options) or not args.archive_audit_candidates
                                     or not args.comparison_summary_output):
         parser.error('Generation planning requires all identity, digest and plan options and the audit outputs')
+    repair_options = (args.reviewed_repair_plan, args.reviewed_repair_sha256, args.reviewed_repair_max_bytes)
+    if any(option is not None for option in repair_options) and (
+        not all(repair_options) or not args.generation_plan or args.reviewed_repair_max_bytes < 1
+    ):
+        parser.error('A reviewed repair batch requires generation planning, an exact digest and a positive byte ceiling')
     return args
 
 
@@ -895,7 +903,8 @@ def main(config: str,
          progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
          archive_audit_candidates: str = None,
          archive_audit_exclude=(),
-         source_identities=None, generation_baseline=None, generation_baseline_sha256=None, generation_plan=None):
+         source_identities=None, generation_baseline=None, generation_baseline_sha256=None, generation_plan=None,
+         reviewed_repair_plan=None, reviewed_repair_sha256=None, reviewed_repair_max_bytes=None):
     progress = Stage3ProgressReporter(progress_interval_seconds)
     progress.start()
     inventory_stats = {}
@@ -935,9 +944,14 @@ def main(config: str,
                     return False
                 return canonical not in source_key_issues
 
+            repairs = ()
+            if reviewed_repair_plan is not None:
+                repairs = load_reviewed_repairs(
+                    reviewed_repair_plan, digest=reviewed_repair_sha256, max_bytes=reviewed_repair_max_bytes,
+                )
             generation_keys = write_generation_plan(
                 generation_plan, baseline=generation_baseline, baseline_sha256=generation_baseline_sha256,
-                current=source_identities, inventory=prp_inventory, eligible=eligible_generation,
+                current=source_identities, inventory=prp_inventory, eligible=eligible_generation, repair=repairs,
             )
         if archive_audit_candidates is not None:
             progress.set_phase('select_archive_audit_candidates')
@@ -1043,6 +1057,9 @@ def main(config: str,
                 'baseline_sha256': generation_baseline_sha256,
                 'source_identities_sha256': file_sha256(Path(source_identities)),
             }
+            if reviewed_repair_plan is not None:
+                comparison_summary['generation_plan']['reviewed_repair_sha256'] = reviewed_repair_sha256
+                comparison_summary['generation_plan']['reviewed_repair_rows'] = len(repairs)
         progress.set_phase('write_outputs')
         output_puts_deletes_and_notifications(
             puts=puts,
@@ -1088,4 +1105,7 @@ if __name__ == "__main__":
         args.generation_baseline,
         args.generation_baseline_sha256,
         args.generation_plan,
+        args.reviewed_repair_plan,
+        args.reviewed_repair_sha256,
+        args.reviewed_repair_max_bytes,
     )

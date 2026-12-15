@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from archive_generations import Generation
 from lifecycle_constants import ARCHIVE_GENERATION_CATALOG_KEY_PREFIX
 from source_generation_plan import (
-    SourceIdentity, changed_source_identities, file_sha256, load_generation_plan, open_source_identities,
+    SourceIdentity, changed_source_identities, file_sha256, load_generation_plan, load_reviewed_repairs, open_source_identities,
     write_generation_plan,
 )
 from source_inventory_snapshot import IDENTITY_COLUMNS
@@ -89,6 +89,32 @@ class SourceGenerationPlanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'ended before'):
                 write_generation_plan(plan, baseline=baseline, baseline_sha256=digest,
                                       current=identities, inventory=inventory, eligible=lambda _: True)
+
+    def test_reviewed_repair_is_size_and_digest_bounded_and_keeps_the_frozen_identity(self):
+        replacing = replace(SOURCE, etag='"new-current"')
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            baseline, identities = root / 'baseline.csv.gz', root / 'identities.csv.gz'
+            inventory, plan, reviewed = root / 'inventory.csv', root / 'plan.csv', root / 'reviewed.csv'
+            self.write_identities(baseline, [SOURCE])
+            self.write_identities(identities, [replacing])
+            with inventory.open('w', newline='') as output:
+                csv.writer(output).writerow((replacing.last_modified, replacing.key, replacing.size))
+            with reviewed.open('w', newline='') as output:
+                writer = csv.writer(output)
+                writer.writerow(('bucket_key', 'last_modified', 'size', 'etag', 'change'))
+                writer.writerow((SOURCE.key, SOURCE.last_modified, SOURCE.size, SOURCE.etag, 'repair'))
+            digest = file_sha256(reviewed)
+            with self.assertRaisesRegex(ValueError, 'byte ceiling'):
+                load_reviewed_repairs(reviewed, digest=digest, max_bytes=100)
+            repairs = load_reviewed_repairs(reviewed, digest=digest, max_bytes=SOURCE.size)
+            write_generation_plan(plan, baseline=baseline, baseline_sha256=file_sha256(baseline),
+                                  current=identities, inventory=inventory, eligible=lambda _: True, repair=repairs)
+            self.assertEqual(load_generation_plan(plan), {SOURCE.key: ('repair', SOURCE)})
+            with self.assertRaisesRegex(ValueError, 'outside the current allowed backup scope'):
+                write_generation_plan(plan, baseline=baseline, baseline_sha256=file_sha256(baseline),
+                                      current=identities, inventory=inventory, eligible=lambda _: False,
+                                      repair=repairs)
 
     def test_catalog_generation_binds_exact_key_size_etag_and_head_second(self):
         generation = Generation(SOURCE.key, SOURCE.size, HEAD_TIME, SOURCE.etag, None)
