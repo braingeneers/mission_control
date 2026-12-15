@@ -280,7 +280,7 @@ services:
   # Keycloak runs as the new MCP-focused OIDC broker. It is expected to broker
   # upstream login to CILogon and issue downstream tokens for MCP clients.
   oauth2-broker:
-    image: quay.io/keycloak/keycloak:26.8.2-3@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    image: braingeneers/oauth2-broker:20261215-e7a948c10f3c@sha256:86aa45efc89ba2126ab4fe88a72aeeea6056f94dc273c3c33b4825fe0464e114
     container_name: oauth2-broker
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
