@@ -9,29 +9,33 @@
 </div>
 {% if changed %}<p class="notice" role="status">Access saved.</p>{% endif %}
 {% if invited %}<p class="notice" role="status">Invitation email queued.</p>{% endif %}
-{% if g.approver and invites_enabled %}
+{% if show_invites %}
 <form class="invite" method="post" action="{{ url_for('invitation.send') }}">
   <label for="invite-email">Invite by email</label>
   <input id="invite-email" name="email" type="email" required maxlength="254" placeholder="researcher@ucsc.edu">
   <button class="primary">Send invitation</button>
-  <a class="button" href="{{ url_for('invitation.pending') }}">Pending invitations</a>
 </form>
 {% endif %}
 <section class="panel" aria-label="Lab access directory">
   <div class="toolbar">
-    <nav aria-label="Filter by access">
-      {% for key, label in [('all', 'Everyone'), ('members', 'Members'), ('pending', 'Pending')] %}
+    <nav aria-label="Lab access views">
+      {% set tabs = [('all', 'Everyone'), ('members', 'Members'), ('pending', 'Awaiting approval')] %}
+      {% if show_invites %}{% set tabs = tabs + [('invitations', 'Invitations')] %}{% endif %}
+      {% for key, label in tabs %}
         <a class="tab{% if key == tab %} selected{% endif %}" href="{{ url_for('directory', tab=key, q=query or None) }}"{% if key == tab %} aria-current="page"{% endif %}>{{ label }} <span>{{ counts[key] }}</span></a>
       {% endfor %}
     </nav>
     <form class="search" method="get">
       <input type="hidden" name="tab" value="{{ tab }}">
-      <label class="sr-only" for="q">Search by name or email</label>
-      <input id="q" name="q" type="search" value="{{ query }}" placeholder="Search name or email">
+      {% set search_label = 'Search invitation email' if tab == 'invitations' else 'Search name or email' %}
+      <label class="sr-only" for="q">{{ search_label }}</label>
+      <input id="q" name="q" type="search" value="{{ query }}" placeholder="{{ search_label }}">
       <button>Search</button>
     </form>
   </div>
-  {% if users %}
+  {% if tab == 'invitations' %}
+    {% include "invitations.html" %}
+  {% elif users %}
   <div class="table-wrap">
     <table>
       <thead>

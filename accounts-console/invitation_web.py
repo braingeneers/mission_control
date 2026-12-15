@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 import hmac
 import os
 from pathlib import Path
@@ -55,7 +55,7 @@ def send_email(url, email, link):
 def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=None):
     secret_file = os.environ.get("ACCOUNTS_INVITATION_CLIENT_ENV_FILE")
     if login is None and secret_file is None:
-        return False
+        return None
 
     secret = browser_secret(secret_file) if login is None else "test-only-invitation-session"
     app.config.update(
@@ -94,11 +94,7 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
     def pending():
         if not g.approver:
             abort(403)
-        rows = [
-            dict(item, expires=datetime.fromtimestamp(item["expires_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
-            for item in invites.pending()
-        ]
-        return render_template("invitations.html", invitations=rows)
+        return redirect(url_for("directory", tab="invitations"), code=303)
 
     @bp.post("/invitations/<digest>/revoke")
     def revoke(digest):
@@ -106,7 +102,7 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
             abort(403)
         if not invites.revoke(digest):
             return notice("Invitation unavailable", "The invitation is already used, expired, or revoked.", 410)
-        return redirect(url_for("invitation.pending"), code=303)
+        return redirect(url_for("directory", tab="invitations"), code=303)
 
     @bp.post("/invitations")
     def send():
@@ -129,7 +125,7 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
                 return notice("Email delivery is unconfirmed", "The email may still arrive. Check with the recipient.", 503)
             return notice("The invitation email was rejected", "Try sending the invitation again later.", 503)
         invites.mark_delivery(digest, queued=True)
-        return redirect(url_for("directory", invited=1), code=303)
+        return redirect(url_for("directory", tab="invitations", invited=1), code=303)
 
     @bp.get("/invite/accept")
     def accept():
@@ -182,4 +178,4 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
         return redirect(origin + "/", code=303)
 
     app.register_blueprint(bp)
-    return True
+    return invites

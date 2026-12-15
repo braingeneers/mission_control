@@ -29,7 +29,8 @@ p { margin: .55rem 0 0; color: var(--muted); }
 .notice { margin: 0 0 1rem; background: #213834; color: var(--accent); padding: .65rem .9rem; border-radius: .4rem; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: .7rem; overflow: hidden; }
 .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; padding: .95rem 1rem; border-bottom: 1px solid var(--line); }
-.toolbar nav, .search { display: flex; gap: .35rem; flex-wrap: wrap; }
+.toolbar nav { display: flex; gap: .35rem; flex-wrap: wrap; }
+.search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem; flex: 0 1 17.5rem; min-width: 0; max-width: 100%; }
 .tab, .button, button { color: var(--text); border-radius: .4rem; text-decoration: none; font: inherit; font-size: .875rem; padding: .45rem .65rem; white-space: nowrap; }
 .tab:hover, .tab.selected { background: #273b43; }
 .tab span { margin-left: .25rem; font-variant-numeric: tabular-nums; color: var(--muted); }
@@ -37,6 +38,7 @@ p { margin: .55rem 0 0; color: var(--muted); }
 button { cursor: pointer; }
 .button:hover, button:hover { border-color: var(--accent); }
 input[type="search"], input[type="email"] { padding: .45rem .6rem; border: 1px solid #415560; background: var(--background); color: var(--text); border-radius: .4rem; font: inherit; font-size: .875rem; width: min(13rem, 100%); }
+.search input[type="search"] { width: 100%; min-width: 0; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
 thead { background: #131d24; }

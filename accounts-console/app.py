@@ -2,6 +2,7 @@ import json
 import os
 import socket
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -45,7 +46,7 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
     if any(not isinstance(name, str) or not name.strip() for name in roles.values()):
         raise ValueError("Each assignable role needs a display name")
     managed = {lab: "Lab access", **roles}
-    invites_enabled = add_invitation_routes(
+    invites = add_invitation_routes(
         app, audit, keycloak, lab, ORIGIN, invitation_login, send_invitation,
     )
 
@@ -97,34 +98,49 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         response.headers["X-Content-Type-Options"] = "nosniff"
         # Native form POSTs need their Origin for the CSRF check. Invitation URLs
         # retain no-referrer because they can carry an invitation or OIDC code.
-        shows_forms = request.endpoint in {"directory", "invitation.pending"} and response.status_code == 200
+        shows_forms = request.endpoint == "directory" and response.status_code == 200
         response.headers["Referrer-Policy"] = "strict-origin" if shows_forms else "no-referrer"
         return response
 
     @app.get("/")
     def directory():
-        memberships = {group_id: keycloak.group_members(group_id) for group_id in managed}
-        active = memberships[lab]
         tab = request.args.get("tab", "all")
-        if tab not in {"all", "members", "pending"}:
+        show_invites = g.approver and invites is not None
+        if tab == "invitations" and not show_invites:
+            abort(403)
+        if tab not in {"all", "members", "pending", "invitations"}:
             abort(400)
+
         query = request.args.get("q", "").strip()[:160]
+        invite_rows = invites.pending() if show_invites else []
+        invitations = []
+        if tab == "invitations":
+            invitations = [
+                dict(item, expires=datetime.fromtimestamp(item["expires_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+                for item in invite_rows if query.casefold() in item["email"].casefold()
+            ]
+
+        active = keycloak.group_members(lab)
+        role_members = {group_id: keycloak.group_members(group_id) for group_id in roles} if tab != "invitations" else {}
         users = []
-        counts = {"all": 0, "members": 0, "pending": 0}
+        counts = {"all": 0, "members": 0, "pending": 0, "invitations": len(invite_rows)}
         for user in keycloak.users():
             user_id = user["id"]
-            name = " ".join(filter(None, (user.get("firstName"), user.get("lastName"))))
-            user = dict(user, name=name or user.get("email") or user["username"], admitted=user_id in active,
-                        verified=verified(user), roles=[group_id for group_id in roles if user_id in memberships[group_id]])
-            status = "members" if user["admitted"] else "pending"
+            admitted = user_id in active
+            status = "members" if admitted else "pending"
             counts["all"] += 1
             counts[status] += 1
-            if tab in {"all", status} and query.casefold() in f'{user["name"]} {user.get("email", "")}'.casefold():
-                users.append(user)
+            if tab in {"all", status}:
+                name = " ".join(filter(None, (user.get("firstName"), user.get("lastName"))))
+                name = name or user.get("email") or user["username"]
+                if query.casefold() in f'{name} {user.get("email", "")}'.casefold():
+                    users.append(dict(user, name=name, admitted=admitted, verified=verified(user),
+                                      roles=[group_id for group_id, members in role_members.items() if user_id in members]))
         users.sort(key=lambda user: (user["name"].casefold(), user["id"]))
         return render_template("directory.html", users=users, lab=lab, roles=roles, tab=tab, query=query,
                                counts=counts, changed=request.args.get("changed") == "1",
-                               invites_enabled=invites_enabled, invited=request.args.get("invited") == "1")
+                               show_invites=show_invites, invitations=invitations,
+                               invited=request.args.get("invited") == "1")
 
     @app.get("/activity")
     def activity():

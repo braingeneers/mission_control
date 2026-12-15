@@ -1,11 +1,3 @@
-{% extends "layout.html" %}
-{% block title %}Invitations{% endblock %}
-{% block content %}
-<div class="heading">
-  <div><h1>Invitations</h1><p>Pre-approved accounts waiting for their first sign-in.</p></div>
-  <a class="button" href="{{ url_for('directory') }}">Back to lab access</a>
-</div>
-<section class="panel" aria-label="Pending invitations">
   {% if invitations %}
   <div class="table-wrap">
     <table>
@@ -23,6 +15,4 @@
       </tbody>
     </table>
   </div>
-  {% else %}<p class="empty">No pending invitations.</p>{% endif %}
-</section>
-{% endblock %}
+  {% else %}<p class="empty">{{ 'No invitations match this search.' if query else 'No pending invitations.' }}</p>{% endif %}

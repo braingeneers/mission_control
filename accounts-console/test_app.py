@@ -240,12 +240,23 @@ class InviteBrowserTest(unittest.TestCase):
         self.assertEqual(self.send().status_code, 409)
         self.assertEqual(self.client.get(link.replace(HOST, PILOT_HOST)).status_code, 404)
         self.assertEqual(self.client.get("/invitations", base_url=ORIGIN).status_code, 401)
-        page = self.client.get("/invitations", base_url=ORIGIN, headers={"X-Forwarded-User": ADMIN})
+        member = {"X-Forwarded-User": MEMBER}
+        self.assertEqual(self.client.get("/?tab=invitations", base_url=ORIGIN, headers=member).status_code, 403)
+        self.assertNotIn(b"tab=invitations", self.client.get("/", base_url=ORIGIN, headers=member).data)
+        approver = {"X-Forwarded-User": ADMIN}
+        redirect = self.client.get("/invitations", base_url=ORIGIN, headers=approver)
+        self.assertEqual((redirect.status_code, redirect.location), (303, "/?tab=invitations"))
+        page = self.client.get(redirect.location, base_url=ORIGIN, headers=approver)
+        self.assertIn(b'href="/?tab=invitations" aria-current="page">Invitations <span>1</span>', page.data)
+        self.assertIn(b'Awaiting approval', page.data)
         self.assertIn(b"guest@example.org", page.data)
         self.assertNotIn(link.encode(), page.data)
+        other = self.client.get("/?tab=invitations&q=nobody", base_url=ORIGIN, headers=approver)
+        self.assertIn(b"No invitations match this search.", other.data)
+        self.assertNotIn(b"guest@example.org", other.data)
 
     def test_document_policy_preserves_form_origin_and_hides_invitation_urls(self):
-        for path in ("/", "/invitations"):
+        for path in ("/", "/?tab=invitations"):
             page = self.client.get(path, base_url=ORIGIN, headers={"X-Forwarded-User": ADMIN})
             self.assertEqual(page.status_code, 200)
             self.assertEqual(page.headers["Referrer-Policy"], "strict-origin")
