@@ -1,2 +1,3 @@
 org.braingeneers.keycloak.mailbox.MailboxProofProviderFactory
 org.braingeneers.keycloak.mailbox.PendingAccountRemovalProviderFactory
+org.braingeneers.keycloak.mailbox.MaintenanceProviderFactory

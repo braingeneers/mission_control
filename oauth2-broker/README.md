@@ -66,6 +66,54 @@ It accepts requests from the Accounts service identity and checks the
 current email, CILogon link, and stored group and role assignments before
 removing a local profile. Accounts separately protects its approval history.
 
+## Web realm maintenance
+
+Each administrator workstation uses an individual confidential service
+client with **Signed JWT** authentication. Register the public key in
+Keycloak and keep the private key owner-only on the workstation. The
+maintenance client can inspect login settings and change the login theme
+or who can edit the generated username. Writes require an explicit current
+value and enabled Keycloak admin event storage. Each event records the
+client, service account, setting and change. Keep bootstrap access limited
+to the operator's enrollment window.
+
+The operator enables **Save admin events** in **Braingeneers Web → Realm
+settings → Events** and makes the existing bootstrap client available for
+enrollment. Run the following from the workstation where the owner-only
+bootstrap secret and public key have already been prepared. Choose an
+individual client ID in place of `mission-control-maintenance-workstation`.
+
+```bash
+python3 oauth2-broker/provision-keycloak-maintenance.py \
+  --client-id mission-control-maintenance-workstation
+python3 oauth2-broker/keycloak-maintenance.py \
+  --client-id mission-control-maintenance-workstation check
+```
+
+Run the check after recreating the broker with the maintenance provider.
+Verify an allowed operation and its admin event in the authorized rollout
+window before disabling the bootstrap client. Revoke standing access by
+disabling the individual maintenance client. Enroll a new client and key
+before disabling the old one when rotating a workstation credential.
+
+Use `keycloak-maintenance.py --client-id <client-id> show` to inspect the
+current values before proposing a change. The script reads
+`~/.ssh/keycloak-web-maintenance.pem` by default. Its help describes the
+two write commands and their explicit `--expected` and `--value` inputs.
+Review the exact operation before applying it on the hosted realm. Avoid
+editing the same login settings in the built-in Admin Console during a
+maintenance update. The Keycloak console remains the recovery path where
+the action needs broader authority.
+
+The invitation session check is available when the broker image is loaded.
+In the web realm, duplicate the CILogon provider's current first-login
+flow and add **Check the Accounts invitation session** as its first
+required execution. Select the copy as CILogon's first-login flow and keep
+the original for rollback. This check applies to the Accounts invitation
+callback. If the browser is attached to a different Keycloak account, it
+asks the recipient to retry in a fresh browser session before a local
+profile is created.
+
 ## Secret Files
 
 Create a Kubernetes secret named `oauth2-broker` that provides:

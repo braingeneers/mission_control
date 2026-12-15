@@ -32,6 +32,10 @@ final class AccountsAdminRequests {
     private AccountsAdminRequests() {}
 
     static boolean isAccountsService(KeycloakSession session, RealmModel realm, AdminAuth auth) {
+        return isWebRealmService(session, realm, auth) && ACCOUNTS_CLIENT.equals(auth.getClient().getClientId());
+    }
+
+    static boolean isWebRealmService(KeycloakSession session, RealmModel realm, AdminAuth auth) {
         if (auth == null || !WEB_REALM.equals(realm.getName()) || !realm.isEnabled()
                 || !realm.getId().equals(auth.getRealm().getId())) {
             return false;
@@ -42,7 +46,7 @@ final class AccountsAdminRequests {
         if (client == null || actor == null || token == null || !actor.isEnabled() || !client.isEnabled()
                 || client.isPublicClient() || !client.isServiceAccountsEnabled()
                 || !realm.getId().equals(client.getRealm().getId())
-                || !ACCOUNTS_CLIENT.equals(client.getClientId()) || !ACCOUNTS_CLIENT.equals(token.getIssuedFor())
+                || !client.getClientId().equals(token.getIssuedFor())
                 || !actor.getId().equals(token.getSubject()) || !client.getId().equals(actor.getServiceAccountClientLink())
                 || !Urls.realmIssuer(session.getContext().getUri().getBaseUri(), WEB_REALM).equals(token.getIssuer())) {
             return false;
