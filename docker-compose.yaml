@@ -193,8 +193,10 @@ services:
       LETSENCRYPT_HOST: "auth-keycloak.braingeneers.gi.ucsc.edu,accounts.braingeneers.gi.ucsc.edu"
       LETSENCRYPT_EMAIL: "braingeneers-admins-group@ucsc.edu"
     networks:
-      - braingeneers-net
-      - accounts-console-net
+      braingeneers-net:
+      accounts-console-net:
+        aliases:
+          - accounts-gateway
     volumes:
       - ./oauth2-proxy/keycloak.cfg:/etc/oauth2-proxy/oauth2-proxy.cfg:ro
       - secrets:/secrets:ro
@@ -206,15 +208,30 @@ services:
 
   accounts-console:
     profiles: [keycloak-pilot]
-    image: braingeneers/accounts-console:20261214-241326536800@sha256:17f0e8e1f4ea5d132b3a02d9182b4ca2ad5849da82258e371d2042cfbe12d3b4
+    image: braingeneers/accounts-console:20261215-9da485b37f33@sha256:d16aaa6dc6bec44b4a72866d31a3cef2558276089a501650f660bf0210e3af0c
     restart: unless-stopped
+    command:
+      - gunicorn
+      - --bind
+      - 127.0.0.1:8000
+      - --bind
+      - accounts-console-ingress:8000
+      - --threads
+      - "4"
+      - app:create_app()
     environment:
       ACCOUNTS_KEYCLOAK_ISSUER: "https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers-web"
       ACCOUNTS_ADMIN_CLIENT_ID: "accounts-console"
       ACCOUNTS_ADMIN_SECRET_FILE: "/secrets/accounts-console/client-secret"
       ACCOUNTS_GROUPS_FILE: "/secrets/accounts-console/groups.json"
+      ACCOUNTS_INVITATION_CLIENT_ENV_FILE: "/secrets/oauth2-proxy-keycloak/oauth2.env"
+      ACCOUNTS_NOTIFICATION_EMAIL_URL: "http://notification-service:8000/v1/email"
+      ACCOUNTS_TRUSTED_PROXY: "accounts-gateway"
     networks:
-      - accounts-console-net
+      braingeneers-net:
+      accounts-console-net:
+        aliases:
+          - accounts-console-ingress
     volumes:
       - accounts-console-state:/state
       - secrets:/secrets:ro
@@ -1283,8 +1300,8 @@ networks:
     driver: bridge
   service-logs-ingress:
     internal: true
-  # Only the Keycloak OAuth2 Proxy can reach the trusted-header application.
-  # The console uses the bridge's outbound HTTPS for the Keycloak Admin API.
+  # The console listens only on this network and loopback. Its shared-network
+  # interface is used for outbound Notification Service and Keycloak requests.
   accounts-console-net:
     driver: bridge
 

@@ -24,7 +24,8 @@
       "fullScopeAllowed": false,
       "redirectUris": [
         "https://auth-keycloak.braingeneers.gi.ucsc.edu/oauth2/callback",
-        "https://accounts.braingeneers.gi.ucsc.edu/oauth2/callback"
+        "https://accounts.braingeneers.gi.ucsc.edu/oauth2/callback",
+        "https://accounts.braingeneers.gi.ucsc.edu/invite/callback"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256"
@@ -41,6 +42,18 @@
           }
         }
       ]
+    }
+  ],
+  "identityProviderMappers": [
+    {
+      "name": "Local username for CILogon signups",
+      "identityProviderAlias": "cilogon",
+      "identityProviderMapper": "oidc-username-idp-mapper",
+      "config": {
+        "syncMode": "IMPORT",
+        "target": "LOCAL",
+        "template": "${ALIAS}-${UUID}"
+      }
     }
   ],
   "identityProviders": [

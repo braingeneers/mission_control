@@ -45,6 +45,35 @@ the managed-membership permission, and add its UUID and display name to the
 `roles` map in the console configuration. Operator groups retain separate
 permissions.
 
+### Prepare email invitations
+
+Add `https://accounts.braingeneers.gi.ucsc.edu/invite/callback` to the
+`mission-control-web` client's exact redirect URIs. Retain both
+`/oauth2/callback` entries. The invitation exchanges its own authorization
+code with PKCE and requests Keycloak's native `VERIFY_EMAIL` action.
+The normal proxy keeps its verified-email and lab membership requirements.
+
+In **Identity providers → CILogon → Mappers**, add **Username Template
+Importer** with the **IMPORT** sync mode, target **LOCAL**, and template
+`${ALIAS}-${UUID}`. Keycloak uses this local username for new accounts.
+Keep the existing first-login flow and email trust settings, and retain
+the linked CILogon identity. The mapper also handles identities such as
+ORCID that supply a URI as the incoming username and omit profile fields.
+
+Configure SMTP in **Braingeneers Web → Realm settings → Email** for
+Keycloak's verification action. Use the existing internal relay
+`notification-mail-relay` on port `25` with
+`notifications@braingeneers.gi.ucsc.edu` as **From** and no SMTP
+authentication, SSL, or STARTTLS on the trusted Compose network. This
+supports native Keycloak email verification for invited users without a
+verified upstream address. The console sends the actual invitation through
+the existing Notification Service HTTP API on the shared network. No
+Notification Service configuration change is required.
+
+These settings belong to the web realm. The Keycloak proxy selects CILogon
+directly at application sign-in. Administrators continue to use the native
+Keycloak Admin Console.
+
 ## Prepare the console Secret
 
 From a shell configured for the NRP cluster, enter both group UUIDs and the
@@ -99,6 +128,33 @@ the directory and only the approver can approve or remove a verified CILogon
 test account. Check the activity entry and that a revoked test account
 loses console access even with an earlier cookie. Recheck existing browser
 and bearer paths after the edge recreation.
+
+For an invitation and direct sign-in update on an already running preview,
+confirm the realm settings above first. Pull the new console image and
+recreate the console and Keycloak OAuth2 Proxy together in the operator's
+maintenance window. The updated console listens on its dedicated alias
+and loopback while it makes outbound requests on the shared network.
+This update does not require a new nginx mount.
+
+```bash
+git pull --ff-only &&
+docker compose --profile keycloak-pilot pull accounts-console &&
+docker compose --profile keycloak-pilot up -d --no-deps --pull never --force-recreate --wait accounts-console &&
+docker compose --profile keycloak-pilot up -d --no-deps --pull never --force-recreate --wait oauth2-proxy-keycloak
+```
+
+In a private window, confirm the applications redirect directly to CILogon.
+Use an approved test recipient for **Invite by email**. Confirm the email
+arrives, the link grants access after verified sign-in, the inviter and
+recipient appear in the activity history, and the link cannot be reused.
+Check a recipient whose identity provider omits verified email and confirm
+the separate Keycloak verification email completes the invitation.
+Pending invitations can be revoked and expire after seven days.
+Notification Service returning `202` confirms queue acceptance.
+
+If the invitation update needs rollback, restore the previous Compose and
+Keycloak proxy configuration together and recreate only those two services.
+Keep the audit volume and realm records for review.
 
 Changes in the console apply to Keycloak. During the Auth0 rollback window,
 mirror production access changes in Auth0 and confirm both sides before
