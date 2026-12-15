@@ -22,3 +22,4 @@
 2026-12-08 | v46 | compare raw inventory coverage, recheck discrepancies and upload outcomes, and emit durable archive verification evidence
 2026-12-12 | v47 | fail closed on incomplete inventories, unresolved source key identity, and transfer failures. Verify source generation and length before conditionally committing new scientific copies.
 2026-12-15 | v48 | preserve nonzero objects named like listing prefixes, keep their backup checks separate from cleanup, and expose bounded source rejection diagnostics.
+2026-12-15 | v50 | isolate recovery namespaces and add the bounded immutable generation pilot and source-independent restore worker.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import sys
@@ -82,18 +83,24 @@ deletion:
                 + "\n",
                 encoding="utf-8",
             )
+            catalog = "braingeneers/services/data-lifecycle/archive-generation-catalog"
             local = tmp_path / "local.csv.gz"
             with gzip.open(local, "wt", encoding="utf-8") as output:
                 output.write("2025-12-12T00:00:00Z,bucket/ephys/run-a/a.bin,10\n")
                 output.write("2025-12-10T00:00:00Z,bucket/ephys/run-a/b.bin,20\n")
                 output.write("2025-12-12T00:00:00Z,bucket/ephys/run-a/DATA_LIFECYCLE_RETENTION,0\n")
                 output.write("2025-12-12T00:00:00Z,bucket/misc/file.bin,30\n")
+                output.write(f"2025-12-12T00:00:00Z,{catalog}/receipt,30\n")
             glacier = tmp_path / "glacier.csv.gz"
             with gzip.open(glacier, "wt", encoding="utf-8") as output:
                 output.write("archive,bucket/ephys/run-a/a.bin,10,2025-12-12T00:00:00.000Z,DEEP_ARCHIVE\n")
                 output.write("archive,bucket/ephys/run-a/b.bin,20,2025-12-10T00:00:00.000Z,DEEP_ARCHIVE\n")
                 output.write("archive,bucket/misc/file.bin,30,2025-12-12T00:00:00.000Z,DEEP_ARCHIVE\n")
                 output.write("archive,bucket/archive/only.bin,40,2025-03-02T00:00:00.000Z,DEEP_ARCHIVE\n")
+                output.write(
+                    "archive,__data_lifecycle_generations__/v1/copy,50,2025-03-02T00:00:00.000Z,DEEP_ARCHIVE\n"
+                )
+                output.write(f"archive,{catalog}/legacy-copy,50,2025-03-02T00:00:00.000Z,DEEP_ARCHIVE\n")
             activity = tmp_path / "activity.log"
             activity.write_text(
                 "CompletedAtUTC,RunStartedAtUTC,BucketKey,UploadedBucketKey,BytesCopied,GlacierBucket,Result\n",
@@ -149,6 +156,10 @@ deletion:
             self.assertFalse(report["deletion_enabled"])
             self.assertNotIn("advisory", report)
             self.assertEqual(report["candidate_count"], 3)
+            with (output_dir / "glacier-retention-cost.csv").open(newline="", encoding="utf-8") as stream:
+                yearly_cost = next(csv.DictReader(stream))
+            self.assertEqual(float(yearly_cost["retention_years"]), 1)
+            self.assertEqual(int(yearly_cost["retained_objects"]), 6)
             atomic = [
                 item for item in report["candidates"] if item["target_type"] == "atomic_dataset"
             ]

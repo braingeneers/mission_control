@@ -131,6 +131,26 @@ retain their existing meaning. Workflows publishes the audit files before
 turning confirmed findings or incomplete checks into a terminal workflow
 failure.
 
+## Immutable archive recovery pilot
+
+The archive generation worker accepts a reviewed, digest-pinned batch under
+explicit key and byte limits. It conditionally creates separate archive
+objects with source-bound reads and SHA-256 validation. It seals the live
+catalog under `braingeneers/services/data-lifecycle/archive-generation-catalog/`
+and an AWS mirror under `__data_lifecycle_generations__/`. Receipts pin the
+catalog digest. The normal backup still uses its existing verification gate
+until catalog-backed reconciliation is deployed. Legacy logical inventories
+exclude both recovery prefixes from comparison and cleanup. Raw inventories
+still record stored bytes for evidence and cost reporting.
+
+Run `python src/archive_generation_cli.py --help` in the worker image for the
+reviewed plan, restore status and verification commands. Cold recovery first
+restores the AWS receipt and catalog, then selects and verifies their pinned
+archive objects. This recovery path uses only AWS credentials. The Ceph
+catalog uses conditional creation and byte-for-byte readback. AWS supplies
+cold archive checksums. Publication fails if any expected copy, checksum
+or catalog entry disagrees.
+
 ## Retention controls
 
 The pilot online S3 age is 2,531 days. The monthly report includes policy

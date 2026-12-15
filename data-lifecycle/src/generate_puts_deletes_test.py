@@ -175,6 +175,44 @@ class TestGeneratePutAndDeleteLists(unittest.TestCase):
         )
         self.assertTrue(bad_keys.empty)
 
+    def test_legacy_inventories_exclude_only_recovery_control_prefixes(self):
+        catalog = "braingeneers/services/data-lifecycle/archive-generation-catalog"
+        local_rows = (
+            "2025-01-01T00:00:00Z,braingeneers/local,10\n"
+            f"2025-01-01T00:00:00Z,{catalog}/ceph-only,10\n"
+            f"2025-01-01T00:00:00Z,{catalog}-manual/real,10\n"
+        )
+        local = StringIO(local_rows)
+        archive_rows = (
+            "archive,__data_lifecycle_generations__/v1/generation,8,2025-01-01T00:00:00Z,DEEP_ARCHIVE\n"
+            "archive,%5F_data_lifecycle_generations__%2Fv2%2Fcatalog,9,2025-01-01T00:00:00Z,DEEP_ARCHIVE\n"
+            "archive,braingeneers/__data_lifecycle_generations__/real,10,2025-01-01T00:00:00Z,DEEP_ARCHIVE\n"
+            f"archive,{catalog}/legacy-copy,10,2025-01-01T00:00:00Z,DEEP_ARCHIVE\n"
+            f"archive,{catalog}-manual/archived,10,2025-01-01T00:00:00Z,DEEP_ARCHIVE\n"
+            "archive,__data_lifecycle_generations__-other/key,11,2025-01-01T00:00:00Z,DEEP_ARCHIVE\n"
+        )
+        archive = StringIO(archive_rows)
+        stats = {}
+        online, legacy, bad_keys = load_inventories(local, archive, stats=stats, preserve_raw_keys=True)
+        expected = [
+            "braingeneers/__data_lifecycle_generations__/real",
+            f"{catalog}-manual/archived",
+            "__data_lifecycle_generations__-other/key",
+        ]
+        self.assertEqual(legacy["BucketKey"].tolist(), expected)
+        self.assertEqual(legacy["RawBucketKey"].tolist(), expected)
+        self.assertEqual(stats["nrp_input_rows"], 3)
+        self.assertEqual(stats["nrp_archive_catalog_rows"], 1)
+        self.assertEqual(stats["aws_input_rows"], 6)
+        self.assertEqual(stats["aws_archive_generation_rows"], 2)
+        self.assertEqual(stats["aws_archive_catalog_rows"], 1)
+        self.assertEqual(local.getvalue(), local_rows)
+        self.assertEqual(archive.getvalue(), archive_rows)
+        self.assertTrue(bad_keys.empty)
+        puts, deletes = generate_put_and_delete_lists(online, legacy, self.expire_date)
+        self.assertEqual(puts.tolist(), ["braingeneers/local", f"{catalog}-manual/real"])
+        self.assertEqual(deletes.tolist(), expected)
+
     def test_apply_last_modified_updates_handles_wildcard_atomic_directories(self):
         config = {
             'backup': {

@@ -207,6 +207,7 @@ data-lifecycle-test: data-lifecycle-build
 		python -m unittest \
 			src.generate_puts_deletes_test \
 			tests.test_archive_audit \
+			tests.test_archive_generations \
 			tests.test_inventory_integrity \
 			tests.test_stage4_byte_preservation \
 			tests.test_generate_cleanup_report \

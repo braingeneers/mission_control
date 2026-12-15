@@ -13,6 +13,7 @@ from stage4_keys import (
     ARCHIVE_AUDIT_TAGGED_FIELDS, UNSAFE_KEY, ArchiveAuditExclusions, archive_audit_exclusion_uri,
     normalize_bucket_object_key,
 )
+from lifecycle_constants import ARCHIVE_GENERATIONS_PREFIX, ARCHIVE_GENERATION_CATALOG_KEY_PREFIX
 from lifecycle_controls import (
     apply_effective_last_modified,
     is_retention_marker,
@@ -205,6 +206,24 @@ def load_inventories(
     # Decode once so key comparisons with NRP inventory use canonical object-key strings.
     aws_inventory['BucketKey'] = aws_inventory['BucketKey'].map(
         lambda value: unquote(value) if isinstance(value, str) else value
+    )
+
+    # Physical generations and their live catalog are recovery controls.
+    # Preserve the raw snapshots for evidence and cost reporting while
+    # excluding these exact prefixes from legacy backup and retention inputs.
+    def exclude_recovery_prefix(inventory, prefix, counter):
+        matches = inventory['BucketKey'].astype('string').str.startswith(prefix, na=False)
+        stats[counter] = int(matches.sum())
+        return inventory.loc[~matches] if stats[counter] else inventory
+
+    prp_inventory = exclude_recovery_prefix(
+        prp_inventory, ARCHIVE_GENERATION_CATALOG_KEY_PREFIX, 'nrp_archive_catalog_rows',
+    )
+    aws_inventory = exclude_recovery_prefix(
+        aws_inventory, ARCHIVE_GENERATIONS_PREFIX, 'aws_archive_generation_rows',
+    )
+    aws_inventory = exclude_recovery_prefix(
+        aws_inventory, ARCHIVE_GENERATION_CATALOG_KEY_PREFIX, 'aws_archive_catalog_rows',
     )
 
     def normalize_inventory_keys(df, inventory_name):

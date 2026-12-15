@@ -751,6 +751,7 @@ def main(args: argparse.Namespace) -> None:
     candidates = build_candidates(cleanup, args.data_explorer_url)
     add_membership_proofs(candidates, cleanup, {"s3": raw_local, "glacier": raw_glacier})
     del raw_local, raw_glacier, local, glacier, cleanup
+    # Project storage costs from the full archive inventory, including recovery generations.
     cost_rows = cost_appendix(
         Path(args.glacier_inventory),
         output / "glacier-retention-cost.csv",
