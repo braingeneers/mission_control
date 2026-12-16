@@ -107,7 +107,17 @@ def matched_source_rows(identities, inventory):
         raise ValueError('Source identity inventory ended before the ordinary inventory')
 
 
-def write_generation_plan(path, *, baseline, baseline_sha256, current, inventory, eligible, repair=()):
+def track_populated_prefixes(identities, empty_prefixes):
+    for source in identities:
+        if empty_prefixes:
+            prefix = next((item for item in empty_prefixes if source.key.startswith(item)), None)
+            if prefix is not None:
+                empty_prefixes.remove(prefix)
+        yield source
+
+
+def write_generation_plan(path, *, baseline, baseline_sha256, current, inventory, eligible, repair=(),
+                          source_prefixes=()):
     """Plan future source versions while preserving the original legacy enrollment."""
     baseline = Path(baseline)
     path = Path(path)
@@ -116,18 +126,25 @@ def write_generation_plan(path, *, baseline, baseline_sha256, current, inventory
     selected_repairs = {item.key: item for item in repair}
     if any(not eligible(key) for key in selected_repairs):
         raise ValueError('Reviewed repair plan contains a key outside the current allowed backup scope')
+    empty_at_enrollment = set(source_prefixes)
+    empty_now = set(source_prefixes)
     planned = {}
     with (open_source_identities(baseline) as previous,
           open_source_identities(current, inventory=inventory) as observed,
           path.open('w', encoding='utf-8', newline='') as output):
         writer = csv.writer(output, lineterminator='\n')
         writer.writerow(GENERATION_PLAN_FIELDS)
-        changed = ((change, source) for change, source in changed_source_identities(previous, observed)
+        enrolled = track_populated_prefixes(previous, empty_at_enrollment)
+        present = track_populated_prefixes(observed, empty_now)
+        changed = ((change, source) for change, source in changed_source_identities(enrolled, present)
                    if source.key not in selected_repairs and eligible(source.key))
         reviewed = (('repair', source) for source in selected_repairs.values())
         for change, source in merge(changed, reviewed, key=lambda item: item[1].key):
             writer.writerow((source.key, source.last_modified, source.size, source.etag, change))
             planned[source.key] = source.size
+    unexpectedly_empty = sorted(empty_now - empty_at_enrollment)
+    if unexpectedly_empty:
+        raise ValueError(f'Enrolled source prefixes have no objects in the current inventory: {unexpectedly_empty}')
     return planned
 
 

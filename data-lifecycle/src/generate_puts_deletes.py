@@ -956,6 +956,7 @@ def main(config: str,
             generation_keys = write_generation_plan(
                 generation_plan, baseline=generation_baseline, baseline_sha256=generation_baseline_sha256,
                 current=source_identities, inventory=prp_inventory, eligible=eligible_generation, repair=repairs,
+                source_prefixes=source_prefixes,
             )
         if archive_audit_candidates is not None:
             progress.set_phase('select_archive_audit_candidates')

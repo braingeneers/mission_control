@@ -43,6 +43,8 @@ scheduler are retired and must not be restored here or in Compose.
 4. Generation protection uses validated Ceph ListObjectsV2 for exact opaque
    ETags, including multipart ETags that the pinned rclone omits. Generate the
    identity and legacy projections together and require complete pagination.
+5. Generation planning rejects an empty source prefix when the pinned
+   enrollment snapshot recorded objects under that prefix.
 
 ## Stage 3 comparison policy
 

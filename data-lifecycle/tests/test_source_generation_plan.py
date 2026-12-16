@@ -116,6 +116,24 @@ class SourceGenerationPlanTest(unittest.TestCase):
                                       current=identities, inventory=inventory, eligible=lambda _: False,
                                       repair=repairs)
 
+    def test_populated_enrolled_root_cannot_disappear_behind_unrelated_inventory_rows(self):
+        unrelated = replace(SOURCE, key='other-bucket/data')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline, identities = root / 'baseline.gz', root / 'current.gz'
+            inventory, plan = root / 'inventory.csv', root / 'plan.csv'
+            self.write_identities(baseline, [SOURCE, unrelated])
+            self.write_identities(identities, [unrelated])
+            inventory.write_text(f'{unrelated.last_modified},{unrelated.key},{unrelated.size}\n')
+            common = dict(baseline=baseline, baseline_sha256=file_sha256(baseline), current=identities,
+                          inventory=inventory, source_prefixes=('braingeneers/ephys/', 'other-bucket/', 'new-bucket/'))
+            with self.assertRaisesRegex(ValueError, 'no objects.*braingeneers/ephys/'):
+                write_generation_plan(plan, eligible=lambda _: True, **common)
+            # A root that was empty at enrollment may stay empty.
+            self.write_identities(baseline, [unrelated])
+            common['baseline_sha256'] = file_sha256(baseline)
+            self.assertEqual(write_generation_plan(plan, eligible=lambda _: True, **common), {})
+
     def test_catalog_generation_binds_exact_key_size_etag_and_head_second(self):
         generation = Generation(SOURCE.key, SOURCE.size, HEAD_TIME, SOURCE.etag, None)
         self.assertTrue(SOURCE.matches_generation(generation))
