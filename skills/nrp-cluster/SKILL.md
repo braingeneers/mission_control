@@ -1,9 +1,11 @@
 ---
 name: nrp-cluster
-description: Braingeneers setup, stricter lab rules, and troubleshooting for Kubernetes Jobs submitted directly to NRP Nautilus. Covers S3, pinned images, W&B, and lab LLM and Brave Search credentials. Use workflow-authoring for hosted Workflows runs.
+description: Local workload optimization before scaling, Braingeneers setup, stricter lab rules, and troubleshooting for Kubernetes Jobs submitted directly to NRP Nautilus. Covers S3, pinned images, W&B, and lab LLM and Brave Search credentials. Use workflow-authoring for hosted Workflows runs.
 ---
 
-Load NRP's `nrp-nautilus` plugin skills first (`nrp`, `nrp-run`, `kubernetes`); this skill adds Braingeneers setup and stricter lab rules.
+For local code optimization only, go directly to **Before sizing a compute workload**. Skip cluster setup, plugins and submission.
+
+For cluster work, load NRP's `nrp-nautilus` plugin skills first (`nrp`, `nrp-run`, `kubernetes`); this skill adds Braingeneers setup and stricter lab rules.
 
 ## NRP's own agent tooling
 
