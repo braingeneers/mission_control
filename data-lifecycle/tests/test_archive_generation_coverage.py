@@ -6,21 +6,25 @@ import unittest
 from unittest.mock import Mock
 from urllib.parse import quote
 
+from botocore.exceptions import ClientError
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from archive_generation_coverage import iter_committed_generations
-from archive_generations import Generation, HOT_PREFIX, VerificationError, catalog_location, encode
+from archive_generations import Generation, HOT_PREFIX, PREFIX, VerificationError, catalog_location, encode, put_ceph_document
 from source_inventory_identity import InvalidListing
-from tests.test_archive_generations import A, B, BUCKET, HOT_BUCKET, STAMP, Archive, Online, check
+from tests.test_archive_generations import A, B, BUCKET, HOT_BUCKET, STAMP, Archive, Online, check, failure
 
 
 class ListedCatalog(Archive):
-    def __init__(self):
-        super().__init__(HOT_BUCKET, HOT_PREFIX)
+    def __init__(self, bucket=HOT_BUCKET, prefix=HOT_PREFIX):
+        super().__init__(bucket, prefix)
         self.pages = None
 
     def list_objects_v2(self, **request):
         check('ListObjectsV2', request)
+        if request['Bucket'] != self.bucket or request['Prefix'] != f'{self.prefix}/receipts/':
+            raise AssertionError('Expected the configured receipt prefix')
         if self.pages is not None:
             return next(self.pages)
         prefix = request['Prefix']
@@ -29,7 +33,7 @@ class ListedCatalog(Archive):
 
     def page(self, prefix, keys, *, next_token=None, token=None):
         response = {
-            'Name': HOT_BUCKET, 'Prefix': quote(prefix, safe=''), 'EncodingType': 'url', 'MaxKeys': 1000,
+            'Name': self.bucket, 'Prefix': quote(prefix, safe=''), 'EncodingType': 'url', 'MaxKeys': 1000,
             'IsTruncated': next_token is not None, 'KeyCount': len(keys),
             'Contents': [
                 {'Key': quote(key, safe=''), 'Size': len(self.objects[key][0]), 'ETag': '"opaque"',
@@ -52,7 +56,7 @@ class CoverageCatalogTest(unittest.TestCase):
 
         self.online = Online(b'pilot generation')
         self.hot = ListedCatalog()
-        self.cold = Archive()
+        self.cold = ListedCatalog(BUCKET, PREFIX)
         self.generation = self.online.generation()
         self.receipt = seal_recovery_batch(
             self.online, self.cold, self.hot, archive_bucket=BUCKET, catalog_bucket=HOT_BUCKET,
@@ -64,8 +68,11 @@ class CoverageCatalogTest(unittest.TestCase):
         self.hot_catalog = catalog_location(HOT_BUCKET, A)['Key']
         self.cold_catalog = catalog_location(BUCKET, A, cold=True)['Key']
 
-    def read(self):
-        return iter_committed_generations(self.cold, self.hot, archive_bucket=BUCKET, catalog_bucket=HOT_BUCKET)
+    def read(self, *, on_missing_live_receipt=None):
+        return iter_committed_generations(
+            self.cold, self.hot, archive_bucket=BUCKET, catalog_bucket=HOT_BUCKET,
+            on_missing_live_receipt=on_missing_live_receipt,
+        )
 
     def forge_mirrored_document(self, hot_key, cold_key, doc, *, plan_digest=None):
         payload = encode(doc)
@@ -97,11 +104,75 @@ class CoverageCatalogTest(unittest.TestCase):
 
     def test_uncommitted_live_catalog_has_no_coverage(self):
         del self.hot.objects[self.hot_receipt]
+        del self.cold.objects[self.cold_receipt]
         self.assertEqual(list(self.read()), [])
+
+    def test_empty_live_list_recovers_cold_receipt_without_writes_or_cold_get(self):
+        del self.hot.objects[self.hot_receipt]
+        writes = tuple(self.hot.writes), tuple(self.cold.writes)
+        self.cold.get_object = Mock(side_effect=AssertionError('Cold bodies are not read'))
+        records = list(self.read())
+        self.assertEqual([record.receipt_sha256 for record in records], [self.receipt['sha256']])
+        self.assertEqual([record.archive_key for record in records], [self.generation.archive_key])
+        self.assertEqual((tuple(self.hot.writes), tuple(self.cold.writes)), writes)
+        self.cold.get_object.assert_not_called()
+
+    def test_recovery_hook_can_conditionally_restore_exact_live_receipt(self):
+        original, _ = self.hot.objects.pop(self.hot_receipt)
+        hook = Mock(side_effect=lambda location, payload, digest: put_ceph_document(
+            self.hot, location, payload, plan_digest=digest, max_bytes=16 * 2**10,
+        ))
+        recovered = list(self.read(on_missing_live_receipt=hook))
+        hook.assert_called_once_with(self.receipt['hot_receipt'], original, json.loads(original)['plan_sha256'])
+        self.assertEqual(self.hot.objects[self.hot_receipt][0], original)
+        self.assertEqual(list(self.read(on_missing_live_receipt=hook)), recovered)
+        self.assertEqual(hook.call_count, 1)
+
+    def test_missing_live_catalog_for_existing_cold_receipt_requires_recovery(self):
+        del self.hot.objects[self.hot_receipt]
+        del self.hot.objects[self.hot_catalog]
+        hook = Mock()
+        with self.assertRaisesRegex(VerificationError, 'Cold recovery required'):
+            list(self.read(on_missing_live_receipt=hook))
+        hook.assert_not_called()
+
+    def test_recovery_rejects_bad_cold_receipt_witness_before_hook(self):
+        del self.hot.objects[self.hot_receipt]
+        _, headers = self.cold.objects[self.cold_receipt]
+        initial = dict(headers)
+        for field, value, reason in (
+            ('ChecksumSHA256', None, 'Archive SHA-256 differs'),
+            ('ContentLength', 1, 'Archive object length differs'),
+            ('Metadata', {'plan-sha256': '0' * 64}, 'disagree with the sealed plan'),
+        ):
+            with self.subTest(field=field):
+                headers.update(initial)
+                headers[field] = value
+                hook = Mock()
+                with self.assertRaisesRegex(VerificationError, reason):
+                    list(self.read(on_missing_live_receipt=hook))
+                hook.assert_not_called()
+
+    def test_cold_receipt_disappearing_after_listing_is_not_accepted(self):
+        del self.hot.objects[self.hot_receipt]
+        prefix = f'{PREFIX}/receipts/'
+        self.cold.pages = iter([self.cold.page(prefix, [self.cold_receipt])])
+        del self.cold.objects[self.cold_receipt]
+        hook = Mock()
+        with self.assertRaisesRegex(VerificationError, 'missing after commit'):
+            list(self.read(on_missing_live_receipt=hook))
+        hook.assert_not_called()
+
+    def test_unavailable_cold_listing_cannot_produce_coverage(self):
+        self.cold.list_objects_v2 = Mock(side_effect=failure(403, 'ListObjectsV2', 'AccessDenied'))
+        self.hot.get_object = Mock(side_effect=AssertionError('No document reads before both listings'))
+        with self.assertRaises(ClientError):
+            list(self.read())
+        self.hot.get_object.assert_not_called()
 
     def test_forged_live_receipt_has_no_cold_witness(self):
         del self.cold.objects[self.cold_receipt]
-        with self.assertRaisesRegex(VerificationError, 'missing after commit'):
+        with self.assertRaisesRegex(VerificationError, 'Live receipt has no matching AWS receipt'):
             list(self.read())
 
     def test_same_size_live_receipt_change_fails_native_sha(self):
@@ -124,7 +195,7 @@ class CoverageCatalogTest(unittest.TestCase):
         name = f'{HOT_PREFIX}/receipts/nested/{A}.json'
         self.hot.objects[name] = self.hot.objects.pop(self.hot_receipt)
         self.hot.get_object = Mock(side_effect=AssertionError('Foreign body must not be fetched'))
-        with self.assertRaisesRegex(VerificationError, 'Unexpected live receipt path'):
+        with self.assertRaisesRegex(VerificationError, 'Unexpected receipt path'):
             list(self.read())
         self.hot.get_object.assert_not_called()
 
@@ -181,10 +252,10 @@ class CoverageCatalogTest(unittest.TestCase):
             self.hot.page(prefix, [self.hot_receipt], next_token='next'),
             self.hot.page(prefix, [self.hot_receipt], token='next'),
         ])
-        records = self.read()
-        self.assertEqual(next(records).batch_id, A)
+        self.hot.get_object = Mock(side_effect=AssertionError('No document reads before complete listings'))
         with self.assertRaisesRegex(InvalidListing, 'duplicated or out of order'):
-            list(records)
+            next(self.read())
+        self.hot.get_object.assert_not_called()
 
     def test_truncated_receipt_enumeration_fails(self):
         page = self.hot.page(f'{HOT_PREFIX}/receipts/', [self.hot_receipt])

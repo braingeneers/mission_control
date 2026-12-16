@@ -99,7 +99,7 @@ def head(client, location):
         return None
 
 
-def chunks(body, size, part_size):
+def chunks(body, size, part_size, on_bytes=None):
     remaining = size
     while remaining:
         length = min(remaining, part_size)
@@ -114,6 +114,8 @@ def chunks(body, size, part_size):
                 buffer.extend(rest)
             data = bytes(buffer)
         remaining -= length
+        if on_bytes is not None:
+            on_bytes(length)
         yield data
     require(not body.read(1), 'Source stream exceeds its expected size')
 
@@ -138,7 +140,7 @@ def confirm_source(online, generation):
     require(current == generation, 'Source changed during capture')
 
 
-def put_generation(online, archive, archive_bucket, archive_key, generation, part_size, storage_class):
+def put_generation(online, archive, archive_bucket, archive_key, generation, part_size, storage_class, *, on_bytes=None):
     confirm_source(online, generation)
     destination = {'Bucket': archive_bucket, 'Key': archive_key}
     part_size = transfer_part_size(part_size, generation.size)
@@ -152,7 +154,7 @@ def put_generation(online, archive, archive_bucket, archive_key, generation, par
     with closing(response['Body']) as stream:
         require(Generation.observed(generation.source_key, response) == generation,
                 'Source GET did not return the planned generation')
-        parts = chunks(stream, generation.size, part_size)
+        parts = chunks(stream, generation.size, part_size, on_bytes)
         existing = head(archive, destination)
         if generation.size <= part_size:
             data = next(parts, b'')
@@ -336,9 +338,13 @@ def verify_catalog_objects(archive, archive_bucket, entries):
         verify_archive(metadata, generation.size, entry['checksum_sha256'], entry['checksum_type'], generation.identity)
 
 
+def call_once(operation, *args, **kwargs):
+    return operation(*args, **kwargs)
+
+
 def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket, batch_id,
                         generations, max_bytes, max_objects, part_size=PART_SIZE, storage_class='STANDARD',
-                        canonical_source_keys=()):
+                        canonical_source_keys=(), capture=put_generation, retry=call_once):
     batch_id = str(UUID(batch_id))
     require(archive_bucket != catalog_bucket, 'Expected separate archive and live catalog buckets')
     require(storage_class in {'STANDARD', 'DEEP_ARCHIVE'}, 'Unsupported archive storage class')
@@ -360,16 +366,16 @@ def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket,
     hot_receipt = catalog_location(catalog_bucket, batch_id, receipt=True)
     cold_receipt = catalog_location(archive_bucket, batch_id, cold=True, receipt=True)
 
-    previous = head(hot, hot_location)
-    cold_metadata = head(archive, cold_location)
+    previous = retry(head, hot, hot_location)
+    cold_metadata = retry(head, archive, cold_location)
     if previous is not None:
         require(previous.get('Metadata', {}).get('plan-sha256') == plan_digest,
                 'Batch ID is already sealed for a different source plan')
     else:
-        require(cold_metadata is None and head(hot, hot_receipt) is None and
-                head(archive, cold_receipt) is None, 'Prior batch evidence requires hot catalog recovery')
+        require(cold_metadata is None and retry(head, hot, hot_receipt) is None and
+                retry(head, archive, cold_receipt) is None, 'Prior batch evidence requires hot catalog recovery')
     if cold_metadata is not None:
-        payload = read_document(hot, hot_location, MAX_CATALOG_BYTES)
+        payload = retry(read_document, hot, hot_location, MAX_CATALOG_BYTES)
         verify_archive(cold_metadata, len(payload), base64_digest(hashlib.sha256(payload).digest()), 'FULL_OBJECT')
         require(cold_metadata.get('Metadata', {}).get('plan-sha256') == plan_digest,
                 'Archive catalog belongs to a different repair plan')
@@ -377,7 +383,7 @@ def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket,
         entries = []
         for item in planned:
             archive_key = item.source_key if item.source_key in canonical_keys else item.archive_key
-            entries.append(put_generation(online, archive, archive_bucket, archive_key, item, part_size, storage_class))
+            entries.append(capture(online, archive, archive_bucket, archive_key, item, part_size, storage_class))
         catalog = {'schema_version': 1, 'batch_id': batch_id, 'archive_bucket': archive_bucket,
                    'part_size': part_size, 'plan_sha256': plan_digest, 'entries': entries}
         if canonical_keys:
@@ -392,15 +398,15 @@ def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket,
             == canonical_keys,
             'Catalog entries disagree with the reviewed plan')
     if cold_metadata is not None:
-        verify_catalog_objects(archive, archive_bucket, entries)
-    put_ceph_document(hot, hot_location, payload, plan_digest=plan_digest, max_bytes=MAX_CATALOG_BYTES)
-    put_document(archive, cold_location, payload, storage_class, plan_digest=plan_digest)
+        retry(verify_catalog_objects, archive, archive_bucket, entries)
+    retry(put_ceph_document, hot, hot_location, payload, plan_digest=plan_digest, max_bytes=MAX_CATALOG_BYTES)
+    retry(put_document, archive, cold_location, payload, storage_class, plan_digest=plan_digest)
 
     receipt_payload = encode({'schema_version': 1, 'batch_id': batch_id, 'archive_bucket': archive_bucket,
                               'plan_sha256': plan_digest, 'catalog_sha256': sha256(payload),
                               'hot_catalog': hot_location, 'cold_catalog': cold_location})
-    put_document(archive, cold_receipt, receipt_payload, storage_class, plan_digest=plan_digest)
-    put_ceph_document(hot, hot_receipt, receipt_payload, plan_digest=plan_digest, max_bytes=MAX_RECEIPT_BYTES)
+    retry(put_document, archive, cold_receipt, receipt_payload, storage_class, plan_digest=plan_digest)
+    retry(put_ceph_document, hot, hot_receipt, receipt_payload, plan_digest=plan_digest, max_bytes=MAX_RECEIPT_BYTES)
     return {'hot_receipt': hot_receipt, 'cold_receipt': cold_receipt, 'sha256': sha256(receipt_payload)}
 
 

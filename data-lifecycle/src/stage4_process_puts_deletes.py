@@ -10,9 +10,11 @@ import sys
 import threading
 import tempfile
 import time
+
+import yaml
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
@@ -50,7 +52,9 @@ from badkeys import (
 )
 from stage4_keys import archive_audit_exclusion_uri, build_source_lookup_candidates, load_put_keys
 from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
-from stage4_generation_protection import GenerationProtection, validate_generation_plan
+from source_generation_plan import load_reviewed_repairs
+from source_inventory_snapshot import source_roots
+from stage4_generation_protection import GenerationProtection, check_source_projection, validate_generation_plan
 
 GLACIER_BUCKET = os.getenv('GLACIER_BUCKET')
 LOCAL_SCRATCH_DIR = os.getenv('LOCAL_SCRATCH_DIR')
@@ -732,6 +736,40 @@ def progress_reporter(stats, interval_seconds, stop_event, stall_alert_seconds):
         previous = current
 
 
+@contextmanager
+def observe_generation_progress(stats, args):
+    if args.progress_interval_seconds == 0:
+        yield
+        return
+    stop = threading.Event()
+    monitor = threading.Thread(
+        target=progress_reporter,
+        args=(stats, args.progress_interval_seconds, stop, args.progress_stall_alert_seconds),
+        daemon=True,
+    )
+    monitor.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        monitor.join(timeout=2)
+
+
+def retry_generation_io(args, stats, operation, *op_args, **op_kwargs):
+    for attempt in range(args.retries + 1):
+        try:
+            return operation(*op_args, **op_kwargs)
+        except (BotoCoreError, ClientError, OSError) as error:
+            if attempt == args.retries or not is_retryable_error(error):
+                raise
+            backoff = min(args.retry_max_seconds, args.retry_base_seconds * (2 ** attempt))
+            delay = backoff * random.uniform(0.8, 1.2)
+            stats.record_retry(error, delay)
+            print(f'Retrying generation {operation.__name__} ({attempt + 1}/{args.retries}) in {delay:.1f}s '
+                  f'after {classify_error(error)}', file=sys.stderr, flush=True)
+            time.sleep(delay)
+
+
 def copy_file(
     source_key,
     glacier_bucket,
@@ -1295,6 +1333,11 @@ def main():
     parser.add_argument('--generation-run-id', help='Stable UUID for generation batch publication')
     parser.add_argument('--generation-catalog-bucket', help='Ceph bucket for the live recovery catalog')
     parser.add_argument('--generation-coverage', help='Write verified logical-to-archive coverage rows to this CSV')
+    parser.add_argument('--generation-source-config', help='Configured source roots for generation copies')
+    parser.add_argument('--generation-source-identities', help='Current exact Ceph source identity snapshot')
+    parser.add_argument('--reviewed-repair-plan', help='Optional separately reviewed batch of existing discrepancies')
+    parser.add_argument('--reviewed-repair-sha256', help='Expected SHA-256 of the separately reviewed batch')
+    parser.add_argument('--reviewed-repair-max-bytes', type=int, help='Authorized repair bytes in this batch')
     parser.add_argument('--archive-audit-issues', help='Write unresolved archive audit findings to this CSV')
     parser.add_argument('--archive-audit-summary', help='Write archive audit outcome to this JSON file')
     parser.add_argument(
@@ -1308,9 +1351,14 @@ def main():
         parser.error('all three --archive-audit paths must be provided together')
 
     generation_paths = (args.generation_plan, args.generation_run_id, args.generation_catalog_bucket,
-                        args.generation_coverage)
+                        args.generation_coverage, args.generation_source_config, args.generation_source_identities)
     if any(generation_paths) and (not all(generation_paths) or not audit_enabled or not args.comparison_summary):
-        parser.error('Generation protection requires a plan, run ID, catalog bucket and coverage and audit outputs')
+        parser.error('Generation protection requires a plan, run ID, catalog bucket, source scope and coverage outputs')
+    repair_paths = (args.reviewed_repair_plan, args.reviewed_repair_sha256, args.reviewed_repair_max_bytes)
+    if any(option is not None for option in repair_paths) and (
+        not all(repair_paths) or not args.generation_plan or args.reviewed_repair_max_bytes < 1
+    ):
+        parser.error('Reviewed repair requires generation protection, a manifest, a digest and a positive byte ceiling')
 
     if args.workers < 1:
         parser.error('--workers must be >= 1')
@@ -1406,21 +1454,37 @@ def main():
                             args.archive_audit_candidates, put_keys, audit.exclusions,
                         ) if not reason
                     }
+                    with open(args.generation_source_config, encoding='utf-8') as source_config:
+                        roots = source_roots(yaml.safe_load(source_config))
+                    source_prefixes = tuple(f'{bucket}/{prefix}' for bucket, prefix in roots)
+                    repairs = ()
+                    if args.reviewed_repair_plan:
+                        repairs = load_reviewed_repairs(
+                            args.reviewed_repair_plan, digest=args.reviewed_repair_sha256,
+                            max_bytes=args.reviewed_repair_max_bytes,
+                        )
                     plan = validate_generation_plan(
                         args.generation_plan, comparison, put_keys, audit_keys,
-                        exclusions=audit.exclusions,
+                        exclusions=audit.exclusions, source_prefixes=source_prefixes, repairs=repairs,
                     )
-                    protected = GenerationProtection(
-                        get_source_s3_client(), get_s3_client(), archive_bucket=GLACIER_BUCKET,
-                        catalog_bucket=args.generation_catalog_bucket, run_id=args.generation_run_id,
-                        wanted=audit_keys | {key for key in put_keys if not is_lifecycle_control_key(key)
-                                             and not audit.exclusions.matches(key)},
+                    blocked = check_source_projection(
+                        args.generation_source_identities, comparison['generation_plan']['source_identities_sha256'],
+                        repairs,
                     )
-                    outcomes = protected.protect(
-                        plan, put_keys, args.workers,
-                        eligible_count=comparison['eligible_local_distinct_objects'],
-                        max_upload_fraction=args.max_upload_fraction,
-                    )
+                    generation_stats = ProgressStats(total_files=len(plan))
+                    with observe_generation_progress(generation_stats, args):
+                        protected = GenerationProtection(
+                            get_source_s3_client(), get_s3_client(), archive_bucket=GLACIER_BUCKET,
+                            catalog_bucket=args.generation_catalog_bucket, run_id=args.generation_run_id,
+                            wanted=audit_keys | {key for key in put_keys if not is_lifecycle_control_key(key)
+                                                 and not audit.exclusions.matches(key)},
+                            stats=generation_stats, retry=partial(retry_generation_io, args, generation_stats),
+                        )
+                        outcomes = protected.protect(
+                            plan, put_keys, args.workers,
+                            eligible_count=comparison['eligible_local_distinct_objects'],
+                            max_upload_fraction=args.max_upload_fraction, blocked=blocked,
+                        )
                     audit.generation_protection = {
                         'plan_sha256': comparison['generation_plan']['sha256'],
                         'planned_objects': len(plan),

@@ -40,6 +40,9 @@ scheduler are retired and must not be restored here or in Compose.
 2. Do not add boto3 or AWS CLI fallback listing without strong manually
    verified evidence that rclone cannot handle the failure mode.
 3. Keep shard filenames sanitized and hash-suffixed to avoid collisions.
+4. Generation protection uses validated Ceph ListObjectsV2 for exact opaque
+   ETags, including multipart ETags that the pinned rclone omits. Generate the
+   identity and legacy projections together and require complete pagination.
 
 ## Stage 3 comparison policy
 
@@ -63,7 +66,9 @@ scheduler are retired and must not be restored here or in Compose.
    `already_present_skipped` is the durable inventory-lag signal.
 4. Recoverable per-file failures do not make the stage exit nonzero after the
    main loop.
-5. Preserve smart_open multipart uploads with 64 MiB parts and 1 MiB writes.
+5. Preserve smart_open multipart uploads with 64 MiB parts and 1 MiB writes
+   for legacy uploads. The generation path uses seekable, SHA-256-verified
+   parts with a 5 MiB minimum and enlarges them within S3's part limit.
 6. Exit 44 is reserved for the strict greater-than upload-fraction guard;
    exactly 50 percent is allowed by the production workflow.
 

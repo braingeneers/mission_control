@@ -148,7 +148,7 @@ def list_inventory(client, *, bucket, prefix="", depth_one=False, page_size=1000
         request["ContinuationToken"] = next_token
 
 
-def create_source_client(endpoint=None):
+def create_source_client(endpoint=None, *, list_attempts=6):
     endpoint = endpoint or os.environ.get("NRP_ENDPOINT") or os.environ.get("ENDPOINT")
     parsed = urlsplit(endpoint or "")
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -158,7 +158,7 @@ def create_source_client(endpoint=None):
         config=Config(
             signature_version="s3v4",
             s3={"addressing_style": "path"},
-            retries={"max_attempts": 5, "mode": "standard"},
+            retries={"total_max_attempts": list_attempts, "mode": "standard"},
         ),
     )
 

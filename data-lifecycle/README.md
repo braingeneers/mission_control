@@ -71,8 +71,10 @@ production Nextflow workflow launches the stages as separate Kubernetes tasks:
 
 1. `stage0_prep_environment_vars.sh` resolves runtime defaults.
 2. `stage1_prep_inventory_files.sh` verifies the AWS inventory manifest, schema, and each compressed shard before combining them.
-3. `stage2_generate_nrp_inventory.sh` inventories configured Ceph prefixes with
-   parallel `rclone` shards and requires a complete listing for every prefix.
+3. `stage2_generate_nrp_inventory.sh` inventories configured Ceph prefixes and
+   requires a complete listing for each prefix. Generation protection records
+   the opaque Ceph ETag and legacy CSV values from the same ListObjectsV2
+   response. Standalone legacy mode uses parallel `rclone` shards.
    A nonzero object named exactly like a listed prefix keeps its literal
    trailing slash. Zero-byte folder markers stay excluded from coverage.
 4. `stage3_generate_puts_deletes.sh` compares canonicalized inventories and
@@ -114,8 +116,10 @@ uploads. A matching live length and an archive timestamp at least as recent
 as the source at whole-second precision pass the metadata check. Changes
 observed during reading, inaccessible metadata, and failed uploads produce
 issues. Failed retention marker transfers also appear in the audit.
-Archive integrity checks use metadata and do not restore data or compare
-stored bytes. They do not overwrite existing data objects.
+Legacy archive integrity checks use metadata. For catalog-backed generations,
+the archive audit verifies the exact source identity and the archived object's
+size, source-generation metadata, and native SHA-256 checksum against the
+sealed receipt. Recovery can verify the complete SHA-256 over restored bytes.
 
 The issues CSV records canonical keys, machine-readable reasons, and the live
 source and archive measurements available for each finding. The summary
@@ -131,17 +135,28 @@ retain their existing meaning. Workflows publishes the audit files before
 turning confirmed findings or incomplete checks into a terminal workflow
 failure.
 
-## Immutable archive recovery pilot
+## Immutable source generations and recovery
 
 The archive generation worker accepts a reviewed, digest-pinned batch under
 explicit key and byte limits. It conditionally creates separate archive
 objects with source-bound reads and SHA-256 validation. It seals the live
 catalog under `braingeneers/services/data-lifecycle/archive-generation-catalog/`
 and an AWS mirror under `__data_lifecycle_generations__/`. Receipts pin the
-catalog digest. The normal backup still uses its existing verification gate
-until catalog-backed reconciliation is deployed. Legacy logical inventories
-exclude both recovery prefixes from comparison and cleanup. Raw inventories
-still record stored bytes for evidence and cost reporting.
+catalog digest. The ordinary workflow compares each source listing against a
+digest-pinned enrollment inventory. A new key can use its canonical archive
+location, with a create-only write and a receipt. A changed key receives a
+separate immutable copy. Archive and Ceph receipt listings are reconciled
+before using committed coverage. Raw inventories retain physical storage
+records. The internal recovery namespaces are excluded from the logical
+comparison and cleanup.
+
+A legacy enrollment observation establishes the starting source identity.
+Legacy copies still need metadata audits and explicit repair for unresolved
+historical discrepancies. Generation-enabled run artifacts include the
+exact source inventory, planned generations, checksum-verified coverage,
+and an issue report. A reviewed repair plan pins exact source identity and
+an aggregate byte cap. Stage 4 validates it against the configured roots
+and current source snapshot before attempting any generation capture.
 
 Run `python src/archive_generation_cli.py --help` in the worker image for the
 reviewed plan, restore status and verification commands. Cold recovery first
@@ -149,7 +164,9 @@ restores the AWS receipt and catalog, then selects and verifies their pinned
 archive objects. This recovery path uses only AWS credentials. The Ceph
 catalog uses conditional creation and byte-for-byte readback. AWS supplies
 cold archive checksums. Publication fails if any expected copy, checksum
-or catalog entry disagrees.
+or catalog entry disagrees. A missing live receipt can be reconstructed
+from a verified live catalog and both AWS checksums. If the live catalog
+itself is unavailable, restore the documents from AWS for recovery.
 
 ## Retention controls
 

@@ -25,6 +25,7 @@ from lifecycle_controls import (
     scientific_inventory,
 )
 from source_generation_plan import file_sha256, load_reviewed_repairs, write_generation_plan
+from source_inventory_snapshot import source_roots
 from urllib.parse import unquote
 
 CONTROL_CHAR_PATTERN = UNSAFE_KEY
@@ -932,8 +933,11 @@ def main(config: str,
             progress.set_phase('select_source_generations')
             exclusions = ArchiveAuditExclusions(archive_audit_exclude)
             no_backup = tuple(no_backup_prefixes)
+            source_prefixes = tuple(f'{bucket}/{prefix}' for bucket, prefix in source_roots(config))
 
             def eligible_generation(key):
+                if not key.startswith(source_prefixes):
+                    return False
                 canonical = normalize_bucket_object_key(key)
                 if not canonical or is_lifecycle_control_key(canonical) or exclusions.matches(canonical):
                     return False

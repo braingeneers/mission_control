@@ -1,24 +1,33 @@
 import csv
+import gzip
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from botocore.exceptions import ReadTimeoutError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 from archive_generations import PREFIX, VerificationError
 from source_generation_plan import GENERATION_PLAN_FIELDS, SourceIdentity, file_sha256
-from stage4_generation_protection import COVERAGE_FIELDS, GenerationProtection, validate_generation_plan
+from stage4_generation_protection import COVERAGE_FIELDS, GenerationProtection, check_source_projection, validate_generation_plan
 from stage4_keys import ArchiveAuditExclusions
+from stage4_process_puts_deletes import ProgressStats, retry_generation_io
 from tests.test_archive_generation_coverage import ListedCatalog
 from tests.test_archive_generations import (
     A, B, BUCKET, HOT_BUCKET, SOURCE, STAMP, Archive, Online, failure, full_checksum,
 )
 
 
-class GenerationArchive(Archive):
+class GenerationArchive(ListedCatalog):
+    def __init__(self):
+        super().__init__(BUCKET, PREFIX)
+
     def guard_destination(self, request):
         if request['Bucket'] == BUCKET and request['Key'] == SOURCE:
             return
@@ -76,9 +85,9 @@ class GenerationProtectionTest(unittest.TestCase):
         self.source = SourceWithCatalog(b'first bytes')
         self.archive = GenerationArchive()
 
-    def worker(self, run_id=A):
+    def worker(self, run_id=A, **options):
         return GenerationProtection(self.source, self.archive, archive_bucket=BUCKET, catalog_bucket=HOT_BUCKET,
-                                    run_id=run_id, wanted=set(self.source.sources))
+                                    run_id=run_id, wanted=set(self.source.sources), **options)
 
     def plan(self, change, *keys):
         result = {}
@@ -218,12 +227,80 @@ class GenerationProtectionTest(unittest.TestCase):
         self.assertTrue(any('/receipts/' in key for key in self.source.catalog.objects))
         self.assertTrue(any('/receipts/' in key for key in self.archive.objects))
 
+    def test_canonical_copy_visible_in_inventory_is_reused_after_interruption(self):
+        plan = self.plan('new')
+        with patch.object(self.source.catalog, 'put_object', side_effect=OSError('catalog interrupted')):
+            result = self.protect(self.worker(), plan, {SOURCE})
+        self.assertEqual(result[SOURCE]['reason'], 'upload_failed')
+        self.assertEqual(object_writes(self.archive), [SOURCE])
+
+        result = self.protect(self.worker(B), plan, set())
+        self.assertIsNone(result[SOURCE]['reason'])
+        self.assertEqual(object_writes(self.archive), [SOURCE])
+
+    def test_cold_receipt_repairs_interrupted_live_receipt_without_copying_again(self):
+        plan = self.plan('new')
+        put = self.source.catalog.put_object
+
+        def fail_receipt(**request):
+            if '/receipts/' in request['Key']:
+                raise OSError('receipt interrupted')
+            return put(**request)
+
+        with patch.object(self.source.catalog, 'put_object', side_effect=fail_receipt):
+            result = self.protect(self.worker(), plan, {SOURCE})
+        self.assertEqual(result[SOURCE]['reason'], 'upload_failed')
+        gets = self.source.gets
+
+        result = self.protect(self.worker(B), plan, set())
+        self.assertIsNone(result[SOURCE]['reason'])
+        self.assertEqual(self.source.gets, gets)
+        self.assertEqual(object_writes(self.archive), [SOURCE])
+        self.assertTrue(any('/receipts/' in key for key in self.source.catalog.objects))
+
     def test_committed_live_receipt_without_aws_witness_fails_coverage(self):
         self.protect(self.worker(), self.plan('new'), {SOURCE}, 1)
         cold_receipt = next(key for key in self.archive.objects if '/receipts/' in key)
         del self.archive.objects[cold_receipt]
-        with self.assertRaisesRegex(VerificationError, 'missing after commit'):
+        with self.assertRaisesRegex(VerificationError, 'Live receipt has no matching AWS receipt'):
             self.worker(B)
+
+    @patch('stage4_process_puts_deletes.time.sleep')
+    def test_retry_reopens_one_transient_source_stream(self, sleep):
+        args = SimpleNamespace(retries=1, retry_base_seconds=1, retry_max_seconds=2)
+        stats = ProgressStats(total_files=1)
+        original_get = self.source.get_object
+        stream = BytesIO(self.source.data)
+        stream.read = Mock(side_effect=ReadTimeoutError(endpoint_url='https://test.invalid'))
+
+        def transient_get(**request):
+            response = original_get(**request)
+            if self.source.gets == 1:
+                response['Body'].close()
+                response['Body'] = stream
+            return response
+
+        self.source.get_object = transient_get
+        worker = self.worker(stats=stats, retry=lambda *a, **kw: retry_generation_io(args, stats, *a, **kw))
+        result = self.protect(worker, self.plan('new'), {SOURCE})
+        self.assertIsNone(result[SOURCE]['reason'])
+        self.assertTrue(stream.closed)
+        self.assertEqual(self.source.gets, 2)
+        self.assertEqual(object_writes(self.archive), [SOURCE])
+        self.assertEqual(stats.snapshot()['stream_bytes'], len(self.source.data))
+        sleep.assert_called_once()
+
+    @patch('stage4_process_puts_deletes.time.sleep')
+    def test_retry_does_not_reopen_source_with_precondition_failure(self, sleep):
+        args = SimpleNamespace(retries=3, retry_base_seconds=1, retry_max_seconds=2)
+        stats = ProgressStats(total_files=1)
+        worker = self.worker(stats=stats, retry=lambda *a, **kw: retry_generation_io(args, stats, *a, **kw))
+        self.source.get_object = Mock(side_effect=failure(412, 'GetObject', 'PreconditionFailed'))
+        result = self.protect(worker, self.plan('new'), {SOURCE})
+        self.assertEqual(result[SOURCE]['reason'], 'upload_failed')
+        self.source.get_object.assert_called_once()
+        sleep.assert_not_called()
+        self.assert_no_receipts()
 
     def test_matching_receipt_with_missing_or_corrupt_archive_fails(self):
         self.protect(self.worker(), self.plan('new'), {SOURCE}, 1)
@@ -323,17 +400,18 @@ class GenerationPlanValidationTest(unittest.TestCase):
         self.path = Path(directory.name) / 'plan.csv'
         self.write_plan(SOURCE.rstrip())
 
-    def write_plan(self, key):
+    def write_plan(self, key, change="changed"):
         with self.path.open('w', encoding='utf-8', newline='') as stream:
             writer = csv.writer(stream)
             writer.writerow(GENERATION_PLAN_FIELDS)
-            writer.writerow((key, STAMP.isoformat(), 11, '"opaque"', 'changed'))
+            writer.writerow((key, STAMP.isoformat(), 11, '"opaque"', change))
         self.summary = {'generation_plan': {'sha256': file_sha256(self.path), 'rows': 1, 'bytes': 11},
                         'eligible_local_distinct_objects': 4}
 
-    def validate(self, *, puts=(), candidates=(SOURCE.rstrip(),), excluded=()):
+    def validate(self, *, puts=(), candidates=(SOURCE.rstrip(),), excluded=(), repairs=()):
         return validate_generation_plan(self.path, self.summary, set(puts), set(candidates),
-                                        exclusions=ArchiveAuditExclusions(excluded))
+                                        exclusions=ArchiveAuditExclusions(excluded), source_prefixes=("fixture/",),
+                                        repairs=repairs)
 
     def test_plan_matches_exact_validated_source_authority(self):
         plan = self.validate()
@@ -373,3 +451,35 @@ class GenerationPlanValidationTest(unittest.TestCase):
                 self.write_plan(key)
                 with self.assertRaisesRegex(VerificationError, 'unsafe, control or excluded'):
                     self.validate(puts={key}, candidates=(), excluded=excluded)
+
+
+    def test_comparison_membership_does_not_authorize_another_bucket(self):
+        key = 'another-bucket/personal/file'
+        self.write_plan(key, change='repair')
+        approved = SourceIdentity(key, STAMP.isoformat(), 11, '"opaque"')
+        with self.assertRaisesRegex(VerificationError, 'outside the configured source roots'):
+            self.validate(candidates=(key,), repairs=(approved,))
+
+    def test_comparison_digest_alone_does_not_authorize_a_reviewed_repair(self):
+        key = SOURCE.rstrip()
+        self.write_plan(key, change='repair')
+        with self.assertRaisesRegex(VerificationError, 'independently reviewed'):
+            self.validate()
+        approved = SourceIdentity(key, STAMP.isoformat(), 11, '"opaque"')
+        self.assertEqual(self.validate(repairs=(approved,)), {key: ('repair', approved)})
+
+    def test_repair_source_snapshot_blocks_absent_or_different_approved_identities(self):
+        current = self.path.with_name('current.csv.gz')
+        a = SourceIdentity('fixture/a', STAMP.isoformat(), 11, '"a"')
+        b = SourceIdentity('fixture/b', STAMP.isoformat(), 22, '"b"')
+        c = SourceIdentity('fixture/c', STAMP.isoformat(), 33, '"c"')
+        with gzip.open(current, 'wt', encoding='utf-8', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(('LastModified', 'BucketKey', 'Size', 'ETag'))
+            writer.writerow((a.last_modified, a.key, a.size, a.etag))
+            writer.writerow((c.last_modified, c.key, c.size, '"replacement"'))
+        with self.assertRaisesRegex(VerificationError, 'differs from the comparison'):
+            check_source_projection(current, '0' * 64, (a, b, c))
+        blocked = check_source_projection(current, file_sha256(current), (a, b, c))
+        self.assertEqual({key: result['reason'] for key, result in blocked.items()},
+                         {b.key: 'source_missing', c.key: 'source_changed'})

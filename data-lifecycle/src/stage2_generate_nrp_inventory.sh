@@ -518,7 +518,8 @@ if [[ "${STAGE2_CAPTURE_SOURCE_GENERATIONS:-0}" == "1" ]]; then
   python "$SCRIPT_DIR/source_inventory_snapshot.py" \
     --config "$DATA_LIFECYCLE_CONFIG_PATH" \
     --inventory "$LOCAL_INVENTORY" \
-    --identities "$SOURCE_IDENTITIES"
+    --identities "$SOURCE_IDENTITIES" \
+    --list-attempts "$RCLONE_LIST_RETRIES"
 else
   echo ""
   echo "📂 Output files will be written to:"

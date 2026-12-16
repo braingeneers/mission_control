@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import csv
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from uuid import UUID, uuid5
 
@@ -10,10 +12,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 from archive_audit import audit_result, parse_head
 from archive_generation_coverage import CoverageRecord, iter_committed_generations
 from archive_generations import (
-    Generation, VerificationError, encode, head, read_recovery_catalog, require, seal_recovery_batch, sha256, verify_archive,
+    Generation, MAX_RECEIPT_BYTES, VerificationError, call_once, encode, head, put_ceph_document, put_generation,
+    read_recovery_catalog, require, seal_recovery_batch, sha256, verify_archive,
 )
 from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
-from source_generation_plan import file_sha256, load_generation_plan
+from source_generation_plan import file_sha256, load_generation_plan, open_source_identities
 from stage4_keys import UNSAFE_KEY, normalize_bucket_object_key
 
 
@@ -24,7 +27,7 @@ COVERAGE_FIELDS = ('bucket_key', 'source_size', 'source_last_modified', 'source_
                    'batch_id', 'receipt_sha256')
 
 
-def validate_generation_plan(path, summary, put_keys, candidates, *, exclusions):
+def validate_generation_plan(path, summary, put_keys, candidates, *, exclusions, source_prefixes, repairs=()):
     evidence = summary.get('generation_plan')
     require(isinstance(evidence, dict) and evidence.get('sha256') == file_sha256(Path(path)),
             'Generation plan SHA-256 disagrees with the comparison')
@@ -34,10 +37,30 @@ def validate_generation_plan(path, summary, put_keys, candidates, *, exclusions)
             and evidence['bytes'] == sum(item.size for _, item in plan.values()),
             'Generation plan counts disagree with the comparison')
     require(plan.keys() <= put_keys | candidates, 'A planned generation is outside the validated backup plan')
-    require(all(normalize_bucket_object_key(key) == key and not UNSAFE_KEY.search(key)
-                and not is_lifecycle_control_key(key) and not exclusions.matches(key) for key in plan),
-            'Generation plan contains an unsafe, control or excluded key')
+    require(all(key.startswith(source_prefixes) and normalize_bucket_object_key(key) == key
+                and not UNSAFE_KEY.search(key) and not is_lifecycle_control_key(key)
+                and not exclusions.matches(key) for key in plan),
+            'Generation plan contains a key outside the configured source roots or an unsafe, control or excluded key')
+    actual_repairs = {item for change, item in plan.values() if change == 'repair'}
+    require(actual_repairs == set(repairs), 'Generation plan differs from the independently reviewed repair manifest')
     return plan
+
+
+def check_source_projection(path, expected_digest, repairs):
+    require(file_sha256(Path(path)) == expected_digest, 'Current source identity snapshot differs from the comparison')
+    expected = {item.key: item for item in repairs}
+    blocked = {}
+    if not expected:
+        return blocked
+    with open_source_identities(path) as observed:
+        for item in observed:
+            approved = expected.pop(item.key, None)
+            if approved is not None and approved != item:
+                blocked[item.key] = audit_result('source_changed', {
+                    'size': item.size, 'modified': datetime.fromisoformat(item.last_modified),
+                })
+    blocked.update({key: audit_result('source_missing') for key in expected})
+    return blocked
 
 
 def collect_proofs(records, wanted):
@@ -70,21 +93,28 @@ def transfer_batches(entries):
 
 
 class GenerationProtection:
-    def __init__(self, source, archive, *, archive_bucket, catalog_bucket, run_id, wanted):
+    def __init__(self, source, archive, *, archive_bucket, catalog_bucket, run_id, wanted, retry=call_once, stats=None):
         self.source = source
         self.archive = archive
         self.archive_bucket = archive_bucket
         self.catalog_bucket = catalog_bucket
         self.run_id = UUID(run_id)
+        self.retry = retry
+        self.stats = stats
         self.verified = {}
         self.proofs = collect_proofs(iter_committed_generations(
             archive, source, archive_bucket=archive_bucket, catalog_bucket=catalog_bucket,
+            on_missing_live_receipt=self.recover_live_receipt,
         ), wanted)
+
+    def recover_live_receipt(self, location, payload, plan_digest):
+        self.retry(put_ceph_document, self.source, location, payload,
+                   plan_digest=plan_digest, max_bytes=MAX_RECEIPT_BYTES)
 
     def source_observation(self, source_key):
         bucket, _, key = source_key.partition('/')
         try:
-            response = self.source.head_object(Bucket=bucket, Key=key)
+            response = self.retry(self.source.head_object, Bucket=bucket, Key=key)
         except ClientError as error:
             status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
             return None, None, 'source_missing' if status == 404 else 'source_unreadable'
@@ -106,7 +136,7 @@ class GenerationProtection:
 
         archived = None
         try:
-            response = head(self.archive, {'Bucket': self.archive_bucket, 'Key': proof.archive_key})
+            response = self.retry(head, self.archive, {'Bucket': self.archive_bucket, 'Key': proof.archive_key})
             if response is None:
                 return audit_result('archive_missing', metadata)
             _, archived = parse_head(response)
@@ -131,11 +161,25 @@ class GenerationProtection:
             return audit_result(reason, metadata)
         return self.archived_proof(generation, metadata) or audit_result('source_changed', metadata)
 
-    def prefer_canonical(self, generation, eligible):
-        if not eligible:
-            return False
-        previous = head(self.archive, {'Bucket': self.archive_bucket, 'Key': generation.source_key})
-        return previous is None or previous.get('Metadata', {}).get('source-generation') == generation.identity
+    def prefer_canonical(self, generation, can_create):
+        previous = self.retry(head, self.archive, {'Bucket': self.archive_bucket, 'Key': generation.source_key})
+        if previous is None:
+            return can_create
+        return previous.get('Metadata', {}).get('source-generation') == generation.identity
+
+    def capture(self, online, archive, bucket, archive_key, generation, part_size, storage_class):
+        if self.stats is None:
+            return self.retry(put_generation, online, archive, bucket, archive_key, generation, part_size, storage_class)
+        # Display the identity digest in shared progress logs.
+        identity = generation.identity
+        self.stats.record_transfer_start(identity)
+        try:
+            return self.retry(
+                put_generation, online, archive, bucket, archive_key, generation, part_size, storage_class,
+                on_bytes=partial(self.stats.record_transfer_progress, identity),
+            )
+        finally:
+            self.stats.record_transfer_end(identity)
 
     def capture_batch(self, batch):
         generations = [generation for generation, _, _ in batch]
@@ -149,8 +193,10 @@ class GenerationProtection:
                 archive_bucket=self.archive_bucket, catalog_bucket=self.catalog_bucket,
                 batch_id=batch_id, generations=generations, canonical_source_keys=canonical,
                 max_objects=len(batch), max_bytes=sum(item.size for item in generations),
+                capture=self.capture, retry=self.retry,
             )
-            entries = read_recovery_catalog(
+            entries = self.retry(
+                read_recovery_catalog,
                 self.archive, self.source, archive_bucket=self.archive_bucket, catalog_bucket=self.catalog_bucket,
                 batch_id=batch_id, receipt_sha256=receipt['sha256'],
             )
@@ -174,11 +220,13 @@ class GenerationProtection:
             results[item.source_key] = audit_result(reason, current or metadata)
         return results
 
-    def protect(self, plan, put_keys, workers, *, eligible_count, max_upload_fraction):
-        results = {}
+    def protect(self, plan, put_keys, workers, *, eligible_count, max_upload_fraction, blocked=None):
+        results = dict(blocked or {})
         pending = []
         for source_key, (change, expected) in plan.items():
             self.verified.pop(source_key, None)
+            if source_key in results:
+                continue
             generation, metadata, reason = self.source_observation(source_key)
             if reason:
                 results[source_key] = audit_result(reason, metadata)
@@ -191,7 +239,7 @@ class GenerationProtection:
                 results[source_key] = existing
                 continue
             try:
-                canonical = self.prefer_canonical(generation, change == 'new' and source_key in put_keys)
+                canonical = change == 'new' and self.prefer_canonical(generation, source_key in put_keys)
             except (BotoCoreError, ClientError):
                 results[source_key] = audit_result('archive_unreadable', metadata)
                 continue
@@ -201,12 +249,17 @@ class GenerationProtection:
         if len(required_writes) > len(scientific_puts):
             require(eligible_count > 0 and len(required_writes) / eligible_count <= max_upload_fraction,
                     'Combined backup and generation plan exceeds the upload-fraction guard')
+        if self.stats is not None:
+            for outcome in results.values():
+                self.stats.record_completion(outcome['reason'] is None, 0)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for result in executor.map(self.capture_batch, transfer_batches(pending)):
                 results.update(result)
+                if self.stats is not None:
+                    for key, outcome in result.items():
+                        self.stats.record_completion(outcome['reason'] is None, plan[key][1].size)
         require(results.keys() == plan.keys(), 'Generation protection did not account for the complete plan')
         return results
-
 
     def write_coverage(self, path):
         with open(path, 'w', encoding='utf-8', newline='') as output:

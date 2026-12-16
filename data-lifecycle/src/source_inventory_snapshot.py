@@ -56,6 +56,8 @@ def write_snapshot(client, roots, inventory, identities):
             legacy_writer.writerow(row)
             identity_writer.writerow((*row, item['ETag']))
             count += 1
+            if count % 100_000 == 0:
+                print(f'Listed {count} source inventory rows for {bucket}/{prefix}.', flush=True)
         total += count
         print(f'Finished source inventory prefix {bucket}/{prefix} with {count} rows.', flush=True)
     return total
@@ -66,13 +68,16 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--inventory', type=Path, required=True)
     parser.add_argument('--identities', type=Path, required=True)
+    parser.add_argument('--list-attempts', type=int, default=3)
     args = parser.parse_args()
     if args.inventory.parent.resolve() != args.identities.parent.resolve() or args.inventory == args.identities:
         parser.error('Inventory and identity outputs must be distinct files in the same directory')
+    if args.list_attempts < 1:
+        parser.error('--list-attempts must be at least 1')
     args.inventory.parent.mkdir(parents=True, exist_ok=True)
     with args.config.open(encoding='utf-8') as config:
         roots = source_roots(yaml.safe_load(config))
-    client = create_source_client()
+    client = create_source_client(list_attempts=args.list_attempts)
     with tempfile.TemporaryDirectory(dir=args.inventory.parent) as staging:
         staged = Path(staging)
         inventory = staged / args.inventory.name
