@@ -77,11 +77,12 @@ value and enabled Keycloak admin event storage. Each event records the
 client, service account, setting and change. Keep bootstrap access limited
 to the operator's enrollment window.
 
-The operator enables **Save admin events** in **Braingeneers Web → Realm
-settings → Events** and makes the existing bootstrap client available for
-enrollment. Run the following from the workstation where the owner-only
-bootstrap secret and public key have already been prepared. Choose an
-individual client ID in place of `mission-control-maintenance-workstation`.
+In the **Braingeneers Web** realm, open **Realm settings → Events**. In
+**Admin events settings**, turn on **Save events** and save the settings.
+The operator enables the existing bootstrap client for enrollment. Run
+the following from the workstation where the owner-only bootstrap secret
+and public key have already been prepared. Choose an individual client
+ID in place of `mission-control-maintenance-workstation`.
 
 ```bash
 python3 oauth2-broker/provision-keycloak-maintenance.py \
@@ -90,11 +91,13 @@ python3 oauth2-broker/keycloak-maintenance.py \
   --client-id mission-control-maintenance-workstation check
 ```
 
-Run the check after recreating the broker with the maintenance provider.
-Verify an allowed operation and its admin event in the authorized rollout
-window before disabling the bootstrap client. Revoke standing access by
-disabling the individual maintenance client. Enroll a new client and key
-before disabling the old one when rotating a workstation credential.
+Run the check against a broker with the maintenance provider deployed.
+After enrollment, verify the signed client can read the web-realm login
+settings and disable the bootstrap client. Run the signed check again
+afterwards to confirm the workstation can authenticate independently.
+Leave bootstrap disabled for routine maintenance. Revoke standing access
+by disabling the individual maintenance client. Enroll a new client and
+key before disabling the old one when rotating a workstation credential.
 
 Use `keycloak-maintenance.py --client-id <client-id> show` to inspect the
 current values before proposing a change. The script reads
