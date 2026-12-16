@@ -99,6 +99,27 @@ Leave `NRP_PREFLIGHT_ALLOW` unset.
 If the script is unavailable, report the gap and always use server-side dry-run. Follow [Deploy](.agent/workflows/deploy-job.md)
 for script setup and the check order.
 
+## Before sizing a compute workload
+
+If you own the analysis code, time a representative batch before scaling. Separate I/O,
+computation and output. If the user supplied a fixed worker or only asked for deployment,
+preserve it and flag any measured bottleneck separately.
+
+- Look for repeated reads, invariant work inside loops and avoidable pairwise calculations.
+  Reuse results and choose a better algorithm first. For CPU-bound Python loops, try
+  vectorized reductions, array indexing or batched library calls. For example, compute
+  per-row means with `x.mean(axis=1)` when dtype and missing-value semantics agree.
+- Estimate temporary array sizes before broadcasting. Chunk along independent items when
+  a full intermediate would be large. Bound worker and BLAS threads to the CPU allocation.
+  For I/O-bound stages, measure reuse or batched reads before adding parallel workers.
+- Compare the original and candidate on identical typical and heavy inputs. Check shape,
+  ordering, units, dtype, missing values and edge cases. Require exact discrete results and
+  justified numerical tolerances. Record repeated wall times, throughput and peak memory.
+  Keep the simpler baseline if the gain is unclear or the memory tradeoff is unacceptable.
+- Run the normal measuring Job on the selected implementation before fan-out. Reprofile
+  after changing the code, batch size or concurrency. Local timing cannot replace the
+  cluster measurement, utilization checks or monitoring.
+
 ## Resource sizing and utilization
 
 Sizing comes from one script and one record: see [Sizing](#sizing) below. Do not size by hand.
