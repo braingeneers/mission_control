@@ -168,6 +168,25 @@ or catalog entry disagrees. A missing live receipt can be reconstructed
 from a verified live catalog and both AWS checksums. If the live catalog
 itself is unavailable, restore the documents from AWS for recovery.
 
+The run's `generation-coverage.csv.gz` gives the batch ID and receipt
+SHA-256 for an exact source key. During a Ceph outage, UUID names under
+`__data_lifecycle_generations__/v1/receipts/` identify mirrored batches.
+Run `restore-status metadata --start` and wait for both documents to be
+ready. Then run `restore-status objects --source-key "$source_bucket_and_key"
+--start` and wait for the selected object. Run the automated verification
+with `verify-restores` or keep the restored object at a new local path:
+
+```bash
+python src/archive_generation_cli.py \
+  --archive-bucket "$archive_bucket" --catalog-bucket "$catalog_bucket" --batch-id "$batch_id" \
+  verify-restores --source-key "$source_bucket_and_key" --output "$new_local_filename"
+```
+
+Provide `--receipt-sha256` with the object restore and verification commands
+when an independent receipt digest is available. Otherwise the CLI verifies
+the restored receipt against the native AWS SHA-256. The output command
+checks the full restored SHA-256 before creating the local file.
+
 ## Retention controls
 
 The pilot online S3 age is 2,531 days. The monthly report includes policy

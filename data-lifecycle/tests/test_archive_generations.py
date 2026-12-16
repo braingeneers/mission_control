@@ -3,6 +3,9 @@ from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +13,7 @@ from botocore.exceptions import ClientError
 from botocore.session import get_session
 from botocore.validate import validate_parameters
 
+from src import archive_generation_cli
 from src.archive_generations import (
     Generation, HOT_PREFIX, MIN_PART_SIZE, PREFIX, VerificationError, base64_digest,
     catalog_location, encode, read_recovery_catalog, request_deep_archive_restore, restore_generation, restore_state,
@@ -608,6 +612,34 @@ class ArchiveGenerationsTest(unittest.TestCase):
         self.archive.objects[cold_receipt] = (original, dict(metadata, ChecksumType='COMPOSITE'))
         with self.assertRaisesRegex(VerificationError, 'Archive checksum type differs'):
             self.catalog(cold=True)
+
+    def test_exact_restore_releases_only_the_verified_bytes_to_a_new_file(self):
+        generation = self.online.generation()
+        receipt = self.seal()
+        for key in (receipt['cold_receipt']['Key'], catalog_location(BUCKET, A, cold=True)['Key'],
+                    generation.archive_key):
+            self.cold_ready(key)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'recovered'
+            args = SimpleNamespace(archive_bucket=BUCKET, catalog_bucket=HOT_BUCKET, batch_id=A,
+                                   receipt_sha256=None, source_key=SOURCE, output=output)
+            self.assertEqual(archive_generation_cli.object_locations(self.archive, args),
+                             {generation.identity: {'Bucket': BUCKET, 'Key': generation.archive_key}})
+            original, metadata = self.archive.objects[generation.archive_key]
+            self.archive.objects[generation.archive_key] = b'x' * len(original), metadata
+            with self.assertRaisesRegex(archive_generation_cli.VerificationError, 'Restored bytes do not match'):
+                archive_generation_cli.verify_restores(self.archive, args)
+            self.assertEqual(list(output.parent.iterdir()), [])
+            self.archive.objects[generation.archive_key] = original, metadata
+            archive_generation_cli.verify_restores(self.archive, args)
+            self.assertEqual(output.read_bytes(), original)
+            with self.assertRaises(FileExistsError):
+                archive_generation_cli.verify_restores(self.archive, args)
+            self.assertEqual(list(output.parent.iterdir()), [output])
+            args.source_key = SOURCE.rstrip()
+            with self.assertRaisesRegex(archive_generation_cli.VerificationError, 'Exact source key is absent'):
+                archive_generation_cli.verify_restores(self.archive, args)
+            self.assertEqual(output.read_bytes(), original)
 
     def test_live_catalog_requires_an_independently_pinned_receipt_digest(self):
         self.seal()

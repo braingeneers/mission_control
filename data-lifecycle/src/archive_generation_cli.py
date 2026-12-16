@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -32,10 +33,18 @@ def read_cold_catalog(archive, args):
     )
 
 
+def selected_archive_entries(archive, args):
+    catalog = read_cold_catalog(archive, args)
+    if args.source_key is None:
+        return catalog.values()
+    require(args.source_key in catalog, 'Exact source key is absent from this recovery batch')
+    return (catalog[args.source_key],)
+
+
 def object_locations(archive, args):
     return {
         generation.identity: {'Bucket': args.archive_bucket, 'Key': entry['archive_key']}
-        for generation, entry in read_cold_catalog(archive, args).values()
+        for generation, entry in selected_archive_entries(archive, args)
     }
 
 
@@ -73,11 +82,19 @@ def seal(archive, args):
 
 
 def verify_restores(archive, args):
-    catalog = read_cold_catalog(archive, args)
     verified = []
-    for generation, entry in catalog.values():
-        with tempfile.TemporaryFile(dir=args.staging_directory) as staged:
-            restore_generation(archive, args.archive_bucket, generation, entry, staged)
+    for generation, entry in selected_archive_entries(archive, args):
+        if args.output is None:
+            with tempfile.TemporaryFile(dir=args.staging_directory) as staged:
+                restore_generation(archive, args.archive_bucket, generation, entry, staged)
+        else:
+            # Keep partial or corrupt bytes private, and publish the exact
+            # verified file atomically without replacing an existing path.
+            with tempfile.NamedTemporaryFile(dir=args.output.parent, prefix='.archive-restore-') as staged:
+                restore_generation(archive, args.archive_bucket, generation, entry, staged)
+                staged.flush()
+                os.fsync(staged.fileno())
+                os.link(staged.name, args.output)
         verified.append({'generation': generation.identity, 'size': generation.size, 'sha256': entry['full_sha256']})
     return {'state': 'verified', 'objects': verified}
 
@@ -106,6 +123,7 @@ def main():
     status_parser = subparsers.add_parser('restore-status')
     status_parser.add_argument('kind', choices=('metadata', 'objects'))
     status_parser.add_argument('--receipt-sha256')
+    status_parser.add_argument('--source-key', help='Select one exact bucket/key from the restored catalog')
     wait = status_parser.add_mutually_exclusive_group()
     wait.add_argument('--start', action='store_true')
     wait.add_argument('--wait-seconds', type=positive, default=0)
@@ -113,9 +131,16 @@ def main():
 
     verify_parser = subparsers.add_parser('verify-restores')
     verify_parser.add_argument('--receipt-sha256')
-    verify_parser.add_argument('--staging-directory', type=Path)
+    verify_parser.add_argument('--source-key', help='Select one exact bucket/key from the restored catalog')
+    destination = verify_parser.add_mutually_exclusive_group()
+    destination.add_argument('--staging-directory', type=Path)
+    destination.add_argument('--output', type=Path, help='Keep one verified object at a new local path')
 
     args = parser.parse_args()
+    if args.command == 'restore-status' and args.kind == 'metadata' and args.source_key is not None:
+        parser.error('--source-key requires object restore status')
+    if args.command == 'verify-restores' and args.output is not None and args.source_key is None:
+        parser.error('--output requires an exact --source-key')
     archive = get_s3_client()
     if args.command == 'seal':
         result = seal(archive, args)
