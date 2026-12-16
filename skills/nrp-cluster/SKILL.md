@@ -103,7 +103,8 @@ for script setup and the check order.
 
 ## Before sizing a compute workload
 
-If you own the analysis code, time a representative batch before scaling. Separate I/O,
+When implementing an analysis, check for avoidable work even if the user names no
+optimization technique. Time the original on a representative batch before scaling. Separate I/O,
 computation and output. If the user supplied a fixed worker or only asked for deployment,
 preserve it and flag any measured bottleneck separately.
 
@@ -111,6 +112,9 @@ preserve it and flag any measured bottleneck separately.
   Reuse results and choose a better algorithm first. For CPU-bound Python loops, try
   vectorized reductions, array indexing or batched library calls. For example, compute
   per-row means with `x.mean(axis=1)` when dtype and missing-value semantics agree.
+- For pairwise or windowed metrics, estimate how work scales with the input. Reuse
+  sorted indices or cumulative sums where valid. Avoid materializing a full pairwise
+  matrix when only a reduction is needed. Verify boundaries, ties and empty inputs.
 - Estimate temporary array sizes before broadcasting. Chunk along independent items when
   a full intermediate would be large. Bound worker and BLAS threads to the CPU allocation.
   For I/O-bound stages, measure reuse or batched reads before adding parallel workers.
