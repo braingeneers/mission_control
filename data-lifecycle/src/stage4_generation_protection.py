@@ -201,7 +201,13 @@ class GenerationProtection:
                 batch_id=batch_id, receipt_sha256=receipt['sha256'],
             )
         except (BotoCoreError, ClientError, OSError, VerificationError) as error:
-            print(f'Generation batch {batch_id} could not commit: {type(error).__name__}', flush=True)
+            if isinstance(error, VerificationError):
+                failure = str(error)
+            elif isinstance(error, ClientError):
+                failure = f"{error.operation_name} returned {error.response.get('Error', {}).get('Code', 'unknown')}"
+            else:
+                failure = type(error).__name__
+            print(f'Generation batch {batch_id} could not commit: {failure}', flush=True)
             return {item.source_key: audit_result('upload_failed', metadata) for item, metadata, _ in batch}
         results = {}
         for item, metadata, _ in batch:
