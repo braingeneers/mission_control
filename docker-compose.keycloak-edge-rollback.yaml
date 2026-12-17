@@ -1,0 +1,4 @@
+# Apply with the browser trial overlays and omit both machine overlays.
+services:
+  service-proxy:
+    image: ${MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE:?Supply the recorded stock edge image digest}

@@ -1,0 +1,7 @@
+# Apply after the browser, Service Logs and machine preparation overlays.
+services:
+  service-proxy:
+    volumes:
+      - ./service-proxy/service-logs-machine.conf:/etc/nginx/vhost.d/service-logs.braingeneers.gi.ucsc.edu:ro
+      - ./service-proxy/keycloak-bearer-dispatch.js:/etc/nginx/vhost.d/keycloak-bearer-dispatch.js:ro
+      - ./service-proxy/keycloak-machine-validator-headers.conf:/etc/nginx/vhost.d/keycloak-machine-validator-headers.conf:ro

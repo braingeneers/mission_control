@@ -117,6 +117,29 @@ callback. If the browser is attached to a different Keycloak account, it
 asks the recipient to retry in a fresh browser session before a local
 profile is created.
 
+## Service Logs machine-token pilot
+
+At the approved pilot checkpoint, import the
+[Service Logs canary client](clients/service-logs-machine-canary.json) into
+**Braingeneers Web** as a new client. The definition starts disabled. Add
+the client's generated service-account user to `/lab-machine`, creating
+that group if needed. Check the membership on the service-account user
+before enabling the client. The client uses its own generated secret.
+Keep that secret in the workload credential store or an owner-only
+file for the one-workload trial.
+
+The client issues a two-minute access token for the
+`mission-control-machine` audience. Each renewal uses another
+client-credentials grant. Keycloak automatically assigns its built-in
+`service_account` scope for workload claims. Keep the other client
+scopes unassigned. [Keycloak service-account scope](https://www.keycloak.org/docs/latest/upgrading/index.html#_migrating_to_26_1_3).
+
+Check the signed audience, workload subject
+and `/lab-machine` claim before enabling the Service Logs machine route.
+Disabling the client stops new issuance. The browser-only Service Logs
+rollback removes the machine route immediately while already issued
+tokens age out. [Keycloak service accounts](https://www.keycloak.org/docs/latest/server_admin/index.html#_service_accounts).
+
 ## Secret Files
 
 Create a Kubernetes secret named `oauth2-broker` that provides:

@@ -337,3 +337,51 @@ while keeping the Service Logs trial active.
 prep up -d --no-deps --pull never --force-recreate --wait service-proxy &&
 prep exec -T service-proxy nginx -t
 ```
+
+### Service Logs machine trial edge rollback
+
+Before preparing the module-enabled edge, record the running image ID and its
+registry digest from GI.
+
+```sh
+stock_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
+docker image inspect "$stock_edge_id" --format '{{json .RepoDigests}}'
+```
+
+Set `MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE` to the recorded
+`nginxproxy/nginx-proxy@sha256:…` reference. Confirm that it resolves locally
+to the running stock image ID before replacing the edge.
+
+```sh
+printf '%s\n' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE" |
+  grep -Eq '@sha256:[0-9a-f]{64}$' &&
+stock_ref_id=$(docker image inspect --format '{{.Id}}' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE") &&
+test "$stock_ref_id" = "$stock_edge_id"
+```
+
+For a routing-only rollback, drop the machine activation overlay and keep the
+machine preparation overlay. This restores the Keycloak browser and Auth0
+bearer policy. For a binary rollback, keep the browser trial overlays, omit
+both machine overlays, and apply the stock image override. The command
+recreates only the edge.
+
+```sh
+stock_trial() {
+  MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE="$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE" \
+    trial -f docker-compose.keycloak-edge-rollback.yaml "$@"
+}
+
+printf '%s\n' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE" |
+  grep -Eq '@sha256:[0-9a-f]{64}$' &&
+stock_trial config -q &&
+stock_ref_id=$(docker image inspect --format '{{.Id}}' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE") &&
+stock_trial up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+restored_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
+test "$restored_edge_id" = "$stock_ref_id" &&
+stock_trial exec -T service-proxy nginx -t
+```
+
+Verify the Service Logs browser route, legacy bearer reads, Accounts, and the
+unchanged Auth0 control. Keep the stock image override on any further edge
+recreation during rollback. Remove the private machine verifier separately
+after verifying the restored edge.
