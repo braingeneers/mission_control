@@ -2,6 +2,10 @@
 auth_request off;
 access_log off;
 
+# A callback can return several Set-Cookie headers for the split session.
+proxy_buffer_size 16k;
+proxy_buffers 8 8k;
+
 # Establish the callback origin at the edge. These vhost headers replace the
 # nginx-proxy defaults, including forwarded headers supplied by clients.
 proxy_set_header Host $host;

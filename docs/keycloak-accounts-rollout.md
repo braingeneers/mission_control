@@ -237,6 +237,13 @@ with the correct user after the one email. Check the membership activity
 and confirm the link is spent. Use an outstanding legacy invitation to
 exercise native verification if available.
 
+Keep the response header buffer in the Keycloak pilot vhost. OAuth2 Proxy
+can send a split session across several `Set-Cookie` headers. If nginx
+rejects those headers after the invitation is redeemed, check the
+recorded membership before retrying. After the edge configuration is
+loaded, start a new sign-in from the Accounts home page so the proxy
+receives a fresh authorization code.
+
 To switch new issuance and redemption back to Keycloak email verification
 while keeping all sent links usable, recreate Accounts with
 `ACCOUNTS_INVITATION_MAILBOX_PROOF` set to `false` and keep the updated proxy
