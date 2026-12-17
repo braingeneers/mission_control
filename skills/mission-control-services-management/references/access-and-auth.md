@@ -159,13 +159,15 @@ works and resume the user's original task. Do not stop after saving the file or
 ask for a new task. A freshly issued credential that still gets rejected needs
 access/admin help, not repeated login/renewal attempts.
 
-### 4. Automatically Renew Within Seven Days
+### 4. Automatically Renew A Legacy Token Within Seven Days
 
-During an API task, when `0 < exp - now <= 604800` seconds, renew the local
-credential automatically without asking for confirmation. This is expected
-credential maintenance, like the automatic renewal performed by `braingeneerspy`;
-the threshold for this skill is seven days. It does not authorize application
-mutations, production operations, or Kubernetes Secret changes.
+During an API task, use the legacy renewal endpoint only when the selected
+token has the issuer `https://dev-jkxyxuthob0qc1nw.us.auth0.com/` and
+`0 < exp - now <= 604800` seconds. This routine local renewal needs no
+confirmation. Use the configured renewal or enrollment path for a credential
+from another issuer. If its renewal path is unavailable, keep the selected
+credential and continue authorized requests while it remains valid and
+accepted.
 
 1. Make one HTTPS `GET` to
    `https://service-accounts.braingeneers.gi.ucsc.edu/generate_token`, with the
@@ -174,9 +176,9 @@ mutations, production operations, or Kubernetes Secret changes.
    timeout (for example, 30 seconds), and disable redirects. Never print request
    headers, the response body, or credential-bearing exception details.
 2. Require HTTP `200` and a JSON object containing a nonempty `access_token` and
-   `expires_at`. Decode the returned JWT and require a valid embedded `exp` in
-   the future and later than the selected token's `exp`. Do not save a login
-   page, error response, malformed token, or response that fails to extend expiry.
+   `expires_at`. Decode the returned JWT and require the same exact `iss`
+   and an embedded `exp` later than the current time and the selected token's
+   `exp`. Preserve the selected file if the response fails any of these checks.
 3. Save the validated JSON to a temporary file in the selected file's directory,
    with mode `0600` from creation, then atomically replace that selected file
    (for example, `os.replace`). Preserve the original on validation or write
@@ -190,9 +192,9 @@ Attempt automatic renewal at most once per task. If it fails, preserve the
 original file and report a sanitized reason; continue authorized API requests
 while that credential remains valid and accepted. If a new token still expires
 within seven days, report its short lifetime rather than repeatedly renewing.
-For missing, malformed, expired, or rejected credentials, guide the user through
-step 2. A fresh valid token that is still rejected requires access/admin help,
-not a renewal loop.
+For a missing, malformed, expired, or rejected credential, use the enrollment
+path for the selected issuer. Step 2 describes legacy enrollment. A freshly
+issued credential that the API rejects requires access help.
 
 ### 5. Make A Read-Only Request
 

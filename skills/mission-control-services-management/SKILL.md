@@ -26,8 +26,8 @@ Use this skill for services deployed through the `mission_control` repository on
   handoff. This is a catalog UI action, distinct from a backend service restart or
   host operation. If the browser is unavailable, use the same authenticated
   `POST /api/admin/workflows/reload` action and verify the definitions and versions.
-- Routine local service-account JWT renewal within seven days of embedded
-  expiry is expected credential maintenance: follow
+- Routine renewal of a legacy Auth0 service-account JWT within seven days
+  of embedded expiry is expected credential maintenance. Follow
   [access-and-auth.md](references/access-and-auth.md), renew without asking for
   confirmation, and notify the user afterward.
 - After Compose or proxy changes, run `make test`.
