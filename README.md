@@ -777,7 +777,7 @@ services:
 
 Use the `--env` option in combination with the `--copy` option as needed to set up the environment for your containerized application.
 
-If your service uses `braingeneerspy` and needs a JWT service-account token at runtime, do not copy `/secrets/service-accounts/config.json` into `braingeneers/iot/service_account/config.json`. Long-running unattended services should instead mount the refreshed secret maintained by `service-account-jwt-token-refresh`:
+For unattended `braingeneerspy` services that rely on the shared JWT, use `/secrets/braingeneers-jwt-service-account-token/config.json` for the startup copy:
 
 ```yaml
     command:
@@ -787,7 +787,7 @@ If your service uses `braingeneerspy` and needs a JWT service-account token at r
       - "your_app.py"
 ```
 
-`/secrets/service-accounts/config.json` is not the regularly refreshed runtime token source. The `service-account-jwt-token-refresh` service updates the `braingeneers-jwt-service-account-token` Kubernetes secret daily, and that is the correct secret to mount for non-interactive services that rely on `braingeneerspy`.
+`service-account-jwt-token-refresh` updates the `braingeneers-jwt-service-account-token` Kubernetes Secret daily. The shared volume is a startup snapshot from `secret-fetcher`, and `--copy` takes a second snapshot when the application starts. Before changing token lifetime or retiring a credential, verify that each running consumer can renew independently or receives and loads the updated credential.
 
 ### Commit the Changes
 
@@ -973,7 +973,7 @@ Bridge-issuer endpoints:
 - token endpoint:
   - `https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers/protocol/openid-connect/token`
 
-For services deployed under `mission_control`, the usual pattern is different from local interactive use: do not depend on manual `braingeneerspy` token bootstrap inside the container. Instead, mount `/secrets/braingeneers-jwt-service-account-token/config.json` to `braingeneers/iot/service_account/config.json`. That secret is refreshed daily by the `service-account-jwt-token-refresh` service and is the expected source for unattended service-to-service access.
+For unattended `mission_control` services that rely on the shared JWT, use the `braingeneers-jwt-service-account-token` startup path above. The publisher, Secret materialization, and application credential reload are separate steps. Verify a protected request after the consumer has adopted the updated token.
 
 ## Security considerations
 All services exist on an internal docker network named `braingeneers-net`, this is inaccessible to the outside

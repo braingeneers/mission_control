@@ -77,6 +77,16 @@ Unattended `braingeneerspy` services should use the refreshed token at:
 raw `/secrets/service-accounts/config.json` runtime pattern unless an existing
 service deliberately depends on it and the tradeoff is documented.
 
+The shared volume is materialized when `secret-fetcher` starts. An entrypoint
+`--copy` seeds that application container at startup. Verify the running
+consumer's independent renewal or receipt and use of an updated credential
+before changing the token lifetime.
+
+When a delivery process atomically replaces a credential file and a running
+application needs to reread it, mount the containing directory read-only in
+the application. A single-file bind can retain the old file after replacement.
+A named tmpfs needs to be seeded again after its last mount closes.
+
 This runtime token is distinct from the NRP-hosted LLM API key and from MCP
 backend bearer tokens. Load `hosted-llms.md` or the MCP authentication guidance
 instead of substituting credentials.
