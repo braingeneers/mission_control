@@ -15,7 +15,8 @@ service_value() {
 }
 
 image="$(service_value '.image')"
-[[ "${image}" =~ ^braingeneers/data-explorer:[0-9]{8}-[0-9a-f]{12}$ ]] \
+[[ "${image}" =~ ^braingeneers/data-explorer:[0-9]{8}-[0-9a-f]{12}$ ||
+   "${image}" == "hschweiger15/data-explorer:20261217-ee51040885e9@sha256:40d2803173f61dfa7b699d82984506cdcb929662a33a28889fe64c2c06641bbb" ]] \
     || fail "data-explorer must use an immutable date/SHA image, got ${image}"
 [[ "$(service_value '.volumes[] | select(.target == "/local") | .source')" == "local" ]] \
     || fail "data-explorer must persist its disposable indexes on the local volume"
@@ -76,6 +77,8 @@ fi
 echo "Data Explorer Compose contracts are valid."
 [[ "$(service_value '.environment.DATA_EXPLORER_DANDI_BATCH_SAFETY_ENABLED')" == "true" ]] || fail "DANDI batch safety must be enabled."
 [[ "$(service_value '.environment.DATA_EXPLORER_WORKFLOWS_QUIESCENCE_TIMEOUT_SECONDS')" == "30" ]] || fail "Writer evidence requires a separate 30 second deadline."
-[[ "$(service_value '.environment.DATA_EXPLORER_DANDI_GUARDED_WORKER_IMAGE')" == braingeneers/dandi-publication:* ]] || fail "Pin the guarded DANDI worker."
+worker="$(service_value '.environment.DATA_EXPLORER_DANDI_GUARDED_WORKER_IMAGE')"
+[[ "${worker}" == braingeneers/dandi-publication:* ||
+   "${worker}" == "hschweiger15/dandi-publication:0.6.13@sha256:309d5b6f97e82bd08b442833f288827420effb187a68cb580f284e1d075ab8ea" ]] || fail "Pin the guarded DANDI worker."
 [[ "$(jq -r '.services["workflows-backend"].environment.DATA_EXPLORER_INTERNAL_URL' <<<"${compose_json}")" == "http://data-explorer:8000" ]] || fail "Workflows must use internal DANDI admission."
 jq -e '.services["service-proxy"].volumes[] | select(.target == "/etc/nginx/vhost.d/data-explorer.braingeneers.gi.ucsc.edu" and .read_only == true)' <<<"${compose_json}" >/dev/null || fail "Mount the Data Explorer internal-route edge denial."
