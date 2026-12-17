@@ -8,7 +8,7 @@ from uuid import UUID
 
 from flask import Flask, Response, abort, g, redirect, render_template, request, url_for
 
-from audit import AccountRemovalPending, Audit
+from audit import AccountArchived, AccountRemovalPending, Audit
 from invitation_web import add_invitation_routes
 from keycloak import Keycloak, KeycloakError
 
@@ -89,6 +89,9 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         memberships = keycloak.user_groups(actor)
         if lab not in memberships:
             abort(403)
+        with audit.connection() as connection:
+            if audit.is_archived(connection, actor):
+                abort(403)
         g.approver = approver in memberships
 
     @app.after_request
@@ -112,7 +115,9 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         show_invites = g.approver and invites is not None
         if tab == "invitations" and not show_invites:
             abort(403)
-        if tab not in {"all", "members", "pending", "invitations"}:
+        if tab == "deleted" and not g.approver:
+            abort(403)
+        if tab not in {"all", "members", "pending", "invitations", "deleted"}:
             abort(400)
 
         query = request.args.get("q", "").strip()[:160]
@@ -125,17 +130,21 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
             ]
 
         active = keycloak.group_members(lab)
+        archived = audit.archived_subjects()
         approval_history = audit.admitted_subjects() if g.approver and tab != "invitations" else set()
         role_members = {group_id: keycloak.group_members(group_id) for group_id in roles} if tab != "invitations" else {}
         users = []
-        counts = {"all": 0, "members": 0, "pending": 0, "invitations": len(invite_rows)}
+        counts = {"all": 0, "members": 0, "pending": 0, "invitations": len(invite_rows), "deleted": 0}
         for user in keycloak.users():
             user_id = user["id"]
             admitted = user_id in active
             status = "members" if admitted else "pending"
-            counts["all"] += 1
+            if user_id in archived:
+                status = "deleted"
             counts[status] += 1
-            if tab in {"all", status}:
+            if status != "deleted":
+                counts["all"] += 1
+            if tab == status or (tab == "all" and status != "deleted"):
                 name = " ".join(filter(None, (user.get("firstName"), user.get("lastName"))))
                 name = name or user.get("email") or user["username"]
                 if query.casefold() in f'{name} {user.get("email", "")}'.casefold():
@@ -146,6 +155,8 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         return render_template("directory.html", users=users, lab=lab, roles=roles, tab=tab, query=query,
                                counts=counts, changed=request.args.get("changed") == "1",
                                deleted=request.args.get("deleted") == "1",
+                               archived=request.args.get("archived") == "1",
+                               restored=request.args.get("restored") == "1",
                                show_invites=show_invites, invitations=invitations,
                                invited=request.args.get("invited") == "1")
 
@@ -154,6 +165,34 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         if not g.approver:
             abort(403)
         return render_template("activity.html", events=audit.latest())
+
+    @app.post("/users/<uuid:subject>/archive")
+    def account_archive(subject):
+        subject_id = str(subject)
+        if not g.approver or subject_id == g.actor["id"] or request.headers.get("Origin") != ORIGIN:
+            abort(403)
+        action = request.form.get("action")
+        if action not in {"archive", "restore"}:
+            abort(400)
+        target = keycloak.user(subject_id)
+        if target is None or not target.get("email") or not keycloak.is_linked(subject_id):
+            abort(404)
+        if request.form.get("email") != target["email"]:
+            abort(409)
+        archive = action == "archive"
+        with audit.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if audit.is_archived(connection, subject_id) != archive:
+                if (audit.has_unresolved_access_change(connection, subject_id) or keycloak.user_groups(subject_id)
+                        or (archive and not audit.has_admission_history(connection, subject_id))):
+                    return render_template(
+                        "error.html", title="This account cannot be moved",
+                        detail="Clear its access and roles, and resolve any pending access changes before trying again.",
+                    ), 409
+                audit.record_archive_change(connection, g.actor, target, archive)
+        if archive:
+            return redirect(url_for("directory", tab="deleted", archived=1), code=303)
+        return redirect(url_for("directory", tab="pending", restored=1), code=303)
 
     @app.route("/users/<uuid:subject>/delete", methods=("GET", "POST"))
     def delete_pending_account(subject):
@@ -222,6 +261,9 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
 
         try:
             event_id = audit.start(g.actor, target, managed[group_id], action)
+        except AccountArchived:
+            return render_template("error.html", title="Account is archived",
+                                   detail="Restore the account from Deleted accounts before changing access."), 409
         except AccountRemovalPending:
             return render_template("error.html", title="Account removal is unresolved",
                                    detail="Reload the directory and review the pending account before granting access."), 409

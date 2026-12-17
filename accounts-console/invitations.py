@@ -124,7 +124,8 @@ class Invitations:
             subject_id = subject["id"]
             if (invitation is None or not subject_id or invitation["email"] != normalized_email(subject["email"])
                     or invitation["bound_subject"] not in (None, subject_id)
-                    or self.audit.has_pending_removal(connection, subject_id)):
+                    or self.audit.has_pending_removal(connection, subject_id)
+                    or self.audit.is_archived(connection, subject_id)):
                 raise InvitationUnavailable()
             if invitation["bound_subject"] is None:
                 event_id = connection.execute("""
@@ -149,7 +150,8 @@ class Invitations:
             # transaction rolls back, the earlier, committed binding still holds.
             connection.execute("BEGIN IMMEDIATE")
             invitation = self._pending(connection, digest)
-            if invitation is None or invitation["bound_subject"] != subject["id"]:
+            if (invitation is None or invitation["bound_subject"] != subject["id"]
+                    or self.audit.is_archived(connection, subject["id"])):
                 raise InvitationUnavailable()
             outcome = "Already applied" if apply() is False else "Applied"
             finished_at = timestamp()

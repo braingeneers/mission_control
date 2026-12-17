@@ -280,3 +280,22 @@ still needs to be deployed, follow its full sequence, including the pilot
 proxy recreation. Test with a disposable pending profile. Confirm that the
 profile disappears, the deletion appears in **Access history**, and the same
 CILogon identity can begin a fresh sign-in.
+
+## Archive a former member
+
+Remove the person's lab access and any remaining groups before choosing
+**Archive account**. The profile moves to **Deleted accounts**, available
+to approvers, and is excluded from the regular directory and its counts.
+The Keycloak profile, CILogon link, invitations, and access history are
+retained. The revoked lab group remains the admission control in Keycloak.
+Accounts blocks approval and invitation redemption while the profile is
+archived.
+
+In **Deleted accounts**, choose **Restore account** to return the profile
+to **Awaiting approval**. Use **Approve access** separately if the person
+should regain lab access.
+
+Archiving is stored in Accounts access history. Recreate only
+`accounts-console` and retain its audit volume. An earlier Accounts
+release will show those inactive accounts in its ordinary directory, so
+review archived profiles before approving access while on that release.

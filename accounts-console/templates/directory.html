@@ -9,8 +9,10 @@
 </div>
 {% if changed %}<p class="notice" role="status">Access saved.</p>{% endif %}
 {% if deleted %}<p class="notice" role="status">Pending account deleted.</p>{% endif %}
+{% if archived %}<p class="notice" role="status">Account moved to Deleted accounts. Its profile and access history are saved.</p>{% endif %}
+{% if restored %}<p class="notice" role="status">Account restored to Awaiting approval.</p>{% endif %}
 {% if invited %}<p class="notice" role="status">Invitation email queued.</p>{% endif %}
-{% if show_invites %}
+{% if show_invites and tab != 'deleted' %}
 <form class="invite" method="post" action="{{ url_for('invitation.send') }}">
   <label for="invite-email">Invite by email</label>
   <input id="invite-email" name="email" type="email" required maxlength="254" placeholder="researcher@ucsc.edu">
@@ -22,6 +24,7 @@
     <nav aria-label="Lab access views">
       {% set tabs = [('all', 'Everyone'), ('members', 'Members'), ('pending', 'Awaiting approval')] %}
       {% if show_invites %}{% set tabs = tabs + [('invitations', 'Invitations')] %}{% endif %}
+      {% if g.approver %}{% set tabs = tabs + [('deleted', 'Deleted accounts')] %}{% endif %}
       {% for key, label in tabs %}
         <a class="tab{% if key == tab %} selected{% endif %}" href="{{ url_for('directory', tab=key, q=query or None) }}"{% if key == tab %} aria-current="page"{% endif %}>{{ label }} <span>{{ counts[key] }}</span></a>
       {% endfor %}
@@ -37,22 +40,24 @@
   {% if tab == 'invitations' %}
     {% include "invitations.html" %}
   {% elif users %}
+  {% set show_roles = roles and tab != 'deleted' %}
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th scope="col">Name</th><th scope="col">Access</th>{% if roles %}<th scope="col">Roles</th>{% endif %}{% if g.approver %}<th scope="col">Actions</th>{% endif %}</tr>
+        <tr><th scope="col">Name</th><th scope="col">Access</th>{% if show_roles %}<th scope="col">Roles</th>{% endif %}{% if g.approver %}<th scope="col">Actions</th>{% endif %}</tr>
       </thead>
       <tbody>
       {% for user in users %}
         <tr>
           <th scope="row">{{ user.name }}{% if user.email %}<span class="secondary">{{ user.email }}</span>{% endif %}</th>
           <td>
-            {% if user.admitted and user.verified %}<span class="status active">Member</span>
+            {% if tab == 'deleted' %}<span class="status">Archived</span>
+            {% elif user.admitted and user.verified %}<span class="status active">Member</span>
             {% elif not user.enabled %}<span class="status">Disabled</span>
             {% elif not user.verified %}<span class="status pending">Email unverified</span>
             {% else %}<span class="status pending">Pending approval</span>{% endif %}
           </td>
-          {% if roles %}
+          {% if show_roles %}
           <td>
             {% for group_id, role in roles.items() %}
               {% if group_id in user.roles %}<span class="status">{{ role }}</span>{% endif %}
@@ -67,6 +72,7 @@
           {% endif %}
           {% if g.approver %}
           <td>
+            {% if tab != 'deleted' %}
             {% if (user.admitted and user.id != g.actor.id) or (not user.admitted and user.verified) %}
               <form method="post" action="{{ url_for('membership', subject=user.id, group=lab) }}">
               {% if user.admitted %}<button class="danger" name="action" value="revoke">Remove access</button>
@@ -75,6 +81,14 @@
             {% endif %}
             {% if not user.admitted and not user.previously_approved and not user.roles and user.email %}
               <a class="button danger" href="{{ url_for('delete_pending_account', subject=user.id) }}">Delete pending account</a>
+            {% endif %}
+            {% endif %}
+            {% if tab == 'deleted' or (not user.admitted and user.previously_approved and not user.roles and user.email) %}
+              <form method="post" action="{{ url_for('account_archive', subject=user.id) }}">
+                <input type="hidden" name="email" value="{{ user.email }}">
+                {% if tab == 'deleted' %}<button class="subtle" name="action" value="restore">Restore account</button>
+                {% else %}<button class="subtle" name="action" value="archive">Archive account</button>{% endif %}
+              </form>
             {% endif %}
           </td>
           {% endif %}

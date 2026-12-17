@@ -113,6 +113,13 @@ class AccountsTest(unittest.TestCase):
             data={"email": email if email is not None else self.directory.records[subject]["email"]},
         )
 
+    def archive(self, subject=GUEST, actor=ADMIN, action="archive", email=None, origin=ORIGIN):
+        return self.client.post(
+            f"/users/{subject}/archive", base_url=ORIGIN,
+            headers={"Origin": origin, "X-Forwarded-User": actor},
+            data={"action": action, "email": email if email is not None else self.directory.records[subject]["email"]},
+        )
+
     def test_member_can_read_but_cannot_mutate(self):
         page = self.get("/", MEMBER)
         self.assertEqual(page.status_code, 200)
@@ -207,6 +214,70 @@ class AccountsTest(unittest.TestCase):
         self.assertNotIn(f"/users/{MEMBER}/delete".encode(), self.get("/?tab=pending", ADMIN).data)
         self.assertEqual(self.delete(subject=MEMBER).status_code, 409)
         self.assertEqual(self.directory.deleted, [])
+
+    def test_archiving_hides_a_revoked_member_and_restore_requires_new_approval(self):
+        self.assertEqual(self.change().status_code, 303)
+        self.assertEqual(self.change(action="revoke").status_code, 303)
+        account = dict(self.directory.records[GUEST])
+        result = self.archive()
+        self.assertEqual((result.status_code, result.location), (303, "/?tab=deleted&archived=1"))
+        self.assertEqual(self.archive().status_code, 303)
+        for actor in (MEMBER, ADMIN):
+            for tab in ("all", "members", "pending"):
+                response = self.get(f"/?tab={tab}&q=guest", actor)
+                self.assertNotIn(b"guest@example.org", response.data)
+                self.assertIn(b"Everyone <span>3</span>", response.data)
+                self.assertIn(b"Awaiting approval <span>1</span>", response.data)
+        self.assertEqual(self.get("/?tab=deleted", MEMBER).status_code, 403)
+        deleted = self.get("/?tab=deleted&q=guest", ADMIN)
+        self.assertIn(b"Deleted accounts <span>1</span>", deleted.data)
+        self.assertIn(b"guest@example.org", deleted.data)
+        self.assertIn(b"Restore account", deleted.data)
+        self.assertNotIn(b"Approve access", deleted.data)
+        self.assertNotIn(b"Delete pending account", deleted.data)
+        self.assertEqual(self.change().status_code, 409)
+        self.assertEqual(self.delete(subject=GUEST).status_code, 409)
+        self.assertEqual(self.archive(actor=MEMBER, action="restore").status_code, 403)
+        self.directory.memberships[GUEST].add(LAB)
+        self.assertEqual(self.get("/", GUEST).status_code, 403)
+        self.assertEqual(self.archive(action="restore").status_code, 409)
+        self.directory.memberships[GUEST].remove(LAB)
+
+        result = self.archive(action="restore")
+        self.assertEqual((result.status_code, result.location), (303, "/?tab=pending&restored=1"))
+        self.assertEqual(self.archive(action="restore").status_code, 303)
+        restored = self.get(result.location, ADMIN)
+        self.assertIn(b"guest@example.org", restored.data)
+        self.assertIn(b"Approve access", restored.data)
+        self.assertEqual(self.directory.records[GUEST], account)
+        self.assertEqual(self.directory.memberships[GUEST], set())
+        self.assertEqual(self.directory.deleted, [])
+        self.assertEqual(self.get("/", GUEST).status_code, 403)
+        self.assertEqual(self.change().status_code, 303)
+        self.assertEqual(self.get("/", GUEST).status_code, 200)
+        self.assertEqual([(row["action"], row["actor"], row["subject"], row["outcome"])
+                          for row in reversed(self.audit.latest())],
+                         [(action, ADMIN, GUEST, "Applied")
+                          for action in ("grant", "revoke", "archive account", "restore account", "grant")])
+
+    def test_archive_write_guards_preserve_active_and_uncertain_accounts(self):
+        self.assertEqual(self.archive(actor=MEMBER).status_code, 403)
+        self.assertEqual(self.archive(origin="null").status_code, 403)
+        self.assertEqual(self.archive(subject=ADMIN).status_code, 403)
+        self.assertEqual(self.archive(email="old@example.org").status_code, 409)
+        self.assertEqual(self.archive(subject=UNLINKED).status_code, 404)
+        self.assertEqual(self.archive(subject=UNVERIFIED).status_code, 409)
+        self.assertEqual(self.change().status_code, 303)
+        self.assertEqual(self.change(group=ROLE).status_code, 303)
+        self.assertEqual(self.archive().status_code, 409)
+        self.assertEqual(self.change(action="revoke").status_code, 303)
+        self.assertEqual(self.archive().status_code, 409)
+        self.assertEqual(self.change(group=ROLE, action="revoke").status_code, 303)
+        for action in ("grant", "revoke", "accept invitation", "delete pending account"):
+            change = self.audit.start(self.directory.records[ADMIN], self.directory.records[GUEST], "Lab access", action)
+            self.assertEqual(self.archive().status_code, 409)
+            self.audit.finish(change, "Rejected")
+        self.assertEqual(self.audit.archived_subjects(), set())
 
     def test_uncertain_deletion_retains_audit_and_blocks_grant_until_resolved(self):
         self.directory.delete_failure = KeycloakError()
@@ -381,6 +452,25 @@ class InviteBrowserTest(unittest.TestCase):
         self.assertEqual(revoke.status_code, 303)
         self.assertEqual(self.submit_mailbox_link(link).status_code, 410)
         self.assertEqual(self.directory.writes, [])
+
+    def test_existing_invitation_cannot_grant_access_while_subject_is_archived(self):
+        self.configure_mailbox_proof()
+        self.assertEqual(self.send().status_code, 303)
+        [(_, link)] = self.sent
+        headers = {"X-Forwarded-User": ADMIN, "Origin": ORIGIN}
+        membership = f"/users/{GUEST}/groups/{LAB}"
+        for action in ("grant", "revoke"):
+            self.assertEqual(self.client.post(membership, base_url=ORIGIN, headers=headers,
+                                              data={"action": action}).status_code, 303)
+        self.assertEqual(self.client.post(f"/users/{GUEST}/archive", base_url=ORIGIN, headers=headers,
+                                          data={"action": "archive", "email": "guest@example.org"}).status_code, 303)
+        writes = list(self.directory.writes)
+        events = [dict(row) for row in self.audit.latest()]
+        self.assertEqual(self.submit_mailbox_link(link).status_code, 200)
+        self.assertEqual(self.client.get(self.callback, base_url=ORIGIN).status_code, 403)
+        self.assertEqual(self.directory.writes, writes)
+        self.assertEqual([dict(row) for row in self.audit.latest()], events)
+        self.assertEqual(self.submit_mailbox_link(link).status_code, 200)
 
     def test_outstanding_invite_and_disabled_proof_both_use_native_verification(self):
         self.assertEqual(self.send().status_code, 303)
