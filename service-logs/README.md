@@ -33,9 +33,11 @@ with `service-proxy` and checks that incoming UI and API requests come from
 that proxy. The standard CILogon/Auth0 proxy authentication grants access
 to the UI and API.
 
-Masking covers common credential formats, and arbitrary private data can still
-appear in logs. Use diagnostic search terms because the proxy can record
-searches in its access log.
+The collector masks common credential formats and query strings on OAuth2
+Proxy callbacks, Keycloak broker callbacks, and Keycloak login actions.
+Masking applies to snapshots, while Docker retains the original logs according
+to its logging policy. Use diagnostic search terms because the proxy can
+record searches in its access log.
 
 ## Build and test
 

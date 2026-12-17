@@ -89,6 +89,38 @@ class CollectorTest(unittest.TestCase):
             self.assertEqual(contents["status"], "partial")
             self.assertLess(len(contents["entries"]), len(rows))
 
+    def test_keycloak_queries_are_masked_in_access_and_error_snapshots(self):
+        timestamp = b"2026-12-01T01:02:03.123456789Z "
+        broker = "/realms/braingeneers-web/broker/cilogon/endpoint"
+        login = "/realms/braingeneers-web/login-actions/first-broker-login"
+        discovery = "/realms/braingeneers-web/.well-known/openid-configuration"
+        body = frame(
+            1, timestamp + f'"GET {broker}?code=fixture&state=fixture HTTP/2.0" 302\n'.encode(),
+        )
+        body += frame(
+            2,
+            timestamp + (
+                f'upstream closed, request: "POST {login}?session_code=fixture&execution=fixture HTTP/2.0", '
+                f'referrer: "https://broker.example{broker}?code=fixture&state=fixture"\n'
+            ).encode(),
+        )
+        body += frame(1, timestamp + f'"GET {discovery}?probe=fixture HTTP/2.0" 200\n'.encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            collect, "SNAPSHOT_DIR", Path(directory),
+        ), patch.object(collect, "docker_get", return_value=("application/vnd.docker.multiplexed-stream", body)):
+            rows, reduced = collect.read_logs("a" * 64)
+            collect.publish("service-proxy", "ready", rows)
+            snapshot = json.loads((Path(directory) / "service-proxy.json").read_bytes())
+
+        self.assertFalse(reduced)
+        self.assertEqual([(entry["stream"], entry["message"]) for entry in snapshot["entries"]], [
+            ("stdout", f'"GET {broker}?[redacted] HTTP/2.0" 302'),
+            ("stderr", f'upstream closed, request: "POST {login}?[redacted] HTTP/2.0", '
+                       f'referrer: "https://broker.example{broker}?[redacted]"'),
+            ("stdout", f'"GET {discovery}?probe=fixture HTTP/2.0" 200'),
+        ])
+
 
 class WebTest(unittest.TestCase):
     def setUp(self):

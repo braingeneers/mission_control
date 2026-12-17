@@ -32,7 +32,10 @@ CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
 BEARER = re.compile(r"(?i)\b(?:Bearer|Basic)[ \t]+[a-z0-9._~+/=-]+")
 JWT = re.compile(r"\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+\b")
 COOKIE_LINE = re.compile(r"(?i)(\b(?:set-)?cookie:\s*).+")
-OAUTH_CALLBACK_QUERY = re.compile(r"""(?i)(/oauth2/callback\?)[^\s"'<>]+""")
+AUTH_FLOW_QUERY = re.compile(
+    r"""(?i)((?:/oauth2/callback|/realms/[^\s/?#"'<>]+/"""
+    r"""(?:broker/[^\s/?#"'<>]+/endpoint|login-actions/[^\s/?#"'<>]+))\?)[^\s"'<>]+"""
+)
 URI_PASSWORD = re.compile(r"(://[^\s/:]+:)[^\s/@]+(@)")
 LABELED_SECRET = re.compile(
     r"""(?i)(["']?\b(?:password|passwd|aws_secret_access_key|client_secret|"""
@@ -120,7 +123,7 @@ def clean_message(message):
     message = COOKIE_LINE.sub(r"\1[redacted]", message)
     message = BEARER.sub("[redacted]", message)
     message = JWT.sub("[redacted]", message)
-    message = OAUTH_CALLBACK_QUERY.sub(r"\1[redacted]", message)
+    message = AUTH_FLOW_QUERY.sub(r"\1[redacted]", message)
     message = URI_PASSWORD.sub(r"\1[redacted]\2", message)
     message = LABELED_SECRET.sub(r"\1[redacted]", message)
     if len(message) > MAX_MESSAGE:
