@@ -1,0 +1,5 @@
+# Apply after docker-compose.keycloak-browser.yaml, at the cutover checkpoint.
+services:
+  service-proxy:
+    volumes:
+      - ./service-proxy/service-logs.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/service-logs.braingeneers.gi.ucsc.edu:ro

@@ -273,3 +273,64 @@ in the rollout record.
 
 To withdraw the canary, stop only `oauth2-proxy-keycloak` and verify the
 ordinary routes. The pilot never changes their upstream authorization service.
+## Service Logs browser cutover
+
+The Service Logs trial uses a separate Keycloak browser proxy and private,
+nonpersistent Redis. The viewer, its offline collector, Accounts and the
+legacy bearer validator keep their existing authentication wiring. The operator
+reviews the Service Logs reader roster and rollback access before the switch.
+
+In the **Braingeneers Web** realm, add
+`https://service-logs.braingeneers.gi.ucsc.edu/oauth2/callback` to the existing
+`mission-control-web` client's **Valid redirect URIs**. Retain its existing
+callbacks. Confirm that the current `oauth2-proxy-keycloak` client environment
+is materialized on GI. The new proxy uses that existing client environment
+with its own host-only cookie name and Redis store.
+
+On GI, pull and start only the new backend services with the preparation
+configuration. This command leaves the running edge on its existing policy.
+
+```sh
+prep() {
+  docker compose -f docker-compose.yaml -f docker-compose.keycloak-browser.yaml "$@"
+}
+trial() {
+  prep -f docker-compose.keycloak-service-logs.yaml "$@"
+}
+
+docker compose exec -T secret-fetcher test -s /secrets/oauth2-proxy-keycloak/oauth2.env &&
+prep pull keycloak-browser-redis oauth2-proxy-keycloak-browser &&
+prep up -d --no-deps --pull never --wait keycloak-browser-redis oauth2-proxy-keycloak-browser &&
+trial config -q
+```
+
+Before recreating the shared edge, compare the existing server's image ID
+with the locally tagged image. Stop for review if the IDs differ. Preserve
+the running edge version during both the trial and rollback.
+
+```sh
+test "$(docker inspect --format '{{.Image}}' service-proxy)" = \
+     "$(docker image inspect --format '{{.Id}}' nginxproxy/nginx-proxy:latest)" &&
+trial up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+trial exec -T service-proxy nginx -t
+```
+
+Open Service Logs in a fresh browser and verify CILogon sign-in with an
+approved account, loading the catalog and finding a known log message.
+Verify that a verified CILogon account without lab access receives a denial.
+Repeat the approved browser read after the five-minute refresh window.
+Confirm that the existing service-account JWT still reads `/api/services`
+and a bounded `/api/logs` response, and confirm Accounts and an unchanged
+Auth0 hostname still respond as before. A Redis cold start requires fresh
+Service Logs sign-in. Check the Service Logs running image and verify fresh
+snapshots separately from the edge switch.
+
+If acceptance fails, restore the explicit Auth0 bind. Confirm the old
+anonymous redirect and the service-account reads before removing the new
+browser services. Reconcile the selected Compose model before any later
+shared edge recreation.
+
+```sh
+prep up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+prep exec -T service-proxy nginx -t
+```
