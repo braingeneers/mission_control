@@ -68,6 +68,12 @@ is Workflows-specific and must not be generalized to another application.
   its length makes authenticated POST, PUT, and PATCH requests hang.
 - After changing an authenticated vhost or `_location`, inspect it for
   location-level `proxy_set_header` directives and run `make test`.
+- When rolling back a private vhost to shared authentication, bind
+  `service-proxy/default` at the exact hostname's vhost target. Removing a
+  host-specific bind can leave an empty file in the shared `vhost.d` volume,
+  which nginx-proxy selects instead of the default by filename. Verify the
+  mounted policy, the anonymous authentication response, and an authorized
+  request after recreation.
 
 ## Public Web
 
