@@ -338,10 +338,13 @@ prep up -d --no-deps --pull never --force-recreate --wait service-proxy &&
 prep exec -T service-proxy nginx -t
 ```
 
-### Service Logs machine trial edge rollback
+### Service Logs machine-token pilot
 
-Before preparing the module-enabled edge, record the running image ID and its
-registry digest from GI.
+This pilot adds a private Keycloak bearer verifier for Service Logs. The
+preparation step keeps the current browser and Auth0 bearer policy. Use the
+`prep` and `trial` functions from the browser cutover. Before approving the
+module-enabled image or changing the shared edge, record the running image ID
+and its registry digest from GI.
 
 ```sh
 stock_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
@@ -359,11 +362,80 @@ stock_ref_id=$(docker image inspect --format '{{.Id}}' "$MISSION_CONTROL_KEYCLOA
 test "$stock_ref_id" = "$stock_edge_id"
 ```
 
-For a routing-only rollback, drop the machine activation overlay and keep the
-machine preparation overlay. This restores the Keycloak browser and Auth0
-bearer policy. For a binary rollback, keep the browser trial overlays, omit
-both machine overlays, and apply the stock image override. The command
-recreates only the edge.
+#### Prepare the edge
+
+After approval, set `MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE` to the published
+digest for the module-enabled image built and verified against that stock
+image. Pull the two artifacts and start only the private verifier.
+
+```sh
+machine_prepared() {
+  MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE="$MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE" \
+    trial -f docker-compose.keycloak-machine.yaml "$@"
+}
+machine_active() {
+  machine_prepared -f docker-compose.keycloak-service-logs-machine.yaml "$@"
+}
+
+printf '%s\n' "$MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE" |
+  grep -Eq '@sha256:[0-9a-f]{64}$' &&
+machine_prepared config -q &&
+machine_prepared pull service-proxy oauth2-proxy-keycloak-machine &&
+machine_prepared up -d --no-deps --pull never --wait oauth2-proxy-keycloak-machine
+```
+
+Before recreating the edge, confirm that it still runs the recorded stock
+image. Then recreate only that service.
+
+```sh
+stock_ref_id=$(docker image inspect --format '{{.Id}}' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE") &&
+running_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
+test "$running_edge_id" = "$stock_ref_id" &&
+prepared_edge_id=$(docker image inspect --format '{{.Id}}' "$MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE") &&
+machine_prepared up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+running_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
+test "$running_edge_id" = "$prepared_edge_id" &&
+machine_prepared exec -T service-proxy nginx -t
+```
+
+Compare Service Logs browser sign-in and legacy catalog and log reads with
+the preflight results. Confirm Accounts and the Auth0 control still work.
+Proceed to activation after those checks pass.
+
+#### Activate Service Logs machine authentication
+
+Enroll the pilot client and check its issued credential as described in
+[the broker runbook](../oauth2-broker/README.md#service-logs-machine-token-pilot).
+Then switch the Service Logs vhost using the verified prepared edge image.
+
+```sh
+running_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
+test "$running_edge_id" = "$prepared_edge_id" &&
+machine_active config -q &&
+machine_active up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+running_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
+test "$running_edge_id" = "$prepared_edge_id" &&
+machine_active exec -T service-proxy nginx -t
+```
+
+Check that both the pilot and Auth0 credentials read the catalog and a
+bounded log result. Observe a pilot renewal before the original token
+expires, verify that the renewed token still reads both endpoints, and
+confirm that the expired token is denied without a redirect. Recheck the browser
+search and nonmember denial, Accounts, and the unchanged Auth0 control.
+
+#### Roll back the machine pilot
+
+For a routing-only rollback, recreate the edge with the preparation overlay.
+This restores the Keycloak browser and Auth0 bearer policy.
+
+```sh
+machine_prepared up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+machine_prepared exec -T service-proxy nginx -t
+```
+
+For a binary rollback, keep the browser trial overlays, omit both machine
+overlays, and apply the stock image override. This recreates only the edge.
 
 ```sh
 stock_trial() {
