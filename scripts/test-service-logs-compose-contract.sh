@@ -4,7 +4,9 @@ set -euo pipefail
 docker compose --profile service-logs -p service-logs-contract config --format json |
     python3 -c '
 import json
+from pathlib import Path
 import re
+import subprocess
 import sys
 
 config = json.load(sys.stdin)
@@ -33,5 +35,27 @@ assert {(v["source"], v["target"], v.get("read_only", False)) for v in collector
     ("service-logs-snapshots", "/snapshots", False),
 }
 assert config["volumes"]["service-logs-snapshots"]["driver_opts"]["type"] == "tmpfs"
+
+target = "/etc/nginx/vhost.d/service-logs.braingeneers.gi.ucsc.edu"
+
+def edge_policy(model):
+    mounts = [volume for volume in model["services"]["service-proxy"]["volumes"] if volume["target"] == target]
+    assert len(mounts) == 1, "Service Logs requires one explicit vhost policy mount"
+    [mount] = mounts
+    assert mount["type"] == "bind" and mount["read_only"]
+    return Path(mount["source"]).resolve()
+
+baseline = Path("service-proxy/default").resolve()
+assert edge_policy(config) == baseline
+command = [
+    "docker", "compose", "--profile", "service-logs", "-p", "service-logs-contract",
+    "-f", "docker-compose.yaml", "-f", "docker-compose.keycloak-browser.yaml",
+]
+prepared = json.loads(subprocess.check_output([*command, "config", "--format", "json"]))
+assert edge_policy(prepared) == baseline
+trial = json.loads(subprocess.check_output([
+    *command, "-f", "docker-compose.keycloak-service-logs.yaml", "config", "--format", "json",
+]))
+assert edge_policy(trial) == Path("service-proxy/service-logs.braingeneers.gi.ucsc.edu").resolve()
 print("Service logs collection, storage, and authenticated ingress wiring passed")
 '

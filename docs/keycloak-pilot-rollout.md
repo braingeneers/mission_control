@@ -273,6 +273,7 @@ in the rollout record.
 
 To withdraw the canary, stop only `oauth2-proxy-keycloak` and verify the
 ordinary routes. The pilot never changes their upstream authorization service.
+
 ## Service Logs browser cutover
 
 The Service Logs trial uses a separate Keycloak browser proxy and private,
@@ -309,8 +310,9 @@ with the locally tagged image. Stop for review if the IDs differ. Preserve
 the running edge version during both the trial and rollback.
 
 ```sh
-test "$(docker inspect --format '{{.Image}}' service-proxy)" = \
-     "$(docker image inspect --format '{{.Id}}' nginxproxy/nginx-proxy:latest)" &&
+running=$(docker inspect --format '{{.Image}}' service-proxy) &&
+tagged=$(docker image inspect --format '{{.Id}}' nginxproxy/nginx-proxy:latest) &&
+test "$running" = "$tagged" &&
 trial up -d --no-deps --pull never --force-recreate --wait service-proxy &&
 trial exec -T service-proxy nginx -t
 ```
@@ -325,10 +327,11 @@ Auth0 hostname still respond as before. A Redis cold start requires fresh
 Service Logs sign-in. Check the Service Logs running image and verify fresh
 snapshots separately from the edge switch.
 
-If acceptance fails, restore the explicit Auth0 bind. Confirm the old
-anonymous redirect and the service-account reads before removing the new
-browser services. Reconcile the selected Compose model before any later
-shared edge recreation.
+If acceptance fails, restore the explicit Auth0 bind with \`prep\`. The base
+Compose file also binds the same Auth0 policy for a routine proxy recreation.
+Confirm the old anonymous redirect and service-account reads before removing
+the new browser services. Use the trial overlay on future proxy recreations
+while keeping the Service Logs trial active.
 
 ```sh
 prep up -d --no-deps --pull never --force-recreate --wait service-proxy &&

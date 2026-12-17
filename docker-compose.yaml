@@ -127,6 +127,8 @@ services:
       - ./service-proxy/auth.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/auth.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/auth-keycloak.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/auth-keycloak.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/accounts.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/accounts.braingeneers.gi.ucsc.edu:ro
+      # Retain the exact Auth0 policy mount when the Service Logs trial overlay is omitted.
+      - ./service-proxy/default:/etc/nginx/vhost.d/service-logs.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/service-accounts.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/service-accounts.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/oauth2.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/oauth2.braingeneers.gi.ucsc.edu:ro
       - ./service-proxy/uploader.braingeneers.gi.ucsc.edu:/etc/nginx/vhost.d/uploader.braingeneers.gi.ucsc.edu:ro
