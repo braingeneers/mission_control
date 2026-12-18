@@ -1,0 +1,23 @@
+# Start the private personal-bearer verifier with the existing machine pilot.
+services:
+  oauth2-proxy-keycloak-workstation:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6-alpine@sha256:398b6e2ee5b8c9d61ae8f099236568b9eae9cdc28f5645542bb1e03d57d477ed
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        head -c 32 /dev/urandom > /tmp/keycloak-workstation-cookie
+        exec /bin/oauth2-proxy --config=/etc/oauth2-proxy/workstation.cfg
+    volumes:
+      - ./oauth2-proxy/keycloak-workstation.cfg:/etc/oauth2-proxy/workstation.cfg:ro
+    networks:
+      - keycloak-machine-validation
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:4180/ready"]
+      interval: 10s
+      timeout: 4s
+      retries: 6

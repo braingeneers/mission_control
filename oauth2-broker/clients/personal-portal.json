@@ -1,0 +1,56 @@
+{
+  "clientId": "mission-control-token-portal",
+  "name": "Braingeneers personal token portal",
+  "protocol": "openid-connect",
+  "enabled": false,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "serviceAccountsEnabled": false,
+  "authorizationServicesEnabled": false,
+  "fullScopeAllowed": false,
+  "webOrigins": [],
+  "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email"
+  ],
+  "optionalClientScopes": [],
+  "protocolMappers": [
+    {
+      "name": "Mission Control workstation audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {
+        "included.custom.audience": "mission-control-workstation-api",
+        "access.token.claim": "true",
+        "id.token.claim": "false"
+      }
+    },
+    {
+      "name": "Lab group membership",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-group-membership-mapper",
+      "config": {
+        "claim.name": "groups",
+        "full.path": "true",
+        "access.token.claim": "true",
+        "id.token.claim": "false"
+      }
+    }
+  ],
+  "publicClient": false,
+  "clientAuthenticatorType": "client-secret",
+  "standardFlowEnabled": true,
+  "consentRequired": false,
+  "redirectUris": [
+    "https://service-accounts.braingeneers.gi.ucsc.edu/generate_token/keycloak/callback"
+  ],
+  "attributes": {
+    "access.token.lifespan": "900",
+    "oauth2.device.authorization.grant.enabled": "false",
+    "oidc.ciba.grant.enabled": "false",
+    "standard.token.exchange.enabled": "false",
+    "pkce.code.challenge.method": "S256",
+    "client_credentials.use_refresh_token": "false"
+  }
+}

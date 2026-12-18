@@ -41,7 +41,12 @@ function select(request) {
 
 function selectMachine(request) {
   const route = select(request);
-  return route === '/_auth_workstation' ? '/_auth_invalid' : route;
+  // The Service Logs workstation overlay sets a server-owned flag. The
+  // machine-only policy has no such flag and continues to deny personal
+  // credentials even if the private workstation verifier is running.
+  return route === '/_auth_workstation' &&
+    request.variables.keycloak_workstation_enabled !== '1'
+    ? '/_auth_invalid' : route;
 }
 
 export default { select, selectMachine };

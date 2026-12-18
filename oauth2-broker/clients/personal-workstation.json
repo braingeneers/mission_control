@@ -1,0 +1,52 @@
+{
+  "clientId": "mission-control-workstation",
+  "name": "Braingeneers command-line sign-in",
+  "protocol": "openid-connect",
+  "enabled": false,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "serviceAccountsEnabled": false,
+  "authorizationServicesEnabled": false,
+  "fullScopeAllowed": false,
+  "webOrigins": [],
+  "defaultClientScopes": [
+    "basic",
+    "profile",
+    "email"
+  ],
+  "optionalClientScopes": [],
+  "protocolMappers": [
+    {
+      "name": "Mission Control workstation audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "config": {
+        "included.custom.audience": "mission-control-workstation-api",
+        "access.token.claim": "true",
+        "id.token.claim": "false"
+      }
+    },
+    {
+      "name": "Lab group membership",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-group-membership-mapper",
+      "config": {
+        "claim.name": "groups",
+        "full.path": "true",
+        "access.token.claim": "true",
+        "id.token.claim": "false"
+      }
+    }
+  ],
+  "publicClient": true,
+  "standardFlowEnabled": false,
+  "consentRequired": true,
+  "redirectUris": [],
+  "attributes": {
+    "access.token.lifespan": "300",
+    "oauth2.device.authorization.grant.enabled": "true",
+    "oidc.ciba.grant.enabled": "false",
+    "standard.token.exchange.enabled": "false",
+    "client_credentials.use_refresh_token": "false"
+  }
+}

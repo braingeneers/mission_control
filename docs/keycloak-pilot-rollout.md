@@ -459,3 +459,93 @@ Verify the Service Logs browser route, legacy bearer reads, Accounts, and the
 unchanged Auth0 control. Keep the stock image override on any further edge
 recreation during rollback. Remove the private machine verifier separately
 after verifying the restored edge.
+
+### Personal access tokens on Service Logs
+
+This pilot enables the confidential token portal client and public CLI device
+client in Braingeneers Web using the definitions under
+`oauth2-broker/clients/personal-*.json`. The portal returns the existing
+`access_token` and `expires_at` JSON format at
+`https://service-accounts.braingeneers.gi.ucsc.edu/generate_token/keycloak`.
+The legacy token URL and its issuance behavior continue throughout the trial.
+The workstation verifier requires a verified email and membership of
+`/lab-web`. Only Service Logs accepts the new audience during this pilot.
+Use a separate SDK configuration directory to keep the pilot credentials
+away from existing applications until those applications have migrated.
+
+The operator provisions the new client secret in Kubernetes namespace
+`braingeneers`, Secret `service-accounts-keycloak`, key `client-secret`,
+then refreshes the existing secret-fetcher. The legacy Auth0 environment
+stays in its existing Secret. On GI, from the Mission Control checkout,
+use the existing machine-active configuration and both personal overlays.
+
+```sh
+machine_active() {
+  docker compose -f docker-compose.yaml -f docker-compose.keycloak-browser.yaml \
+    -f docker-compose.keycloak-service-logs.yaml -f docker-compose.keycloak-machine.yaml \
+    -f docker-compose.keycloak-service-logs-machine.yaml "$@"
+}
+personal() {
+  machine_active -f docker-compose.keycloak-workstation.yaml \
+    -f docker-compose.keycloak-service-logs-workstation.yaml \
+    -f docker-compose.keycloak-token-portal.yaml "$@"
+}
+```
+
+Before the first portal recreation, retain the running service-account image
+under a local rollback tag. Keep that tag until the pilot is accepted. If
+retrying after an activation attempt, retain the original saved tag.
+
+```sh
+docker compose exec -T secret-fetcher test -s /secrets/service-accounts-keycloak/client-secret &&
+  personal config -q &&
+  personal pull service-accounts oauth2-proxy-keycloak-workstation &&
+  personal up -d --no-deps --pull never --wait oauth2-proxy-keycloak-workstation
+```
+
+```sh
+if ! docker image inspect service-accounts:pre-keycloak-personal >/dev/null 2>&1; then
+  docker image tag "$(docker inspect --format '{{.Image}}' service-accounts)" service-accounts:pre-keycloak-personal
+fi
+personal up -d --no-deps --pull never --no-build --force-recreate --wait service-accounts &&
+  test "$(docker inspect --format '{{.Image}}' service-accounts)" = \
+    "$(docker image inspect --format '{{.Id}}' "$(personal config --images service-accounts)")"
+```
+
+The portal overlay probes the local application health endpoint. Compare the
+running service-account image ID with the configured published image. Before
+the shared edge recreation, confirm the incumbent machine and Auth0 routes
+continue to respond. Keep the running njs edge image and all previous
+overlays.
+
+```sh
+edge_id=$(docker image inspect --format '{{.Id}}' "$(personal config --images service-proxy)") &&
+  test "$(docker inspect --format '{{.Image}}' service-proxy)" = "$edge_id" &&
+  personal up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+  test "$(docker inspect --format '{{.Image}}' service-proxy)" = "$edge_id" &&
+  personal exec -T service-proxy nginx -t
+```
+
+Verify the existing Service Logs browser and Auth0/workload API paths,
+plus protected legacy token-portal health. Sign in to the personal portal
+through CILogon and compare the signed access-token expiry with its JSON
+wrapper. Use the issued token for the bounded Service Logs catalog and log
+reads. Exercise the SDK device sign-in and same-person refresh, observe
+the original token expire, and confirm acceptance of the renewed token.
+Continue using private local files for tokens and omit them from logs.
+
+For rollback, recreate the shared edge with the existing machine policy,
+then restore the retained application image with its legacy configuration.
+
+```sh
+machine_active up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+  machine_active exec -T service-proxy nginx -t &&
+  machine_active -f docker-compose.keycloak-token-portal-rollback.yaml \
+    up -d --no-deps --pull never --no-build --force-recreate --wait service-accounts &&
+  test "$(docker inspect --format '{{.Image}}' service-accounts)" = \
+    "$(docker image inspect --format '{{.Id}}' service-accounts:pre-keycloak-personal)"
+```
+
+Recheck the legacy portal health and both incumbent Service Logs API lanes.
+Disable the two pilot clients after successful rollback and remove the private
+workstation verifier when it is no longer routed.

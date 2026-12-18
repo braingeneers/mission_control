@@ -1,0 +1,5 @@
+# Select the local image retained by the operator before portal activation.
+services:
+  service-accounts:
+    build: !reset null
+    image: ${MISSION_CONTROL_SERVICE_ACCOUNTS_ROLLBACK_IMAGE:-service-accounts:pre-keycloak-personal}

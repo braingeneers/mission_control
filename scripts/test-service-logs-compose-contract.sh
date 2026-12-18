@@ -108,6 +108,100 @@ assert active_edge["networks"][network]["aliases"] == ["oauth2.braingeneers.gi.u
 assert validator["read_only"] and set(validator["networks"]) == {network}
 assert not any(validator.get(key) for key in ("ports", "environment", "env_file", "secrets"))
 
+machine_overlay = "docker-compose.keycloak-service-logs-machine.yaml"
+workstation_overlay = "docker-compose.keycloak-workstation.yaml"
+workstation_prepared = machine_model("-f", machine_overlay, "-f", workstation_overlay)
+workstation_active = machine_model("-f", machine_overlay, "-f", workstation_overlay,
+                                   "-f", "docker-compose.keycloak-service-logs-workstation.yaml")
+workstation_validator = "oauth2-proxy-keycloak-workstation"
+assert set(workstation_prepared["services"]) == set(active["services"]) | {workstation_validator}
+assert all(workstation_prepared["services"][name] == definition
+           for name, definition in active["services"].items())
+assert workstation_prepared["networks"] == active["networks"]
+assert edge_policy(workstation_prepared) == edge_policy(active)
+personal_verifier = workstation_prepared["services"][workstation_validator]
+assert personal_verifier["image"] == validator["image"]
+assert personal_verifier["read_only"] and set(personal_verifier["networks"]) == {network}
+assert not any(personal_verifier.get(key) for key in ("ports", "environment", "env_file", "secrets"))
+assert personal_verifier["tmpfs"] == ["/tmp"]
+assert [(Path(volume["source"]).name, volume["target"], volume["read_only"])
+        for volume in personal_verifier["volumes"]] == [
+    ("keycloak-workstation.cfg", "/etc/oauth2-proxy/workstation.cfg", True),
+]
+assert personal_verifier["healthcheck"] == validator["healthcheck"]
+assert set(workstation_active["services"]) == set(workstation_prepared["services"])
+assert all(workstation_active["services"][name] == definition
+           for name, definition in workstation_prepared["services"].items()
+           if name != "service-proxy")
+assert workstation_active["networks"] == workstation_prepared["networks"]
+assert edge_policy(workstation_active) == Path("service-proxy/service-logs-workstation.conf").resolve()
+workstation_edge = workstation_active["services"]["service-proxy"]
+assert {key: value for key, value in workstation_edge.items() if key != "volumes"} == {
+    key: value for key, value in active_edge.items() if key != "volumes"
+}
+personal_mounts = {volume["target"]: volume for volume in workstation_edge["volumes"]}
+assert all(personal_mounts[key] == value for key, value in after.items() if key != target)
+assert set(personal_mounts) - set(after) == {
+    "/etc/nginx/vhost.d/service-logs-machine-policy.conf",
+    "/etc/nginx/vhost.d/keycloak-workstation-auth.conf",
+}
+assert personal_mounts["/etc/nginx/vhost.d/service-logs-machine-policy.conf"]["source"] == after[target]["source"]
+assert all(personal_mounts[key]["read_only"] for key in set(personal_mounts) - set(after))
+assert {name for name, svc in workstation_active["services"].items() if network in svc.get("networks", {})} == {
+    "service-proxy", validator_name, workstation_validator
+}
+
+portal_environment = dict(environment)
+portal_environment.pop("MISSION_CONTROL_KEYCLOAK_TOKEN_PORTAL_IMAGE", None)
+portal_model = json.loads(subprocess.check_output(
+    [*machine_command, "-f", machine_overlay, "-f", workstation_overlay,
+     "-f", "docker-compose.keycloak-service-logs-workstation.yaml",
+     "-f", "docker-compose.keycloak-token-portal.yaml", "config", "--format", "json"],
+    env=portal_environment,
+))
+assert set(portal_model["services"]) == set(workstation_active["services"])
+assert portal_model["networks"] == workstation_active["networks"]
+assert all(portal_model["services"][name] == definition
+           for name, definition in workstation_active["services"].items()
+           if name not in {"service-proxy", "service-accounts"})
+portal = portal_model["services"]["service-accounts"]
+legacy = workstation_active["services"]["service-accounts"]
+assert re.fullmatch(r"braingeneers/service-accounts:[\w.-]+@sha256:[0-9a-f]{64}", portal["image"])
+assert "build" not in portal
+assert portal["healthcheck"]["test"][0] == "CMD"
+assert {key: value for key, value in portal.items()
+        if key not in {"image", "environment", "healthcheck"}} == {
+    key: value for key, value in legacy.items() if key not in {"build", "environment"}
+}
+assert portal["environment"] == dict(legacy["environment"],
+    PORTAL_KEYCLOAK_CLIENT_ID="mission-control-token-portal",
+    PORTAL_KEYCLOAK_CLIENT_SECRET_FILE="/secrets/service-accounts-keycloak/client-secret",
+    PORTAL_KEYCLOAK_CALLBACK="https://service-accounts.braingeneers.gi.ucsc.edu/generate_token/keycloak/callback",
+)
+portal_edge = portal_model["services"]["service-proxy"]
+assert {key: value for key, value in portal_edge.items() if key != "volumes"} == {
+    key: value for key, value in workstation_edge.items() if key != "volumes"
+}
+portal_mounts = {volume["target"]: volume for volume in portal_edge["volumes"]}
+portal_target = "/etc/nginx/vhost.d/service-accounts.braingeneers.gi.ucsc.edu"
+assert all(portal_mounts[key] == value for key, value in personal_mounts.items() if key != portal_target)
+assert portal_mounts[portal_target]["read_only"]
+assert Path(portal_mounts[portal_target]["source"]).name == "keycloak-token-portal.conf"
+assert set(portal_mounts) == set(personal_mounts) | {portal_target}
+portal_rollback_environment = dict(environment)
+portal_rollback_environment.pop("MISSION_CONTROL_SERVICE_ACCOUNTS_ROLLBACK_IMAGE", None)
+portal_rollback = json.loads(subprocess.check_output(
+    [*machine_command, "-f", machine_overlay, "-f", "docker-compose.keycloak-token-portal-rollback.yaml",
+     "config", "--format", "json"], env=portal_rollback_environment,
+))
+restored = portal_rollback["services"]["service-accounts"]
+assert restored["image"] == "service-accounts:pre-keycloak-personal"
+assert "build" not in restored
+assert {key: value for key, value in restored.items() if key != "image"} == {
+    key: value for key, value in legacy.items() if key != "build"
+}
+assert {**portal_rollback, "services": {**portal_rollback["services"], "service-accounts": legacy}} == active
+
 rollback_image = "nginxproxy/nginx-proxy@sha256:" + "1" * 64
 rollback_environment = dict(os.environ, MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE=rollback_image)
 rollback = json.loads(subprocess.check_output(

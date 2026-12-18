@@ -2,11 +2,17 @@
 services:
   service-accounts:
     build: !reset null
-    image: ${MISSION_CONTROL_KEYCLOAK_TOKEN_PORTAL_IMAGE:?Supply the published Keycloak token portal image digest}
+    image: ${MISSION_CONTROL_KEYCLOAK_TOKEN_PORTAL_IMAGE:-braingeneers/service-accounts:20261217-f5da0fdbb5f1@sha256:2125c0c1fe76cfa1e18181172f1d8bdcf87094c747ed758d66fd7ea8b9660ddb}
     environment:
       PORTAL_KEYCLOAK_CLIENT_ID: "mission-control-token-portal"
       PORTAL_KEYCLOAK_CLIENT_SECRET_FILE: "/secrets/service-accounts-keycloak/client-secret"
       PORTAL_KEYCLOAK_CALLBACK: "https://service-accounts.braingeneers.gi.ucsc.edu/generate_token/keycloak/callback"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/healthz', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
 
   service-proxy:
     volumes:

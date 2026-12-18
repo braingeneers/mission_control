@@ -1,0 +1,7 @@
+# Apply after the existing machine activation and workstation preparation overlays.
+services:
+  service-proxy:
+    volumes:
+      - ./service-proxy/service-logs-workstation.conf:/etc/nginx/vhost.d/service-logs.braingeneers.gi.ucsc.edu:ro
+      - ./service-proxy/service-logs-machine.conf:/etc/nginx/vhost.d/service-logs-machine-policy.conf:ro
+      - ./service-proxy/keycloak-workstation-auth.conf:/etc/nginx/vhost.d/keycloak-workstation-auth.conf:ro
