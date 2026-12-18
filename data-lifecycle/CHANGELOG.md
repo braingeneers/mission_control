@@ -25,3 +25,4 @@
 2026-12-15 | v50 | isolate recovery namespaces and add the bounded immutable generation pilot and source-independent restore worker.
 2026-12-16 | v51 | verify exact source generations, preserve replacement bytes in immutable archive copies, reconcile recovery receipts, and fail closed on incomplete evidence.
 2026-12-18 | v52 | bound and parallelize generation preflight using existing worker controls, report preflight progress, and preserve the complete-plan guard before transfers.
+2026-12-18 | v53 | flag unsafe raw source spellings even when normalized archive metadata and enrolled source identities match; preserve explicit ambiguity and fail-closed publication.

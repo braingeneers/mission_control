@@ -120,6 +120,10 @@ Legacy archive integrity checks use metadata. For catalog-backed generations,
 the archive audit verifies the exact source identity and the archived object's
 size, source-generation metadata, and native SHA-256 checksum against the
 sealed receipt. Recovery can verify the complete SHA-256 over restored bytes.
+Every eligible raw source spelling containing control characters is included
+in the audit, including unchanged enrolled keys whose normalized archive
+metadata matches. Distinct spellings with one canonical key remain
+ambiguous findings. Neither condition permits an inferred successful copy.
 
 The issues CSV records canonical keys, machine-readable reasons, and the live
 source and archive measurements available for each finding. The summary

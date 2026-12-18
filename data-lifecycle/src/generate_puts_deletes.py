@@ -170,14 +170,17 @@ def load_config_file(config_path):
 
 
 def identify_source_key_issues(raw_keys, trimmed_keys, canonical_keys):
-    # Check only identities for which normalization changed an actual spelling.
     # Repeated copies of the very same spelling do not create an alias.
-    changed = canonical_keys.notna() & raw_keys.ne(canonical_keys).fillna(False)
+    has_canonical = canonical_keys.notna() & canonical_keys.ne('').fillna(False)
+    changed = has_canonical & raw_keys.ne(canonical_keys).fillna(False)
     selected = canonical_keys.isin(canonical_keys[changed].unique())
     spellings = pd.DataFrame({'key': canonical_keys[selected], 'raw': raw_keys[selected]}).drop_duplicates()
     ambiguous = spellings.loc[spellings['key'].duplicated(keep=False), 'key']
-    trimmed = canonical_keys[changed & raw_keys.ne(trimmed_keys).fillna(False)]
-    issues = dict.fromkeys(trimmed, 'source_key_unverifiable')
+    trimmed = changed & raw_keys.ne(trimmed_keys).fillna(False)
+    # Normalization can silently remove control characters. Inspect the raw
+    # inventory even when enrollment and normalized archive metadata match.
+    unsafe = has_canonical & raw_keys.str.contains(UNSAFE_KEY, na=False)
+    issues = dict.fromkeys(canonical_keys[trimmed | unsafe], 'source_key_unverifiable')
     issues.update(dict.fromkeys(ambiguous, 'source_key_ambiguous'))
     return issues
 

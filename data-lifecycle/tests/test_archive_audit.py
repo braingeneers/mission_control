@@ -1,4 +1,5 @@
 import csv
+import gzip
 import io
 import json
 import sys
@@ -111,6 +112,89 @@ class SelectCandidates(unittest.TestCase):
                 'fixture/raw/file-with-trailing-space': 'source_key_unverifiable',
             })
             self.assertEqual(json.loads(summary.read_text())['status'], 'failed')
+
+    def test_unsafe_raw_spellings_are_reported_even_with_matching_archive_and_enrollment(self):
+        from generate_puts_deletes import main as compare
+        from source_generation_plan import file_sha256, load_generation_plan
+        from source_inventory_snapshot import IDENTITY_COLUMNS
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / 'policy.yaml'
+            config.write_text(
+                'backup:\n  include_paths: ["s3://fixture/"]\n'
+                'deletion:\n  s3_expire_days: 730\n  cold_storage_expire_days: 1825\n  notification_days: 60\n'
+            )
+            raw_keys = sorted((
+                'fixture/raw/in\rternal.nwb', 'fixture/raw/unarch\rived.nwb',
+                'fixture/raw/colli\rsion.nwb', 'fixture/raw/collision.nwb',
+                'fixture/raw/line\nbreak.nwb', 'fixture/raw/new.nwb',
+                'fixture/raw/．/dot.nwb', 'fixture/raw/s3:/valid.nwb',
+                'fixture/skip/NOBACKUP', 'fixture/skip/unsafe\rname.nwb',
+                'fixture/ignored/unsafe\rname.nwb',
+            ))
+            source = root / 'online.csv'
+            identities = root / 'source-identities.csv.gz'
+            rows = [(STAMP.isoformat(), key, 0 if key.endswith('/NOBACKUP') else 42) for key in raw_keys]
+            with source.open('w', encoding='utf-8', newline='') as stream:
+                csv.writer(stream).writerows(rows)
+            with gzip.open(identities, 'wt', encoding='utf-8', newline='') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(IDENTITY_COLUMNS)
+                writer.writerows((*row, '"etag"') for row in rows)
+            archive = root / 'glacier.csv'
+            archive.write_text(
+                f'archive,fixture/raw/internal.nwb,42,{STAMP.isoformat()},DEEP_ARCHIVE\n'
+                f'archive,fixture/raw/./dot.nwb,42,{STAMP.isoformat()},DEEP_ARCHIVE\n'
+                f'archive,fixture/raw/s3://valid.nwb,42,{STAMP.isoformat()},DEEP_ARCHIVE\n'
+            )
+            expected = {
+                'fixture/raw/internal.nwb': 'source_key_unverifiable',
+                'fixture/raw/unarchived.nwb': 'source_key_unverifiable',
+                'fixture/raw/collision.nwb': 'source_key_ambiguous',
+                'fixture/raw/line\nbreak.nwb': 'source_key_unverifiable',
+            }
+            for enrolled in (False, True):
+                with self.subTest(enrolled=enrolled):
+                    puts, candidates = root / 'puts.txt', root / 'candidates.csv'
+                    generation = {} if not enrolled else {
+                        'source_identities': identities, 'generation_baseline': identities,
+                        'generation_baseline_sha256': file_sha256(identities),
+                        'generation_plan': root / 'generation-plan.csv',
+                    }
+                    compare(
+                        config, source, archive, puts, root / 'deletes.txt', root / 'badkeys.tsv',
+                        root / 'notifications.csv', root / 'cleanup-window.csv', root / 'cleanup-summary.csv',
+                        root / 'cleanup-slack.txt', comparison_summary_output=root / 'comparison-summary.json',
+                        progress_interval_seconds=0, archive_audit_candidates=candidates,
+                        archive_audit_exclude=('s3://fixture/ignored/',), **generation,
+                    )
+                    self.assertEqual(puts.read_text().splitlines(), ['fixture/raw/new.nwb'])
+                    with candidates.open(newline='') as stream:
+                        self.assertEqual(
+                            {row['bucket_key']: row['source_key_issue'] for row in csv.DictReader(stream)},
+                            expected,
+                        )
+                    if enrolled:
+                        self.assertEqual(load_generation_plan(root / 'generation-plan.csv'), {})
+                    issues = root / 'issues.csv'
+                    summary = root / 'summary.json'
+                    with ArchiveAuditReport(issues, summary) as audit:
+                        audit.verify_candidates(candidates, {'fixture/raw/new.nwb'}, self.fail, self.fail,
+                                                workers=2, pending_limit=2)
+                    with issues.open(newline='') as stream:
+                        self.assertEqual({row['bucket_key']: row['reason'] for row in csv.DictReader(stream)},
+                                         expected)
+                    self.assertEqual(json.loads(summary.read_text())['status'], 'failed')
+
+            # The legacy comparison without an archive audit still uses its
+            # established normalized PUT list; the new findings are audit-only.
+            compare(
+                config, source, archive, puts, root / 'deletes.txt', root / 'badkeys.tsv',
+                root / 'notifications.csv', root / 'cleanup-window.csv', root / 'cleanup-summary.csv',
+                root / 'cleanup-slack.txt', progress_interval_seconds=0,
+            )
+            self.assertIn('fixture/raw/unarchived.nwb', puts.read_text().splitlines())
 
     def test_raw_shared_key_candidates_include_equal_size_old_archives(self):
         source = io.StringIO(
