@@ -1,4 +1,4 @@
-ARG NGINX_PROXY_BASE=nginxproxy/nginx-proxy@sha256:5e816ce86a3f675e9c48f5062dab4cf9636ca358ea2ca96ee86f87799416f7a4
+ARG NGINX_PROXY_BASE=nginxproxy/nginx-proxy@sha256:5db4ea300c191de258734751d74edbd85de8faf8be0b3d8216ab067b730630ad
 FROM ${NGINX_PROXY_BASE}
 
 RUN test -r /usr/lib/nginx/modules/ngx_http_js_module.so \
