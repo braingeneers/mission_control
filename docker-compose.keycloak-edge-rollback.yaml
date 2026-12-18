@@ -1,4 +1,4 @@
 # Apply with the browser trial overlays and omit both machine overlays.
 services:
   service-proxy:
-    image: ${MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE:?Supply the recorded stock edge image digest}
+    image: ${MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE:-nginxproxy/nginx-proxy@sha256:5db4ea300c191de258734751d74edbd85de8faf8be0b3d8216ab067b730630ad}

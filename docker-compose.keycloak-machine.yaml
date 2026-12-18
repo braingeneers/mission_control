@@ -1,7 +1,7 @@
 # Prepare the private verifier and load njs while Service Logs keeps its browser policy.
 services:
   service-proxy:
-    image: ${MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE:?Supply the validated module-enabled edge image}
+    image: ${MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE:-braingeneers/service-proxy:20261217-534f64deda78@sha256:c96ec00d2a7560fa775b7ce48caa8ff4637ee8982e07be83c7a9b288cd10b0b2}
     networks:
       keycloak-machine-validation:
         aliases:

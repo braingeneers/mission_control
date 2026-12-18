@@ -351,11 +351,12 @@ stock_edge_id=$(docker inspect --format '{{.Image}}' service-proxy) &&
 docker image inspect "$stock_edge_id" --format '{{json .RepoDigests}}'
 ```
 
-Set `MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE` to the recorded
-`nginxproxy/nginx-proxy@sha256:…` reference. Confirm that it resolves locally
-to the running stock image ID before replacing the edge.
+The rollback overlay pins the stock reference recorded for this trial.
+Confirm that it resolves locally to the running stock image ID before
+replacing the edge.
 
 ```sh
+MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE=nginxproxy/nginx-proxy@sha256:5db4ea300c191de258734751d74edbd85de8faf8be0b3d8216ab067b730630ad
 printf '%s\n' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE" |
   grep -Eq '@sha256:[0-9a-f]{64}$' &&
 stock_ref_id=$(docker image inspect --format '{{.Id}}' "$MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE") &&
@@ -364,9 +365,9 @@ test "$stock_ref_id" = "$stock_edge_id"
 
 #### Prepare the edge
 
-After approval, set `MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE` to the published
-digest for the module-enabled image built and verified against that stock
-image. Pull the two artifacts and start only the private verifier.
+The preparation overlay pins the published amd64 module-enabled image
+built and verified against that stock image. Pull the two artifacts and
+start only the private verifier.
 
 ```sh
 machine_prepared() {
@@ -377,6 +378,7 @@ machine_active() {
   machine_prepared -f docker-compose.keycloak-service-logs-machine.yaml "$@"
 }
 
+MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE=braingeneers/service-proxy:20261217-534f64deda78@sha256:c96ec00d2a7560fa775b7ce48caa8ff4637ee8982e07be83c7a9b288cd10b0b2
 printf '%s\n' "$MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE" |
   grep -Eq '@sha256:[0-9a-f]{64}$' &&
 machine_prepared config -q &&

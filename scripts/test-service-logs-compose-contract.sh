@@ -70,6 +70,14 @@ def machine_model(*args):
 
 machine_prepared = machine_model()
 active = machine_model("-f", "docker-compose.keycloak-service-logs-machine.yaml")
+default_environment = dict(os.environ)
+default_environment.pop("MISSION_CONTROL_KEYCLOAK_EDGE_IMAGE", None)
+default_environment.pop("MISSION_CONTROL_KEYCLOAK_ROLLBACK_IMAGE", None)
+published = json.loads(subprocess.check_output(
+    [*machine_command, "config", "--format", "json"], env=default_environment,
+))
+assert re.fullmatch(r"braingeneers/service-proxy:[\w.-]+@sha256:[0-9a-f]{64}",
+                    published["services"]["service-proxy"]["image"])
 assert edge_policy(machine_prepared) == browser
 assert edge_policy(active) == Path("service-proxy/service-logs-machine.conf").resolve()
 assert active["services"]["service-proxy"]["image"] == test_image
@@ -106,6 +114,12 @@ rollback = json.loads(subprocess.check_output(
     [*trial_command, "-f", "docker-compose.keycloak-edge-rollback.yaml", "config", "--format", "json"],
     env=rollback_environment,
 ))
+stock = json.loads(subprocess.check_output(
+    [*trial_command, "-f", "docker-compose.keycloak-edge-rollback.yaml", "config", "--format", "json"],
+    env=default_environment,
+))
+assert re.fullmatch(r"nginxproxy/nginx-proxy@sha256:[0-9a-f]{64}",
+                    stock["services"]["service-proxy"]["image"])
 trial["services"]["service-proxy"]["image"] = rollback_image
 assert rollback == trial, "Stock edge rollback must restore the browser trial with only the image changed"
 print("Service logs collection, storage, and authenticated ingress wiring passed")
