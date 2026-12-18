@@ -507,9 +507,11 @@ docker compose exec -T secret-fetcher test -s /secrets/service-accounts-keycloak
 if ! docker image inspect service-accounts:pre-keycloak-personal >/dev/null 2>&1; then
   docker image tag "$(docker inspect --format '{{.Image}}' service-accounts)" service-accounts:pre-keycloak-personal
 fi
-personal up -d --no-deps --pull never --no-build --force-recreate --wait service-accounts &&
+portal_image=$(personal config --format json service-accounts |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["service-accounts"]["image"])') &&
+  personal up -d --no-deps --pull never --no-build --force-recreate --wait service-accounts &&
   test "$(docker inspect --format '{{.Image}}' service-accounts)" = \
-    "$(docker image inspect --format '{{.Id}}' "$(personal config --images service-accounts)")"
+    "$(docker image inspect --format '{{.Id}}' "$portal_image")"
 ```
 
 The portal overlay probes the local application health endpoint. Compare the
