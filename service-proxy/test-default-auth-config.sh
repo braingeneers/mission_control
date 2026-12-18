@@ -97,3 +97,7 @@ docker run --rm --entrypoint sh --add-host oauth2-proxy:127.0.0.1 \
 docker run --rm --network none --entrypoint sh \
     --volume "${script_dir}:/etc/nginx/vhost.d:ro" --volume "${script_dir}:/test:ro" \
     nginxproxy/nginx-proxy:latest /test/test-keycloak-callback.sh
+
+docker run --rm --network none --entrypoint sh --add-host oauth2-proxy:127.0.0.1 \
+    --volume "${script_dir}:/etc/nginx/vhost.d:ro" --volume "${script_dir}:/test:ro" \
+    nginxproxy/nginx-proxy:latest /test/test-keycloak-token-portal.sh

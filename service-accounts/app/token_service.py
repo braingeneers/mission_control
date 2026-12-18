@@ -6,6 +6,7 @@ from typing import Any
 
 import requests
 from flask import Flask, jsonify, request
+from keycloak_portal import TokenServiceRequestHandler, register_keycloak_portal
 
 
 app = Flask(__name__)
@@ -104,5 +105,8 @@ def healthz():
     )
 
 
+register_keycloak_portal(app, _json_response, _format_utc)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="0.0.0.0", port=5000, request_handler=TokenServiceRequestHandler)

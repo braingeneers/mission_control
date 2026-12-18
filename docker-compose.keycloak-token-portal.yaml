@@ -1,0 +1,13 @@
+# Add after the base stack when the dedicated Keycloak portal client is ready.
+services:
+  service-accounts:
+    build: !reset null
+    image: ${MISSION_CONTROL_KEYCLOAK_TOKEN_PORTAL_IMAGE:?Supply the published Keycloak token portal image digest}
+    environment:
+      PORTAL_KEYCLOAK_CLIENT_ID: "mission-control-token-portal"
+      PORTAL_KEYCLOAK_CLIENT_SECRET_FILE: "/secrets/service-accounts-keycloak/client-secret"
+      PORTAL_KEYCLOAK_CALLBACK: "https://service-accounts.braingeneers.gi.ucsc.edu/generate_token/keycloak/callback"
+
+  service-proxy:
+    volumes:
+      - ./service-proxy/keycloak-token-portal.conf:/etc/nginx/vhost.d/service-accounts.braingeneers.gi.ucsc.edu:ro
