@@ -1484,6 +1484,7 @@ def main():
                             plan, put_keys, args.workers,
                             eligible_count=comparison['eligible_local_distinct_objects'],
                             max_upload_fraction=args.max_upload_fraction, blocked=blocked,
+                            max_pending_tasks=args.max_pending_tasks,
                         )
                     audit.generation_protection = {
                         'plan_sha256': comparison['generation_plan']['sha256'],

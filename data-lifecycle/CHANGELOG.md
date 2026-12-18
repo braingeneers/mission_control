@@ -24,3 +24,4 @@
 2026-12-15 | v48 | preserve nonzero objects named like listing prefixes, keep their backup checks separate from cleanup, and expose bounded source rejection diagnostics.
 2026-12-15 | v50 | isolate recovery namespaces and add the bounded immutable generation pilot and source-independent restore worker.
 2026-12-16 | v51 | verify exact source generations, preserve replacement bytes in immutable archive copies, reconcile recovery receipts, and fail closed on incomplete evidence.
+2026-12-18 | v52 | bound and parallelize generation preflight using existing worker controls, report preflight progress, and preserve the complete-plan guard before transfers.

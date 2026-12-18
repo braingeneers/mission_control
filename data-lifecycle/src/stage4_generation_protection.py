@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import datetime
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from uuid import UUID, uuid5
 
@@ -226,30 +227,52 @@ class GenerationProtection:
             results[item.source_key] = audit_result(reason, current or metadata)
         return results
 
-    def protect(self, plan, put_keys, workers, *, eligible_count, max_upload_fraction, blocked=None):
+    def preflight(self, planned, *, put_keys):
+        source_key, (change, expected) = planned
+        self.verified.pop(source_key, None)
+        generation, metadata, reason = self.source_observation(source_key)
+        if reason:
+            return audit_result(reason, metadata), None
+        if not expected.matches_generation(generation):
+            return audit_result('source_changed', metadata), None
+        existing = self.archived_proof(generation, metadata)
+        if existing is not None:
+            return existing, None
+        try:
+            canonical = change == 'new' and self.prefer_canonical(generation, source_key in put_keys)
+        except (BotoCoreError, ClientError):
+            return audit_result('archive_unreadable', metadata), None
+        return None, (generation, metadata, canonical)
+
+    def protect(self, plan, put_keys, workers, *, eligible_count, max_upload_fraction, blocked=None,
+                max_pending_tasks=None):
+        pending_limit = workers if max_pending_tasks is None else max_pending_tasks
+        require(pending_limit >= 1, 'Generation preflight requires a positive pending-task limit')
         results = dict(blocked or {})
-        pending = []
-        for source_key, (change, expected) in plan.items():
+        for source_key in results:
             self.verified.pop(source_key, None)
-            if source_key in results:
-                continue
-            generation, metadata, reason = self.source_observation(source_key)
-            if reason:
-                results[source_key] = audit_result(reason, metadata)
-                continue
-            if not expected.matches_generation(generation):
-                results[source_key] = audit_result('source_changed', metadata)
-                continue
-            existing = self.archived_proof(generation, metadata)
-            if existing is not None:
-                results[source_key] = existing
-                continue
-            try:
-                canonical = change == 'new' and self.prefer_canonical(generation, source_key in put_keys)
-            except (BotoCoreError, ClientError):
-                results[source_key] = audit_result('archive_unreadable', metadata)
-                continue
-            pending.append((generation, metadata, canonical))
+        pending = []
+        candidates = ((key, item) for key, item in plan.items() if key not in results)
+        check = partial(self.preflight, put_keys=put_keys)
+        checked = len(results)
+        next_report = 1000
+        # Consume each bounded batch in plan order, even when the HEADs
+        # complete out of order, so deterministic upload batches are preserved.
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while batch := list(islice(candidates, pending_limit)):
+                for (source_key, _), (outcome, candidate) in zip(batch, executor.map(check, batch)):
+                    if outcome is not None:
+                        results[source_key] = outcome
+                    else:
+                        pending.append(candidate)
+                checked += len(batch)
+                if checked >= next_report:
+                    print(f'Generation preflight: {checked}/{len(plan)} checked, '
+                          f'{len(pending)} pending captures', flush=True)
+                    next_report = (checked // 1000 + 1) * 1000
+        require(checked == len(plan), 'Generation preflight did not account for the complete plan')
+        print(f'Generation preflight complete: {checked}/{len(plan)} checked, '
+              f'{len(pending)} pending captures', flush=True)
         scientific_puts = {key for key in put_keys if key not in self.verified and not is_retention_marker(key)}
         required_writes = scientific_puts | {generation.source_key for generation, _, _ in pending}
         if len(required_writes) > len(scientific_puts):

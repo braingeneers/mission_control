@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import gzip
 from hashlib import sha256
@@ -5,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -341,6 +343,61 @@ class GenerationProtectionTest(unittest.TestCase):
         self.assertEqual(self.source.gets, 0)
         result = self.protect(self.worker(), self.plan('changed'), puts, eligible_count=4, max_upload_fraction=0.5)
         self.assertIsNone(result[SOURCE]['reason'])
+
+    def test_parallel_preflight_bounds_work_and_preserves_pending_order_before_guard(self):
+        keys = tuple(f'fixture/preflight-{index}' for index in range(7))
+        self.source.sources.update({key: Online(key.encode()) for key in keys})
+        plan = self.plan('changed', *keys)
+        # One key was blocked at projection; one is absent at live HEAD.
+        blocked = {keys[-1]: {'reason': 'source_changed'}}
+        del self.source.sources[keys[-2]]
+        worker = self.worker()
+        first, second = keys[:2]
+        second_checked = Event()
+        checked = []
+        limits = []
+        real_preflight = worker.preflight
+
+        def reverse_first_two(planned, **kwargs):
+            key, _ = planned
+            if key == first and not second_checked.wait(timeout=5):
+                self.fail('Preflight did not run the second key concurrently')
+            result = real_preflight(planned, **kwargs)
+            checked.append(key)
+            if key == second:
+                second_checked.set()
+            return result
+
+        class TrackingExecutor(ThreadPoolExecutor):
+            def map(self, fn, iterable):
+                items = list(iterable)
+                limits.append(len(items))
+                return super().map(fn, items)
+
+        with (patch('stage4_generation_protection.ThreadPoolExecutor', TrackingExecutor),
+              patch.object(worker, 'preflight', side_effect=reverse_first_two)):
+            with self.assertRaisesRegex(VerificationError, 'upload-fraction guard'):
+                worker.protect(plan, set(), 2, eligible_count=len(keys), max_upload_fraction=0.5,
+                               blocked=blocked, max_pending_tasks=3)
+            self.assertEqual(limits, [3, 3])
+            self.assertEqual(set(checked), set(keys[:-1]))
+            self.assertLess(checked.index(second), checked.index(first))
+            self.assertEqual(self.archive.writes, [])
+            self.assertEqual(self.source.catalog.writes, [])
+
+            limits.clear()
+            second_checked.clear()
+            checked.clear()
+            with patch.object(worker, 'capture_batch', wraps=worker.capture_batch) as capture:
+                outcomes = worker.protect(plan, set(), 2, eligible_count=len(keys), max_upload_fraction=1,
+                                          blocked=blocked, max_pending_tasks=3)
+            self.assertEqual(limits, [3, 3, 1])
+            self.assertEqual(list(outcomes), [keys[-1], keys[-2], *keys[:-2]])
+            self.assertEqual(outcomes[keys[-1]]['reason'], 'source_changed')
+            self.assertEqual(outcomes[keys[-2]]['reason'], 'source_missing')
+            self.assertTrue(all(outcomes[key]['reason'] is None for key in keys[:-2]))
+            batch, = capture.call_args.args
+            self.assertEqual([generation.source_key for generation, _, _ in batch], list(keys[:-2]))
 
     def test_verified_receipt_already_in_ordinary_put_plan_does_not_count_as_write(self):
         pending = 'fixture/pending'

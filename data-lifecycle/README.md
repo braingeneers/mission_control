@@ -157,6 +157,11 @@ exact source inventory, planned generations, checksum-verified coverage,
 and an issue report. A reviewed repair plan pins exact source identity and
 an aggregate byte cap. Stage 4 validates it against the configured roots
 and current source snapshot before attempting any generation capture.
+Generation preflight checks use the configured Stage 4 worker and
+pending-task limits and report checked and pending-capture counts. The
+preflight completes the entire plan and enforces the combined upload
+fraction guard before starting any new data transfers. Capture order
+remains deterministic across concurrent metadata checks.
 
 Run `python src/archive_generation_cli.py --help` in the worker image for the
 reviewed plan, restore status and verification commands. Cold recovery first
