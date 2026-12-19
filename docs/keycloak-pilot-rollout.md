@@ -500,10 +500,18 @@ print(json.load(sys.stdin)["services"]["service-accounts"]["image"])'
 }
 ```
 
-Before the first portal recreation, retain the running service-account image
-under the rollback overlay's local tag. Keep that tag until the pilot is
-accepted. Stop if any block fails. If the pilot already runs and the tag
-is missing, recover it from the verified pre-pilot image ID before retrying.
+Before replacing the only container that uses a local build, keep a private
+`docker image save` archive of its verified image ID outside Docker's cache.
+GI's [image cleanup](../docker-maintenance/README.md#policy) can prune
+unused images older than fourteen days even when tagged. Keep the archive
+and recorded ID through pilot acceptance. If cleanup removes the image,
+restore the archive with `docker image load` and confirm the ID before
+reapplying the rollback tag.
+
+The preparation below saves the running service-account image under the
+rollback overlay's local tag. Stop if any block fails. If the pilot already
+runs and the tag is missing, recover it from the verified pre-pilot image ID
+before retrying.
 
 ```sh
 docker compose exec -T secret-fetcher test -s /secrets/service-accounts-keycloak/client-secret &&
