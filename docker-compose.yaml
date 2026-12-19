@@ -1178,7 +1178,7 @@ services:
   # Braingeneers workflow launch and run-monitoring web app.
   # Images are built and pushed from github.com/braingeneers/workflows.
   workflows-backend:
-    image: braingeneers/workflows-backend:20261218-56699ad03b83
+    image: braingeneers/workflows-backend:20261218-b57b5ab7a824
     container_name: workflows-backend
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
@@ -1193,6 +1193,7 @@ services:
     expose:
       - "8000"
     environment:
+      NRP_REBOOT_VERIFICATION_ENABLED: "${NRP_REBOOT_VERIFICATION_ENABLED:-false}"
       GITHUB_APP_ID: "4307214"
       GITHUB_APP_PRIVATE_KEY_PATH: "/secrets/github-readonly/braingeneers-runtime-readonly.private-key.pem"
       GITHUB_APP_ORGANIZATION: "braingeneers"
@@ -1229,7 +1230,7 @@ services:
         condition: service_healthy
 
   workflows:
-    image: braingeneers/workflows-frontend:20261218-56699ad03b83
+    image: braingeneers/workflows-frontend:20261218-b57b5ab7a824
     container_name: workflows
     restart: unless-stopped
     expose:
