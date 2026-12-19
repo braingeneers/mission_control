@@ -490,11 +490,20 @@ personal() {
     -f docker-compose.keycloak-service-logs-workstation.yaml \
     -f docker-compose.keycloak-token-portal.yaml "$@"
 }
+portal_rollback() {
+  machine_active -f docker-compose.keycloak-token-portal-rollback.yaml "$@"
+}
+service_accounts_image() {
+  "$1" config --format json service-accounts |
+    python3 -c 'import json, sys
+print(json.load(sys.stdin)["services"]["service-accounts"]["image"])'
+}
 ```
 
 Before the first portal recreation, retain the running service-account image
-under a local rollback tag. Keep that tag until the pilot is accepted. If
-retrying after an activation attempt, retain the original saved tag.
+under the rollback overlay's local tag. Keep that tag until the pilot is
+accepted. Stop if any block fails. If the pilot already runs and the tag
+is missing, recover it from the verified pre-pilot image ID before retrying.
 
 ```sh
 docker compose exec -T secret-fetcher test -s /secrets/service-accounts-keycloak/client-secret &&
@@ -504,14 +513,26 @@ docker compose exec -T secret-fetcher test -s /secrets/service-accounts-keycloak
 ```
 
 ```sh
-if ! docker image inspect service-accounts:pre-keycloak-personal >/dev/null 2>&1; then
-  docker image tag "$(docker inspect --format '{{.Image}}' service-accounts)" service-accounts:pre-keycloak-personal
-fi
-portal_image=$(personal config --format json service-accounts |
-  python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["service-accounts"]["image"])') &&
-  personal up -d --no-deps --pull never --no-build --force-recreate --wait service-accounts &&
-  test "$(docker inspect --format '{{.Image}}' service-accounts)" = \
-    "$(docker image inspect --format '{{.Id}}' "$portal_image")"
+(
+  set -eu
+  portal_image=$(service_accounts_image personal)
+  rollback_image=$(service_accounts_image portal_rollback)
+  portal_id=$(docker image inspect --format '{{.Id}}' "$portal_image")
+  running_id=$(docker inspect --format '{{.Image}}' service-accounts)
+  saved=$(docker image ls --quiet --no-trunc "$rollback_image")
+  if [ "$running_id" != "$portal_id" ] && [ -z "$saved" ]; then
+    docker image tag "$running_id" "$rollback_image"
+  fi
+  saved_id=$(docker image inspect --format '{{.Id}}' "$rollback_image")
+  test "$saved_id" != "$portal_id"
+  if [ "$running_id" != "$portal_id" ]; then
+    test "$saved_id" = "$running_id"
+    personal up -d --no-deps --pull never --no-build \
+      --force-recreate --wait service-accounts
+  fi
+  test "$(docker inspect --format '{{.Image}}' service-accounts)" = "$portal_id"
+  test "$(docker inspect --format '{{.State.Health.Status}}' service-accounts)" = healthy
+)
 ```
 
 The portal overlay probes the local application health endpoint. Compare the
@@ -521,7 +542,12 @@ continue to respond. Keep the running njs edge image and all previous
 overlays.
 
 ```sh
-edge_id=$(docker image inspect --format '{{.Id}}' "$(personal config --images service-proxy)") &&
+rollback_image=$(service_accounts_image portal_rollback) &&
+  saved_id=$(docker image inspect --format '{{.Id}}' "$rollback_image") &&
+  running_id=$(docker inspect --format '{{.Image}}' service-accounts) &&
+  test "$saved_id" != "$running_id" &&
+  edge_image=$(personal config --images service-proxy) &&
+  edge_id=$(docker image inspect --format '{{.Id}}' "$edge_image") &&
   test "$(docker inspect --format '{{.Image}}' service-proxy)" = "$edge_id" &&
   personal up -d --no-deps --pull never --force-recreate --wait service-proxy &&
   test "$(docker inspect --format '{{.Image}}' service-proxy)" = "$edge_id" &&
@@ -536,16 +562,18 @@ reads. Exercise the SDK device sign-in and same-person refresh, observe
 the original token expire, and confirm acceptance of the renewed token.
 Continue using private local files for tokens and omit them from logs.
 
-For rollback, recreate the shared edge with the existing machine policy,
-then restore the retained application image with its legacy configuration.
+For rollback, resolve the retained application image before changing the
+edge. Restore the machine policy, then the application with its legacy
+configuration.
 
 ```sh
-machine_active up -d --no-deps --pull never --force-recreate --wait service-proxy &&
+rollback_image=$(service_accounts_image portal_rollback) &&
+  saved_id=$(docker image inspect --format '{{.Id}}' "$rollback_image") &&
+  machine_active up -d --no-deps --pull never --force-recreate --wait service-proxy &&
   machine_active exec -T service-proxy nginx -t &&
-  machine_active -f docker-compose.keycloak-token-portal-rollback.yaml \
-    up -d --no-deps --pull never --no-build --force-recreate --wait service-accounts &&
-  test "$(docker inspect --format '{{.Image}}' service-accounts)" = \
-    "$(docker image inspect --format '{{.Id}}' service-accounts:pre-keycloak-personal)"
+  portal_rollback up -d --no-deps --pull never --no-build \
+    --force-recreate --wait service-accounts &&
+  test "$(docker inspect --format '{{.Image}}' service-accounts)" = "$saved_id"
 ```
 
 Recheck the legacy portal health and both incumbent Service Logs API lanes.
