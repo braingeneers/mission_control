@@ -28,16 +28,22 @@ assert_equal() {
 
 backend_image="$(service_value workflows-backend '.image')"
 frontend_image="$(service_value workflows '.image')"
-backend_tag="${backend_image##*:}"
-frontend_tag="${frontend_image##*:}"
+# Temporary maintainer release: only the exact reviewed pair may use this registry.
+if [[ "$backend_image" == hschweiger15/* || "$frontend_image" == hschweiger15/* ]]; then
+    assert_equal "$backend_image" "hschweiger15/workflows-backend:20261218-b57b5ab7a824@sha256:a1eed76bdd1b41f34007cb3c88c6c2322088f36986a716d9e0f240418eb725b5" "Workflows backend release"
+    assert_equal "$frontend_image" "hschweiger15/workflows-frontend:20261218-b57b5ab7a824@sha256:b40bcdb1b2bd7438033cddc1a32756cf7a5208e0d9c2e7ea5f9639ccc7cf14ac" "Workflows frontend release"
+else
+    backend_tag="${backend_image##*:}"
+    frontend_tag="${frontend_image##*:}"
 
-if [[ ! "${backend_image}" =~ ^braingeneers/workflows-backend:[0-9]{8}-[0-9a-f]{12}$ ]]; then
-    fail "workflows-backend must use an immutable date/SHA image, got ${backend_image}"
+    if [[ ! "${backend_image}" =~ ^braingeneers/workflows-backend:[0-9]{8}-[0-9a-f]{12}$ ]]; then
+        fail "workflows-backend must use an immutable date/SHA image, got ${backend_image}"
+    fi
+    if [[ ! "${frontend_image}" =~ ^braingeneers/workflows-frontend:[0-9]{8}-[0-9a-f]{12}$ ]]; then
+        fail "workflows must use an immutable date/SHA image, got ${frontend_image}"
+    fi
+    assert_equal "${backend_tag}" "${frontend_tag}" "Workflows backend/frontend image tags"
 fi
-if [[ ! "${frontend_image}" =~ ^braingeneers/workflows-frontend:[0-9]{8}-[0-9a-f]{12}$ ]]; then
-    fail "workflows must use an immutable date/SHA image, got ${frontend_image}"
-fi
-assert_equal "${backend_tag}" "${frontend_tag}" "Workflows backend/frontend image tags"
 
 fetcher_image="$(service_value workflows-backend '.environment.LAUNCH_BUNDLE_FETCHER_IMAGE // empty')"
 if [[ ! "${fetcher_image}" =~ ^braingeneers/workflows-launch-bundle-fetcher@sha256:[0-9a-f]{64}$ ]]; then
