@@ -1178,7 +1178,7 @@ services:
   # Braingeneers workflow launch and run-monitoring web app.
   # Images are built and pushed from github.com/braingeneers/workflows.
   workflows-backend:
-    image: hschweiger15/workflows-backend:20261218-b57b5ab7a824@sha256:a1eed76bdd1b41f34007cb3c88c6c2322088f36986a716d9e0f240418eb725b5
+    image: braingeneers/workflows-backend:20261221-8697b916316c@sha256:1c6d51d1db4ada5eaee12ebecc81efb1654a248c1c8675135054467ebe5ff70d
     container_name: workflows-backend
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
@@ -1194,6 +1194,10 @@ services:
       - "8000"
     environment:
       NRP_REBOOT_VERIFICATION_ENABLED: "${NRP_REBOOT_VERIFICATION_ENABLED:-false}"
+      HEARTBEAT_MODE: "${WORKFLOWS_HEARTBEAT_MODE:-guard}"
+      HEARTBEAT_IMAGE: "braingeneers/workflows-heartbeat@sha256:a9dc819d1aed5b73b2ce88e965a81e6baf6dc36d21afc52055dbcc35c6eafaa9"
+      HEARTBEAT_GRACE_SECONDS: "3600"
+      HEARTBEAT_REDIS_PASSWORD_FILE: "/secrets/prp-redis-credentials/credentials"
       GITHUB_APP_ID: "4307214"
       GITHUB_APP_PRIVATE_KEY_PATH: "/secrets/github-readonly/braingeneers-runtime-readonly.private-key.pem"
       GITHUB_APP_ORGANIZATION: "braingeneers"
@@ -1230,7 +1234,7 @@ services:
         condition: service_healthy
 
   workflows:
-    image: hschweiger15/workflows-frontend:20261218-b57b5ab7a824@sha256:b40bcdb1b2bd7438033cddc1a32756cf7a5208e0d9c2e7ea5f9639ccc7cf14ac
+    image: braingeneers/workflows-frontend:20261221-8697b916316c@sha256:f38c44f937f837b0cdbd5266b8b70d6237b964648de388e2421677782c46ef36
     container_name: workflows
     restart: unless-stopped
     expose:

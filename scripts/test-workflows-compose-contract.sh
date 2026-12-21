@@ -33,14 +33,16 @@ if [[ "$backend_image" == hschweiger15/* || "$frontend_image" == hschweiger15/* 
     assert_equal "$backend_image" "hschweiger15/workflows-backend:20261218-b57b5ab7a824@sha256:a1eed76bdd1b41f34007cb3c88c6c2322088f36986a716d9e0f240418eb725b5" "Workflows backend release"
     assert_equal "$frontend_image" "hschweiger15/workflows-frontend:20261218-b57b5ab7a824@sha256:b40bcdb1b2bd7438033cddc1a32756cf7a5208e0d9c2e7ea5f9639ccc7cf14ac" "Workflows frontend release"
 else
-    backend_tag="${backend_image##*:}"
-    frontend_tag="${frontend_image##*:}"
+    backend_tagged="${backend_image%%@*}"
+    frontend_tagged="${frontend_image%%@*}"
+    backend_tag="${backend_tagged##*:}"
+    frontend_tag="${frontend_tagged##*:}"
 
-    if [[ ! "${backend_image}" =~ ^braingeneers/workflows-backend:[0-9]{8}-[0-9a-f]{12}$ ]]; then
-        fail "workflows-backend must use an immutable date/SHA image, got ${backend_image}"
+    if [[ ! "${backend_image}" =~ ^braingeneers/workflows-backend:[0-9]{8}-[0-9a-f]{12}@sha256:[0-9a-f]{64}$ ]]; then
+        fail "workflows-backend must use an immutable date/SHA image and digest"
     fi
-    if [[ ! "${frontend_image}" =~ ^braingeneers/workflows-frontend:[0-9]{8}-[0-9a-f]{12}$ ]]; then
-        fail "workflows must use an immutable date/SHA image, got ${frontend_image}"
+    if [[ ! "${frontend_image}" =~ ^braingeneers/workflows-frontend:[0-9]{8}-[0-9a-f]{12}@sha256:[0-9a-f]{64}$ ]]; then
+        fail "workflows must use an immutable date/SHA image and digest"
     fi
     assert_equal "${backend_tag}" "${frontend_tag}" "Workflows backend/frontend image tags"
 fi
@@ -53,6 +55,23 @@ assert_equal \
     "$(service_value workflows-backend '.command | index("/secrets/prp-s3-credentials/credentials:/root/.aws/credentials") != null')" \
     "true" \
     "Workflows shared AWS credentials file"
+
+heartbeat_image="$(service_value workflows-backend '.environment.HEARTBEAT_IMAGE // empty')"
+if [[ ! "${heartbeat_image}" =~ ^braingeneers/workflows-heartbeat@sha256:[0-9a-f]{64}$ ]]; then
+    fail "Workflows heartbeat image must be pinned by digest"
+fi
+assert_equal \
+    "$(service_value workflows-backend '.environment.HEARTBEAT_REDIS_PASSWORD_FILE')" \
+    "/secrets/prp-redis-credentials/credentials" \
+    "Workflows shared Redis password file"
+assert_equal \
+    "$(service_value workflows-backend '.environment.HEARTBEAT_GRACE_SECONDS')" \
+    "3600" \
+    "Workflows heartbeat grace"
+case "$(service_value workflows-backend '.environment.HEARTBEAT_MODE')" in
+    off|observe|guard) ;;
+    *) fail "Workflows heartbeat mode is invalid" ;;
+esac
 
 assert_equal \
     "$(service_value workflows-backend '.environment.WORKSPACE_PVC_CLAIM')" \

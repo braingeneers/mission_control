@@ -552,6 +552,14 @@ After deployment, check `/api/admin/system-status` for scheduler health and
 confirm the existing Data Lifecycle schedules retain their intended time zone,
 overlap policy, and enabled state.
 
+Workflows uses the existing `prp-redis-credentials/credentials` Secret to
+enable shared launcher and worker heartbeat protection for qualified new runs.
+The deployed default is guard mode, with one hour of renewal grace and a
+six-hour quiet observation window. `WORKFLOWS_HEARTBEAT_MODE=observe` enables
+observation only and `off` disables new enrollment. The backend status response
+reports the actual mode, pinned sidecar image and Redis reachability. See the
+[Workflows runtime and recovery contract](https://github.com/braingeneers/workflows/blob/main/web-service/README.md#launch-bundle-storage).
+
 The intended **Data Retention Policy Report** schedule runs on the 15th of each
 month at 09:00 in
 `America/Los_Angeles`, with overlap set to `skip`. Validate the interactive,
