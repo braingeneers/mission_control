@@ -100,7 +100,7 @@ submitter.
 - Checks utilization with `nrp-util-check`. The shared numbers (GPU floor, job cap) are the `nrp-cluster` skill's own, in its
   `references/utilization-policy.json`; a person may add stricter local rules in an optional override; see
   [utilization](references/utilization.md).
-- **GPU floor.** A measured GPU flag at or after pod ramp-up (10 minutes by default, configurable up to 20) makes the
+- **GPU floor.** A measured GPU flag at or after GPU container ramp-up (10 minutes by default, configurable up to 20) makes the
   monitor save logs and descriptions, delete the owned Job even in watch mode, fail the stage as util/gpu, and wake the
   coordinator once to redesign it. During ramp-up the monitor records one event per pod. Flags without a measured DCGM
   reading stay in utilization review and cannot authorize deletion. The stop bypasses the judge, fixer and waiver, and

@@ -51,14 +51,16 @@ def env(monitor, tmp_path, monkeypatch):  # noqa: F811
         metadata = {"uid": "work-17-uid", "annotations": {"nrp.ai/username": "alice"}}
         return types.SimpleNamespace(returncode=0, stdout=json.dumps({"metadata": metadata}), stderr="")
 
-    patches = [patch.object(m, "NS", t["namespace"]), patch.object(m, "USER_ANN", "alice"), patch.object(m, "push", side_effect=lambda msg, key, *a, **k: pushes.append((key, msg))),
+    pods = []
+    patches = [patch.object(m, "job_pods", return_value=pods),
+               patch.object(m, "NS", t["namespace"]), patch.object(m, "USER_ANN", "alice"), patch.object(m, "push", side_effect=lambda msg, key, *a, **k: pushes.append((key, msg))),
                patch.object(m, "my_pods", return_value={POD: "work-17"}),
                patch.object(m, "kubectl", side_effect=kubectl),
                patch.object(m, "save_task_logs", return_value=None),
                patch.dict(m.WAKE_EXEC, {"t3-cli": lambda target, text: wakes.append((target, text))})]
     for p in patches:
         p.start()
-    yield types.SimpleNamespace(m=m, dir=tmp_path, name=t["name"], pushes=pushes, wakes=wakes, kube=kube)
+    yield types.SimpleNamespace(m=m, dir=tmp_path, name=t["name"], pushes=pushes, wakes=wakes, kube=kube, pods=pods)
     for p in patches:
         p.stop()
 
@@ -127,7 +129,17 @@ def test_healthy_gpu_no_action(env):
     run_pass(env)
     assert not env.wakes and not env.pushes and not env.kube
 
-def short_flag(e, age, reading=None):
+def short_flag(e, age, reading=None, runtime=None):
+    import time
+    def started(seconds):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e.m.now() - seconds))
+    e.pods[:] = [{"metadata": {"name": POD},
+                 "spec": {"containers": [{"name": "trainer", "resources": {"limits": {"nvidia.com/gpu": "1"}}},
+                                         {"name": "logger"}]},
+                 "status": {"startTime": started(age * 60), "containerStatuses": [
+                     {"name": "logger", "state": {"running": {"startedAt": started(1)}}},
+                     {"name": "trainer", "state": {"running": {"startedAt": started(
+                         age * 60 if runtime is None else runtime)}}}]}}]
     line = LINE % (POD, age, 10, 3)
     if reading is not None:
         line = line.replace("gpu 3% (gpu 1, NVIDIA A10)", reading)
@@ -252,3 +264,22 @@ def test_unreadable_stop_fingerprint_does_not_block_resubmit_forever(monitor):  
     assert sj.gpu_retry_unchanged({"gpu_stopped_fingerprint": sj.job_fingerprint(doc)}, {"kind": "Job", "spec": {"x": 2}}) is False
     assert sj.gpu_retry_unchanged({"gpu_stopped_fingerprint": None}, doc) is False
     assert sj.gpu_retry_unchanged({}, doc) is False
+
+
+def test_slow_image_pull_does_not_spend_gpu_ramp_up(env):
+    short_flag(env, 14, runtime=153)
+    run_pass(env)
+    assert not env.kube and not env.wakes
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "running"
+    short_flag(env, 22, runtime=600)
+    run_pass(env)
+    assert len(env.wakes) == 1
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "failed"
+
+
+def test_missing_gpu_start_does_not_authorize_delete(env):
+    short_flag(env, 25)
+    env.pods[0]["status"]["containerStatuses"][1]["state"] = {"waiting": {}}
+    run_pass(env)
+    assert not env.kube and not env.wakes
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "running"

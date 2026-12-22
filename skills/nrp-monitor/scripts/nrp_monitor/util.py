@@ -137,6 +137,28 @@ def util_waive(n, f, claim, a):
     return True, ""
 
 
+def _gpu_runtime(pods, name):
+    """Seconds since the newest GPU container started. Never substitute pod age."""
+    from . import state
+
+    pod = next((p for p in pods if p["metadata"]["name"] == name), None)
+    if not pod:
+        return None
+    status = pod.get("status", {})
+    starts = {c["name"]: state.parse_ts(c.get("state", {}).get("running", {}).get("startedAt"))
+              for c in status.get("containerStatuses", [])}
+    gpu_starts = []
+    for container in pod["spec"]["containers"]:
+        resources = container.get("resources", {})
+        if any((resources.get(k) or {}).get("nvidia.com/gpu") not in (None, 0, "0")
+               for k in ("requests", "limits")):
+            start = starts.get(container["name"])
+            if not start:
+                return None
+            gpu_starts.append(start)
+    return max(0, state.now() - max(gpu_starts)) if gpu_starts else None
+
+
 def gpu_flag_action(n, sid, pod, line):
     """Handle a measured GPU flag. Return False for observations without a usable measurement."""
     from . import cluster as _m_cluster
@@ -158,21 +180,20 @@ def gpu_flag_action(n, sid, pod, line):
     stage = _m_state.tstage(t, sid)
     if stage["state"] != "running":
         return True
-    age_match = _m_state.AGE_RE.search(line)
-    age = int(age_match.group(1)) * 60 if age_match else _m_sizing.job_pod_ages(t, stage).get(pod)
+    age = _gpu_runtime(_m_cluster.job_pods(t["namespace"], stage["job"]), pod)
     ramp_up = 60 * _m_config.gpu_ramp_up_minutes()
     if age is None or age < ramp_up:
         def log_wait(cur):
             seen = _m_state.tstage(cur, sid).setdefault("gpu_ramp_up_logged", [])
             if pod not in seen:
                 seen.append(pod)
-                age_text = "unknown age" if age is None else "%gm old" % (age / 60)
+                age_text = "GPU container start unknown" if age is None else "GPU container running %.2fm" % (age / 60)
                 _m_state.tev(cur, "GPU ramp-up wait for %s (%s, %gm required): %s" % (pod, age_text, ramp_up / 60, line))
         _m_state.task_txn(n, log_wait)
         return True
 
     cpu = next((value + "%" for key, _, _, value, _ in _m_state.FLAG_RES.findall(line) if key == "cpu"), "unreported")
-    evidence = "pod %s at %gm: GPU %s%% (%s), CPU %s" % (pod, age / 60, pct, model, cpu)
+    evidence = "pod %s after %.3gm GPU container runtime: GPU %s%% (%s), CPU %s" % (pod, age / 60, pct, model, cpu)
     logs = None
     try:
         saved = _m_stage_jobs.save_task_logs(t, stage, "NRP GPU safety stop: " + evidence)

@@ -25,6 +25,8 @@ class Base(unittest.TestCase):
         self.h = TT.T('test_add_warns_on_existing_output')
         self.h.setUp()
         self.addCleanup(self.h.tearDown)
+        # Keep real upstream policy notifications out of this offline fake cluster.
+        (self.h.state / "sizing-policy-drift.json").write_text(json.dumps({"checked": time.time()}))
 
     def started(self, name='alice-t1', **kw):
         """Register the task and let a pass submit its Job (running in the fake cluster)."""
@@ -176,7 +178,12 @@ class Suppression(Base):
         with patch.object(m, 'utilization_band_action') as action:
             self.flag(m, NRP_LINE)
             action.assert_called_once_with('alice-t1', 'a', 'alice-t1-a-abc', NRP_LINE)
-        self.flag(m, "LOW alice-t1-a-abc age 218m, 10m mean: gpu 5% (gpu 0, A100) [NRP violation] rule=gpu")
+        pod = {"metadata": {"name": "alice-t1-a-abc"},
+               "spec": {"containers": [{"name": "trainer", "resources": {"requests": {"nvidia.com/gpu": "1"}}}]},
+               "status": {"containerStatuses": [{"name": "trainer", "state": {
+                   "running": {"startedAt": "2020-01-01T00:00:00Z"}}}]}}
+        with patch.object(m, "job_pods", return_value=[pod]):
+            self.flag(m, "LOW alice-t1-a-abc age 218m, 10m mean: gpu 5% (gpu 0, A100) [NRP violation] rule=gpu")
         self.assertEqual(len(self.notes()), 1)
 
     def test_waiver_ends_with_its_time_or_with_the_job(self):
