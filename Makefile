@@ -34,7 +34,7 @@ DATA_LIFECYCLE_STAGE4_POC_DESTINATION_URL ?= $(DATA_LIFECYCLE_STAGE4_POC_DESTINA
 .PHONY: docker-maintenance-build docker-maintenance-test docker-maintenance-push docker-maintenance-shell docker-maintenance-compose-test
 .PHONY: lit-map-compose-test
 .PHONY: service-logs-test service-logs-compose-test service-logs-build service-logs-push
-.PHONY: accounts-console-build accounts-console-test accounts-console-push
+.PHONY: accounts-console-build accounts-console-test accounts-console-push accounts-compose-test
 
 help:
 	@printf '%s\n' \
@@ -42,6 +42,8 @@ help:
 		'  make test' \
 		'  make compose-validate' \
 		'  make service-proxy-test' \
+		'  make accounts-console-test' \
+		'  make accounts-compose-test' \
 		'  make notification-service-compose-test' \
 		'  make data-explorer-compose-test' \
 		'  make uploader-compose-test' \
@@ -75,7 +77,7 @@ help:
 compose-validate:
 	docker compose -f docker-compose.yaml config -q
 
-test: compose-validate service-proxy-test notification-service-compose-test data-explorer-compose-test uploader-compose-test uploader-deployment-verifier-test workflows-compose-test replicated-volume-backup-compose-test docker-maintenance-compose-test lit-map-compose-test service-logs-test service-logs-compose-test
+test: compose-validate service-proxy-test accounts-compose-test notification-service-compose-test data-explorer-compose-test uploader-compose-test uploader-deployment-verifier-test workflows-compose-test replicated-volume-backup-compose-test docker-maintenance-compose-test lit-map-compose-test service-logs-test service-logs-compose-test
 
 service-logs-test:
 	python3 -m unittest discover -s service-logs -v
@@ -101,6 +103,10 @@ accounts-console-test: accounts-console-build
 
 accounts-console-push:
 	docker push $(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG)
+
+accounts-compose-test:
+	python3 scripts/test-accounts-compose-contract.py
+	python3 scripts/test-accounts-github-callback.py
 
 lit-map-compose-test:
 	./scripts/test-lit-map-compose-contract.sh

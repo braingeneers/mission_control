@@ -1,0 +1,58 @@
+# Opt in only after separate registration and pilot approval. The two private
+# volumes can be supplied by an operator or a restricted credential reader.
+services:
+  accounts-console:
+    environment:
+      ACCOUNTS_GITHUB_LOGIN_FILE: /run/github-login/login.json
+      ACCOUNTS_WORKER_SESSION_DIR: /run/accounts-worker
+    volumes:
+      - accounts-github-login:/run/github-login:ro
+      - accounts-worker-session:/run/accounts-worker
+
+  accounts-github-worker:
+    profiles: [keycloak-pilot]
+    image: braingeneers/accounts-console:20261222-38d54867a217@sha256:73bdd14195b9462fd3585c8358ec241bc7cc7a75660dbaa76759d689820c8fa6
+    restart: unless-stopped
+    command: ["python", "-m", "github_worker", "--run"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ACCOUNTS_GITHUB_APP_FILE: /run/github-members/app.json
+      ACCOUNTS_GITHUB_KEY_FILE: /run/github-members/private-key.pem
+      ACCOUNTS_KEYCLOAK_ISSUER: "https://oauth2.braingeneers.gi.ucsc.edu/realms/braingeneers-web"
+      ACCOUNTS_ADMIN_CLIENT_ID: accounts-console
+      ACCOUNTS_ADMIN_SECRET_FILE: /run/accounts-worker/client-secret
+      ACCOUNTS_GROUPS_FILE: /run/accounts-worker/groups.json
+    depends_on:
+      accounts-console:
+        condition: service_healthy
+    volumes:
+      - accounts-console-state:/state
+      - accounts-github-members:/run/github-members:ro
+      - accounts-worker-session:/run/accounts-worker:ro
+    networks: [accounts-github-egress]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time, sys; sys.exit(time.time() - os.stat('/state/audit.worker.heartbeat').st_mtime > 120)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+networks:
+  accounts-github-egress:
+    driver: bridge
+
+volumes:
+  accounts-github-login:
+    external: true
+    name: braingeneers-accounts-github-login
+  accounts-github-members:
+    external: true
+    name: braingeneers-accounts-github-members
+  # Keep the Keycloak client out of the persistent audit volume and avoid
+  # giving the worker a mount of every secret in the lab namespace.
+  accounts-worker-session:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=64k,mode=0700,uid=10001,gid=10001

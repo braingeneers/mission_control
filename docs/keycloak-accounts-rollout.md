@@ -6,6 +6,11 @@ The opt-in `keycloak-pilot` profile serves the console at
 `auth-keycloak.braingeneers.gi.ucsc.edu`. The existing Auth0 routes continue
 to use their current proxy.
 
+For an existing deployment, see [full and guest access](#full-and-guest-access)
+and the [opt-in GitHub pilot](#github-membership-pilot). The initial setup
+below predates the Service Logs and token portal overlays. When recreating
+the shared edge, always preserve the active [Keycloak overlay sequence](keycloak-pilot-rollout.md).
+
 ## Prepare Keycloak
 
 In **Braingeneers Web → Clients → mission-control-web**, add this valid
@@ -147,10 +152,10 @@ docker compose up -d --no-deps --pull never --force-recreate --wait service-prox
 docker compose --profile keycloak-pilot up -d --no-deps --pull never --force-recreate --wait oauth2-proxy-keycloak
 ```
 
-Preview with pilot users. Visit the accounts hostname as a normal member
-and as an approver in separate clean sessions. Confirm the member can read
-the directory and only the approver can approve or remove a verified CILogon
-test account. Check the activity entry and that a revoked test account
+Preview with pilot users. Visit the accounts hostname as a new full member
+and as an eligible manager in separate clean sessions. Confirm the new
+member can read the directory and only the manager can approve or remove
+a verified CILogon test account. Check the activity entry and that a revoked test account
 loses console access even with an earlier cookie. Recheck existing browser
 and bearer paths after the edge recreation.
 
@@ -264,8 +269,8 @@ YAML
 In **Awaiting approval**, an approver can open **Delete pending account**,
 review the email address, and confirm. This removes the local Keycloak
 profile and its CILogon link. The person can sign in through CILogon again
-to start a fresh profile. Revoke an open invitation from **Invitations**
-if you also need to cancel it.
+to start a fresh profile. Deletion invalidates outstanding Accounts
+invitations bound to the same account or email.
 
 The broker checks for current group and role assignments before deleting.
 Accounts retains its audit history and protects anyone with a recorded
@@ -283,7 +288,8 @@ CILogon identity can begin a fresh sign-in.
 
 ## Archive a former member
 
-Remove the person's lab access and any remaining groups before choosing
+Remove the person's lab access and any remaining groups, then verify
+that managed GitHub removals are complete before choosing
 **Archive account**. The profile moves to **Deleted accounts**, available
 to approvers, and is excluded from the regular directory and its counts.
 The Keycloak profile, CILogon link, invitations, and access history are
@@ -295,7 +301,161 @@ In **Deleted accounts**, choose **Restore account** to return the profile
 to **Awaiting approval**. Use **Approve access** separately if the person
 should regain lab access.
 
-Archiving is stored in Accounts access history. Recreate only
-`accounts-console` and retain its audit volume. An earlier Accounts
-release will show those inactive accounts in its ordinary directory, so
-review archived profiles before approving access while on that release.
+Archiving is stored in Accounts access history. Retain the audit volume
+across releases and follow the rollback notes below after using the new
+membership levels.
+
+## Full and guest access
+
+**Full member** is the default for new approvals and email invitations.
+Full members can use **My access** immediately. They can invite people and
+manage access after one continuous calendar month as a full member. The
+clock starts at approval or successful redemption, measured in UTC. A
+January 31 approval matures on the last day of February at the same time.
+**Guest** provides lab web access without the Accounts directory, management
+or managed GitHub access. Neither waiting nor joining the approver group
+turns a guest into a full member.
+
+Existing members and older invitation links keep their prior rights.
+Previously appointed `lab-approvers` retain management while unclassified.
+Use the person's name to assign a level. Revoke or demote to clear both
+tenure and the early exception. A fresh full grant starts a fresh month.
+Use Accounts for changes. While the worker runs it also reviews full members
+roughly every 30 minutes. External removal and reinstatement entirely
+between checks may be invisible.
+
+On GI, the operator can waive the wait for selected verified, admitted
+accounts using exact email addresses or Keycloak user UUIDs. Replace the
+example values. The selection is atomic and recorded in **Access history**.
+
+```bash
+docker compose --profile keycloak-pilot exec -T accounts-console \
+  python -m accounts_admin allow-early --by david member@example.org second@example.org
+```
+
+Use `clear-early` in place of `allow-early` to restore the original clock.
+The command rejects guests, unverified or withdrawn accounts, ambiguous
+emails and unresolved changes. Selecting an unclassified member makes
+them full without adding external services. The web interface cannot waive
+the waiting period.
+
+## GitHub membership pilot
+
+GitHub is off in the base stack. A full invitation issued with GitHub
+enabled includes the option to join `braingeneers`. The member enters a
+username in **My access**, verifies it on GitHub, and accepts GitHub's
+[invitation within seven days](https://docs.github.com/en/organizations/managing-membership-in-your-organization/inviting-users-to-join-your-organization).
+GitHub currently grants [Write by default across the organization's repositories](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/setting-base-permissions-for-an-organization).
+The one-month delay applies to Accounts management only.
+
+### Register the two applications
+
+Use [organization settings](https://github.com/organizations/braingeneers/settings/profile)
+→ **Developer settings**. Set both homepages to
+`https://accounts.braingeneers.gi.ucsc.edu/`. Leave the Workflows App unchanged.
+
+1. Create the [OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
+   **Braingeneers Accounts Login**. Use the exact authorization callback
+   `https://accounts.braingeneers.gi.ucsc.edu/connect/github/callback`.
+   Leave device flow off. Save its client ID and client secret privately.
+   Accounts requests no scopes, verifies the public profile with a one-use
+   browser flow and discards the access token.
+2. Register the [GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+   **Braingeneers Accounts Membership**. Under organization permissions set
+   **Members** to **Read and write**. Leave optional repository and account
+   permissions off. Disable the webhook, omit user authorization, and leave
+   callback and setup URLs empty. Select **Only on this account**.
+   [Install it](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app)
+   on `braingeneers` and generate a private key. Record the numeric App ID
+   and installation ID. A [private GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private)
+   cannot authenticate newcomers by itself.
+
+### Credential and deployment checks
+
+Keep writes disabled until an operator approves the credential source,
+the trust in Accounts and Keycloak administration, and a named pilot
+participant. The general namespace Secret fetcher shares credentials
+across services. Anyone able to control Keycloak, the proxy, the Accounts
+database or the Docker host may influence approvals. Review those readers
+before enabling the pilot. Keep the two GitHub credentials out of that
+namespace, `/secrets`, Git, logs and chat.
+
+The optional `docker-compose.accounts-github.yaml` overlay expects two private
+external volumes. Only Accounts reads `braingeneers-accounts-github-login`
+(`login.json`). Only the worker reads `braingeneers-accounts-github-members`
+(`app.json` and `private-key.pem`). Use UID 10001 and mode 0600. The
+worker receives the existing Accounts client and group settings via a
+separate in-memory volume. Recreate both processes after rotating that
+client. No provider credential belongs in the persisted SQLite database.
+
+One proposed delivery option is operator-provisioned volumes on GI.
+They persist on GI and need reprovisioning on a new host. If approved,
+first update the GI checkout and pull the pinned `accounts-console` image.
+On a trusted workstation at the **same revision**, run the following with
+the real identifiers and downloaded owner-only PEM. This runs two
+network-disabled, single-volume installers via `docker --host ssh://braingeneers`.
+The OAuth secret is entered at a hidden prompt. Repeating identical input
+is safe. For rotation, stop the affected processes first and use `--replace`.
+
+```bash
+python3 accounts-console/github_setup.py install --client-id OAUTH_CLIENT_ID \
+  --app-id APP_ID --installation-id INSTALLATION_ID --private-key /private/path/app.pem
+```
+
+Before rollout, capture a private SQLite online backup of `/state/audit.sqlite`
+in `accounts-console-state`, verify `PRAGMA integrity_check` on the copy and
+preserve it outside the checkout. Accounts adds tables and columns at
+startup. Earlier invitation rows default to legacy access without GitHub.
+
+1. Recreate `oauth2-proxy-keycloak` for its protected callback rule. Recreate
+   `service-proxy` with the **current complete overlay sequence** and unchanged
+   edge image for the bind-mounted Accounts log policy. Preserve the running
+   portal, Service Logs and bearer paths. An unauthenticated HTTPS GET to
+   `/connect/github/callback` must return 401 without a login redirect.
+2. Include the GitHub overlay and `--profile keycloak-pilot`. Run the worker
+   image with `python -m github_worker --check` in a one-off container with
+   dependencies disabled to verify the exact installation, organization
+   ID `44212691`, permissions and private invitation visibility. This checks
+   provider reads only. Recreate `accounts-console` before starting the
+   single `accounts-github-worker`. Use targeted `up -d --no-deps --pull never
+   --force-recreate --wait`. Worker health measures the processing loop.
+3. Run `python -m github_worker --inventory` inside the worker for a private
+   roster comparison by verified numeric ID. Review unmatched members and
+   owners without inferring matches from usernames or email addresses.
+   Use the designated pilot to verify linking, cancellation, acceptance,
+   ordinary membership, removal, confirmed absence and audit history.
+   Check the gateway and both existing sign-in paths after the change.
+
+### Review and recovery
+
+Click a name to manage GitHub separately. Only an eligible manager also
+appointed to `lab-approvers` may take over an existing ordinary direct
+membership. Confirm the person's account and GitHub ID first. Owners,
+indirect grants, ambiguous results and other people's invitations require
+owner review. Leave service accounts under owner control. Unmanaged
+membership can survive a lab revocation.
+
+**Remove access** invalidates matching email links and queues withdrawal
+of managed GitHub access. A successful lab change does not establish
+GitHub removal. Check **Last checked**, access history and outstanding
+invitations. **Removed** requires a fresh membership, invitation and
+numeric roster check. GitHub's membership deletion endpoint addresses a
+username, so avoid simultaneous external changes during offboarding.
+If an owner independently removes and restores access between checks,
+the GitHub API may not distinguish the restored grant. A confirmed or
+ambiguous deletion followed by active membership goes to owner review.
+After the owner clears residual access, **Check again** verifies absence.
+For an unconfirmed Keycloak grant, review the flagged account and resolve
+it explicitly. Cancelling an invitation cannot reverse a completed grant.
+
+Use `python -m accounts_admin pause-github --by david` inside the console
+to stop new connections and invitations while allowing removals and
+already submitted operations to settle. New lab approvals during a pause
+exclude GitHub. Review queued work and provider state before `resume-github`.
+To stop all provider traffic, stop the worker. To withdraw the integration,
+recreate the same Accounts image without the GitHub overlay. It retains
+removal requests for the worker to process when re-enabled. Keep the
+membership and audit volume. Older images do not enforce guest and
+waiting-period rules. After restoring a backup, keep the worker stopped,
+compare the snapshot with Keycloak and a fresh read-only inventory,
+resolve stale intent and review pending removals before enabling writes.

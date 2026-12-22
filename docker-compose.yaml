@@ -210,7 +210,7 @@ services:
 
   accounts-console:
     profiles: [keycloak-pilot]
-    image: braingeneers/accounts-console:20261216-6d95874d8db7@sha256:628ce22d2a4f17780f2923d07621ac698eb1d812fdf412602d51a34ff999e2bc
+    image: braingeneers/accounts-console:20261222-38d54867a217@sha256:73bdd14195b9462fd3585c8358ec241bc7cc7a75660dbaa76759d689820c8fa6
     restart: unless-stopped
     command:
       - gunicorn
@@ -1325,7 +1325,8 @@ volumes:
       device: tmpfs
       o: size=16m,mode=0755
 
-  # Membership audit history is writable only by the accounts console.
+  # Accounts owns membership records and audit history. Its optional
+  # GitHub worker records provider decisions in the same SQLite database.
   accounts-console-state:
 
   # A shared volume for secrets only in-memory for security this is populated by the secret-fetcher service

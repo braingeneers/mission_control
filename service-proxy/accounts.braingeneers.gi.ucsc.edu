@@ -1,1 +1,10 @@
 include /etc/nginx/vhost.d/auth-keycloak.braingeneers.gi.ucsc.edu;
+
+# Upstream failures can include the full request URL (invitation or OAuth
+# codes) even with access logging off. Keep details in the redacted app logs.
+error_log /dev/null;
+set $accounts_callback_referrer "";
+if ($uri = /connect/github/callback) {
+    set $accounts_callback_referrer no-referrer;
+}
+add_header Referrer-Policy $accounts_callback_referrer always;
