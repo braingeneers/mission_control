@@ -1,0 +1,124 @@
+"""Link one verified GitHub ID to the currently signed-in full member."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+from time import time
+
+from flask import abort, g, redirect, render_template, request, url_for
+
+from github_client import GitHubError, GitHubLogin, validate_login
+import github_store
+import membership
+
+
+COOKIE = "__Host-accounts-github"
+CALLBACK = "/connect/github/callback"
+TTL = 600
+
+
+def configured_login():
+    path = os.environ.get("ACCOUNTS_GITHUB_LOGIN_FILE")
+    if not path:
+        return None
+    config = json.loads(Path(path).read_bytes())
+    if not all(isinstance(config.get(k), str) and config[k].strip() for k in ("client_id", "client_secret")):
+        raise ValueError("GitHub login settings are incomplete")
+    return GitHubLogin(config["client_id"], config["client_secret"])
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def add_link_routes(app, audit, keycloak, lab, origin, login):
+    def check_eligible(db, subject):
+        if (github_store.paused(db) or membership.lookup(db, subject).level != "full" or audit.is_archived(db, subject)
+                or audit.has_pending_removal(db, subject)):
+            abort(403)
+        row = github_store.get(db, subject)
+        if not row or not row["wanted"] or row["state"] != "link" or row["account_id"] is not None:
+            abort(409)
+        return row
+
+    @app.post("/connect/github")
+    def github_connect():
+        if not login or request.headers.get("Origin") != origin:
+            abort(403)
+        try:
+            handle = validate_login(request.form.get("login", "").strip())
+        except ValueError:
+            return render_template("error.html", title="Check the GitHub username",
+                                   detail="Enter the username alone, without an @ sign or a profile URL."), 400
+        subject = g.actor["id"]
+        browser, state, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        with audit.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = check_eligible(db, subject)
+            now = int(time())
+            db.execute("DELETE FROM github_authorizations WHERE expires<=? OR subject=?", (now, subject))
+            db.execute("""
+                INSERT INTO github_authorizations
+                    (subject, revision, state_digest, browser_digest, login, verifier, expires)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (subject, row["revision"], digest(state), digest(browser), handle, verifier, now + TTL))
+        response = redirect(login.authorize_url(handle, origin + CALLBACK, state, challenge), code=303)
+        response.set_cookie(COOKIE, browser, max_age=TTL, secure=True, httponly=True, samesite="Lax")
+        return response
+
+    @app.get(CALLBACK)
+    def github_callback():
+        subject = g.actor["id"]
+        state = request.args.get("state", "")
+        browser = request.cookies.get(COOKIE)
+        if not login or not browser or len(request.args.getlist("state")) != 1 or not state:
+            abort(403)
+        # Consume the one-time binding before exchanging the code. An unrelated
+        # browser or signed-in user cannot consume the legitimate callback.
+        with audit.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = check_eligible(db, subject)
+            flow = db.execute("""
+                SELECT * FROM github_authorizations WHERE subject=? AND revision=?
+                  AND state_digest=? AND browser_digest=? AND expires>?
+            """, (subject, row["revision"], digest(state), digest(browser), int(time()))).fetchone()
+            if not flow:
+                abort(403)
+            db.execute("DELETE FROM github_authorizations WHERE subject=?", (subject,))
+        code = request.args.get("code", "")
+        if ("error" in request.args or len(request.args.getlist("code")) != 1
+                or not re.fullmatch(r"[A-Za-z0-9._~-]{1,512}", code)):
+            return render_template("error.html", title="GitHub connection cancelled",
+                                   detail="Return to My access to try again."), 400
+        try:
+            identity = login.identify(code, origin + CALLBACK, flow["verifier"])
+        except GitHubError:
+            return render_template("error.html", title="Could not verify GitHub",
+                                   detail="Start again from My access. No invitation was requested."), 502
+        if identity["login"].lower() != flow["login"].lower():
+            return render_template("error.html", title="Different GitHub account",
+                                   detail="Sign in with the username you entered and try again."), 409
+
+        if (not membership.verified(keycloak.user(subject)) or not keycloak.is_linked(subject)
+                or lab not in keycloak.user_groups(subject)):
+            abort(403)
+        with audit.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = check_eligible(db, subject)
+            if row["revision"] != flow["revision"] or flow["expires"] <= time():
+                abort(409)
+            if db.execute("SELECT 1 FROM github_access WHERE account_id=?", (identity["id"],)).fetchone():
+                return render_template("error.html", title="GitHub account already linked",
+                                       detail="Ask a lab administrator to review the existing link."), 409
+            db.execute("""
+                UPDATE github_access SET account_id=?, login=?, state='check', revision=revision+1, due=?
+                WHERE subject=?
+            """, (identity["id"], identity["login"], int(time()), subject))
+            audit._record(db, g.actor, g.actor, "GitHub", "link account", "Applied")
+        response = redirect(url_for("person", subject=subject), code=303)
+        response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="Lax")
+        return response

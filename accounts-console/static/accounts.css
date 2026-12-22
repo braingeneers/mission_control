@@ -12,7 +12,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: radial-gradient(ellipse at 15% 0, #1c3038, transparent 55%), var(--background); color: var(--text); font: 16px/1.45 system-ui, sans-serif; min-height: 100vh; }
 a { color: var(--accent); }
-a:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .top { border-bottom: 1px solid var(--line); background: #121b22; }
 .top-inner, main { max-width: 74rem; margin: 0 auto; padding-inline: clamp(1rem, 4vw, 3rem); }
 .top-inner { min-height: 3.5rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding-block: .75rem; }
@@ -37,9 +37,10 @@ p { margin: .55rem 0 0; color: var(--muted); }
 .button, button { background: #20313b; border: 1px solid #415560; display: inline-block; }
 button { cursor: pointer; }
 .button:hover, button:hover { border-color: var(--accent); }
-input[type="search"], input[type="email"] { padding: .45rem .6rem; border: 1px solid #415560; background: var(--background); color: var(--text); border-radius: .4rem; font: inherit; font-size: .875rem; width: min(13rem, 100%); }
+input[type="search"], input[type="email"], input[type="text"], select { padding: .45rem .6rem; border: 1px solid #415560; background: var(--background); color: var(--text); border-radius: .4rem; font: inherit; font-size: .875rem; width: min(13rem, 100%); }
 .search input[type="search"] { width: 100%; min-width: 0; }
 .table-wrap { overflow-x: auto; }
+.table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
 thead { background: #131d24; }
 thead th { color: var(--muted); font-size: .8rem; font-weight: 650; }
@@ -57,3 +58,37 @@ tbody th { font-weight: 650; }
 .empty { margin: 0; padding: 2rem 1rem; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 38rem) { th, td { padding: .65rem .7rem; } }
+
+.person-heading h1 { overflow-wrap: anywhere; }
+.account-panels { display: grid; gap: 1rem; align-items: start; }
+.account-panels.paired { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 65rem) {
+  .account-panels.paired { grid-template-columns: minmax(0, 1fr); }
+  .account-panels .next-action { order: -1; }
+}
+.heading-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+select { width: auto; max-width: 100%; }
+td > form + .button { margin-top: .35rem; }
+.approval-controls { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.detail-panel { max-width: 46rem; min-width: 0; padding: clamp(1rem, 3vw, 1.6rem); }
+.detail-panel h2 { margin: 0 0 1rem; font-size: 1.25rem; }
+.account-details { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: .65rem 1.5rem; margin: 0; }
+.account-details dt { color: var(--muted); }
+.account-details dd { margin: 0; overflow-wrap: anywhere; }
+.account-details .status { white-space: normal; }
+.detail-controls { margin-top: 1.2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.detail-controls form + form { margin-top: 1rem; }
+.detail-controls form p { margin: 0 0 .65rem; }
+.detail-controls button { white-space: normal; text-align: left; }
+.connect { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin-top: .85rem; }
+.connect label { font-size: .9rem; font-weight: 650; }
+.service-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+.service-actions form + form { margin-top: 0; }
+.warning, .caution { color: var(--warn); }
+@media (max-width: 28rem) {
+  .button, button, .tab { padding-block: .7rem; }
+  select, input[type="search"], input[type="email"], input[type="text"] { min-height: 44px; }
+  .account-details { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+  .account-details dd + dt { margin-top: .5rem; }
+  .connect { align-items: flex-start; flex-direction: column; }
+}

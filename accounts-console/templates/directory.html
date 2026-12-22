@@ -5,17 +5,38 @@
     <h1>Lab access</h1>
     <p>View and manage access for people who sign in through CILogon.</p>
   </div>
-  {% if g.approver %}<a class="button" href="{{ url_for('activity') }}">Access history</a>{% endif %}
+  <div class="heading-actions">
+    <a class="button" href="{{ url_for('person', subject=g.actor.id) }}">My access</a>
+    {% if g.approver %}<a class="button" href="{{ url_for('activity') }}">Access history</a>{% endif %}
+  </div>
 </div>
 {% if changed %}<p class="notice" role="status">Access saved.</p>{% endif %}
 {% if deleted %}<p class="notice" role="status">Pending account deleted.</p>{% endif %}
 {% if archived %}<p class="notice" role="status">Account moved to Deleted accounts. Its profile and access history are saved.</p>{% endif %}
 {% if restored %}<p class="notice" role="status">Account restored to Awaiting approval.</p>{% endif %}
 {% if invited %}<p class="notice" role="status">Invitation email queued.</p>{% endif %}
+{% if g.github_paused %}<p class="notice warning">New GitHub grants are paused. New lab invitations exclude GitHub until grants resume.</p>{% endif %}
+{% if own_github == 'link' %}
+<p class="notice">Your lab access is active. <a href="{{ url_for('person', subject=g.actor.id) }}#github-heading">Connect GitHub</a> to join the braingeneers organization.</p>
+{% elif own_github == 'pending' %}
+<p class="notice">Your GitHub invitation is ready. <a href="https://github.com/braingeneers" rel="noreferrer">Open GitHub to accept</a> within seven days.</p>
+{% endif %}
+{% if uncertain %}
+<p class="notice warning" role="status">Lab access needs review for {{ uncertain }} {{ 'person' if uncertain == 1 else 'people' }}. Open the flagged account or check access history before retrying.</p>
+{% endif %}
+{% set level_labels = {'full': 'Full member', 'guest': 'Guest', 'legacy': 'Legacy member', 'revoked': 'Revoked'} %}
+{% if g.approver and tab != 'deleted' %}
+<p class="help">Full members can manage access after one calendar month. Guests have lab web access only.{% if github_enabled %} <span class="warning">GitHub membership grants Write access across braingeneers repositories.</span> Removing lab access also revokes managed GitHub access.{% endif %}</p>
+{% endif %}
 {% if show_invites and tab != 'deleted' %}
 <form class="invite" method="post" action="{{ url_for('invitation.send') }}">
   <label for="invite-email">Invite by email</label>
   <input id="invite-email" name="email" type="email" required maxlength="254" placeholder="researcher@ucsc.edu">
+  <label for="invite-level">Access level</label>
+  <select id="invite-level" name="level">
+    <option value="full" selected>Full member</option>
+    <option value="guest">Guest</option>
+  </select>
   <button class="primary">Send invitation</button>
 </form>
 {% endif %}
@@ -41,7 +62,7 @@
     {% include "invitations.html" %}
   {% elif users %}
   {% set show_roles = roles and tab != 'deleted' %}
-  <div class="table-wrap">
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Account directory table">
     <table>
       <thead>
         <tr><th scope="col">Name</th><th scope="col">Access</th>{% if show_roles %}<th scope="col">Roles</th>{% endif %}{% if g.approver %}<th scope="col">Actions</th>{% endif %}</tr>
@@ -49,13 +70,18 @@
       <tbody>
       {% for user in users %}
         <tr>
-          <th scope="row">{{ user.name }}{% if user.email %}<span class="secondary">{{ user.email }}</span>{% endif %}</th>
+          <th scope="row">{% if g.approver or user.id == g.actor.id %}<a href="{{ url_for('person', subject=user.id) }}">{{ user.name }}</a>{% else %}{{ user.name }}{% endif %}{% if user.email %}<span class="secondary">{{ user.email }}</span>{% endif %}</th>
           <td>
             {% if tab == 'deleted' %}<span class="status">Archived</span>
-            {% elif user.admitted and user.verified %}<span class="status active">Member</span>
+            {% elif user.admitted and user.verified %}<span class="status active">{{ level_labels.get(user.level, 'Member') if g.approver else 'Member' }}</span>
             {% elif not user.enabled %}<span class="status">Disabled</span>
             {% elif not user.verified %}<span class="status pending">Email unverified</span>
             {% else %}<span class="status pending">Pending approval</span>{% endif %}
+            {% if g.approver %}
+              {% if user.uncertain %}<span class="secondary warning">Review lab access</span>{% endif %}
+              {% if (not user.admitted or not user.verified or tab == 'deleted') and user.level in level_labels %}<span class="secondary">{{ level_labels[user.level] }}</span>{% endif %}
+              {% if user.github_label %}<span class="secondary">GitHub · {{ user.github_label }}</span>{% endif %}
+            {% endif %}
           </td>
           {% if show_roles %}
           <td>
@@ -76,7 +102,16 @@
             {% if (user.admitted and user.id != g.actor.id) or (not user.admitted and user.verified) %}
               <form method="post" action="{{ url_for('membership', subject=user.id, group=lab) }}">
               {% if user.admitted %}<button class="danger" name="action" value="revoke">Remove access</button>
-              {% else %}<button class="primary" name="action" value="grant">Approve access</button>{% endif %}
+              {% else %}
+                <div class="approval-controls">
+                  <label class="sr-only" for="approve-level-{{ user.id }}">Access level for {{ user.name }}</label>
+                  <select id="approve-level-{{ user.id }}" name="level">
+                    <option value="full" selected>Full member</option>
+                    <option value="guest">Guest</option>
+                  </select>
+                  <button class="primary" name="action" value="grant">Approve access</button>
+                </div>
+              {% endif %}
               </form>
             {% endif %}
             {% if not user.admitted and not user.previously_approved and not user.roles and user.email %}

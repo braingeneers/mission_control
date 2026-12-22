@@ -96,9 +96,8 @@ accounts-console-build:
 
 accounts-console-test: accounts-console-build
 	docker run --rm --network none \
-		-v "$$(pwd)/accounts-console/test_app.py:/app/test_app.py:ro" \
-		-v "$$(pwd)/accounts-console/test_invitations.py:/app/test_invitations.py:ro" \
-		$(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG) python -m unittest -v test_app test_invitations
+		$(foreach test,$(wildcard accounts-console/test_*.py),-v "$(CURDIR)/$(test):/app/$(notdir $(test)):ro") \
+		$(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG) python -m unittest discover -v
 
 accounts-console-push:
 	docker push $(ACCOUNTS_CONSOLE_IMAGE):$(ACCOUNTS_CONSOLE_TAG)

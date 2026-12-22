@@ -462,8 +462,16 @@ class InviteBrowserTest(unittest.TestCase):
         for action in ("grant", "revoke"):
             self.assertEqual(self.client.post(membership, base_url=ORIGIN, headers=headers,
                                               data={"action": action}).status_code, 303)
+        # Revocation now invalidates earlier email links too. Independently
+        # exercise archive denial with a fresh invitation after the revoke.
+        self.assertEqual(self.submit_mailbox_link(link).status_code, 410)
+        self.assertEqual(self.send().status_code, 303)
+        link = self.sent[-1][1]
         self.assertEqual(self.client.post(f"/users/{GUEST}/archive", base_url=ORIGIN, headers=headers,
                                           data={"action": "archive", "email": "guest@example.org"}).status_code, 303)
+        self.assertEqual(self.submit_mailbox_link(link).status_code, 410)
+        self.assertEqual(self.send().status_code, 303)
+        link = self.sent[-1][1]
         writes = list(self.directory.writes)
         events = [dict(row) for row in self.audit.latest()]
         self.assertEqual(self.submit_mailbox_link(link).status_code, 200)

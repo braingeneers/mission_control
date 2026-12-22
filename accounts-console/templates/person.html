@@ -1,0 +1,102 @@
+{% extends "layout.html" %}
+{% block title %}{{ 'My access' if self_view else 'Account access' }}{% endblock %}
+{% block content %}
+{% set level_labels = {'full': 'Full member', 'guest': 'Guest', 'legacy': 'Legacy member', 'revoked': 'Revoked'} %}
+{% set name = ((target.firstName or '') ~ ' ' ~ (target.lastName or ''))|trim %}
+<div class="heading person-heading">
+  <div>
+    <h1>{{ 'My access' if self_view else (name or target.email or target.username) }}</h1>
+    <p>Manage lab and connected service access.</p>
+  </div>
+  <a class="button" href="{{ url_for('directory') }}">Back to directory</a>
+</div>
+{% set show_github = github_enabled or github.present %}
+<div class="account-panels{% if show_github %} paired{% endif %}">
+<section class="panel detail-panel" aria-labelledby="account-heading">
+  <h2 id="account-heading">Lab account</h2>
+  <dl class="account-details">
+    {% if self_view and name %}<dt>Name</dt><dd>{{ name }}</dd>{% endif %}
+    <dt>Email</dt><dd>{{ target.email or 'Unavailable' }}</dd>
+    {% if not self_view %}<dt>User ID</dt><dd><code>{{ target.id }}</code></dd>{% endif %}
+    <dt>Account status</dt>
+    <dd>
+      {% if archived %}<span class="status">Archived</span>
+      {% elif not target.enabled %}<span class="status">Disabled</span>
+      {% elif admitted %}<span class="status active">Admitted</span>
+      {% else %}<span class="status pending">Access inactive</span>{% endif %}
+    </dd>
+    <dt>Access level</dt><dd>{{ level_labels.get(level, 'Awaiting approval') }}</dd>
+  </dl>
+  {% if management_note %}<p>{{ management_note }}</p>{% endif %}
+  {% if uncertain %}
+  <div class="detail-controls">
+    <p class="warning">An earlier change needs review. Keycloak currently reports lab access as {{ 'active' if admitted else 'inactive' }}. Cancelling an email link alone cannot undo a grant that already reached Keycloak.</p>
+    {% if not self_view %}
+    <form method="post" action="{{ url_for('membership', subject=target.id, group=lab) }}">
+      <p>Remove lab access and cancel open invitations, or verify the intended grant with an administrator.</p>
+      <button class="danger" name="action" value="revoke">Resolve by removing access</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if can_change_level %}
+    <div class="detail-controls">
+      {% if level != 'full' %}
+        <form method="post" action="{{ url_for('change_level', subject=target.id) }}">
+          <input type="hidden" name="previous" value="{{ level }}">
+          <p>Full members can use Accounts and become eligible to manage accounts after one UTC calendar month.{% if github_enabled %} They can connect GitHub for Write access to the braingeneers organization’s repositories.{% endif %}</p>
+          <button class="primary" name="level" value="full">Change to Full member</button>
+        </form>
+      {% endif %}
+      {% if level != 'guest' %}
+        <form method="post" action="{{ url_for('change_level', subject=target.id) }}">
+          <input type="hidden" name="previous" value="{{ level }}">
+          <p>Changing to Guest removes Accounts access and revokes managed GitHub access.</p>
+          <button class="danger" name="level" value="guest">Change to Guest</button>
+        </form>
+      {% endif %}
+    </div>
+  {% endif %}
+</section>
+{% if show_github %}
+<section class="panel detail-panel{% if self_view and (github.can_connect or github.pending) %} next-action{% endif %}" aria-labelledby="github-heading">
+  <h2 id="github-heading">GitHub</h2>
+  <dl class="account-details">
+    {% if github.login %}
+    <dt>GitHub username</dt><dd><a href="https://github.com/{{ github.login }}" rel="noreferrer">{{ github.login }}</a></dd>
+    <dt>GitHub ID</dt><dd><code>{{ github.account_id }}</code></dd>
+    {% endif %}
+    <dt>Access status</dt><dd><span class="status{% if github.warning or github.pending %} pending{% elif github.active %} active{% endif %}">{{ github.label }}</span></dd>
+    {% if github.checked_at %}<dt>Last checked</dt><dd>{{ github.checked_at }}</dd>{% endif %}
+  </dl>
+  {% if github.detail and not github.can_connect %}<p{% if github.warning %} class="warning"{% endif %}>{{ github.detail }}</p>{% endif %}
+  {% if self_view and github.pending %}
+  <p><a class="button" href="https://github.com/braingeneers" rel="noreferrer">Open braingeneers on GitHub</a></p>
+  {% endif %}
+  {% if github.can_connect %}
+    <div class="detail-controls">
+      <p>Sign in to GitHub to verify your username and receive an invitation to braingeneers. Joining gives you Write access across the organization’s repositories.</p>
+      <form class="connect" method="post" action="{{ url_for('github_connect') }}">
+        <label for="github-login">GitHub username</label>
+        <input type="text" name="login" id="github-login" required maxlength="39" autocomplete="username" autocapitalize="none" spellcheck="false">
+        <button class="primary">Connect GitHub</button>
+      </form>
+    </div>
+  {% endif %}
+  {% if github.actions %}
+  {% if 'adopt' in dict(github.actions) %}
+  <p class="warning">Confirm that this is the right person and an ordinary individual account. Taking over this membership lets Accounts remove it when lab or GitHub access is revoked.</p>
+  {% endif %}
+  <div class="detail-controls service-actions">
+    {% for action, label in github.actions %}
+      <form method="post" action="{{ url_for('github_change', subject=target.id) }}">
+        <input type="hidden" name="revision" value="{{ github.revision }}">
+        <button{% if 'remove' in action or 'revoke' in action %} class="danger"{% elif 'adopt' in action %} class="caution"{% endif %} name="action" value="{{ action }}">{{ label }}</button>
+      </form>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+</div>
+{% endblock %}

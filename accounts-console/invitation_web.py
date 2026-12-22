@@ -15,6 +15,7 @@ import requests
 
 from invitations import Invitations, InvitationUnavailable, token_digest
 from keycloak import KeycloakError
+from membership import LEVELS
 
 
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -59,7 +60,7 @@ def send_email(url, email, link):
         raise NotificationDeliveryError(uncertain=True) from None
 
 
-def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=None):
+def add_invitation_routes(app, audit, keycloak, lab, origin, require_manager, login=None, sender=None):
     secret_file = os.environ.get("ACCOUNTS_INVITATION_CLIENT_ENV_FILE")
     if login is None and secret_file is None:
         return None
@@ -108,7 +109,7 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
     def revoke(digest):
         if not g.approver or request.headers.get("Origin") != origin:
             abort(403)
-        if not invites.revoke(digest):
+        if not invites.revoke(digest, authorize=require_manager):
             return notice("Invitation unavailable", "The invitation is already used, expired, or revoked.", 410)
         return redirect(url_for("directory", tab="invitations"), code=303)
 
@@ -116,12 +117,16 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
     def send():
         if not g.approver or request.headers.get("Origin") != origin:
             abort(403)
+        level = request.form.get("level", "full")
+        if level not in LEVELS:
+            abort(400)
         try:
             email = normalize_email(request.form.get("email", ""))
         except EmailNotValidError:
             return notice("Check the email address", "Enter the full email address for the invitation.", 400)
         try:
-            token = invites.create(email, g.actor, mailbox_proof=mailbox_proof_enabled)
+            token = invites.create(email, g.actor, mailbox_proof=mailbox_proof_enabled,
+                                   level=level, github=g.github_enabled, authorize=require_manager)
         except InvitationUnavailable:
             return notice("Invitation unavailable", "An invitation for this address is already active.", 409)
         digest = token_digest(token)
@@ -225,7 +230,8 @@ def add_invitation_routes(app, audit, keycloak, lab, origin, login=None, sender=
             return True
 
         try:
-            invites.redeem(digest, dict(user, email=signed_email), grant)
+            invites.redeem(digest, dict(user, email=signed_email), grant,
+                           new_member=lambda: lab not in keycloak.user_groups(subject_id))
         except InvitationUnavailable:
             return notice("Invitation unavailable", "Use the CILogon account with the invited email address or ask for a new invitation.", 403)
         if mailbox_proof:

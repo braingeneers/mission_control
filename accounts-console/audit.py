@@ -2,6 +2,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import sqlite3
 
+import membership
+
 
 class AccountRemovalPending(ValueError):
     pass
@@ -39,6 +41,7 @@ class Audit:
                     outcome TEXT NOT NULL
                 )
             """)
+            membership.initialize(connection)
 
     @contextmanager
     def connection(self):
@@ -50,15 +53,50 @@ class Audit:
         finally:
             connection.close()
 
-    def start(self, actor, subject, group_name, action):
+    def start(self, actor, subject, group_name, action, *, authorize=None, withdrawal=False):
         with self.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             if action in {"grant", "revoke"}:
-                connection.execute("BEGIN IMMEDIATE")
                 if self.has_pending_removal(connection, subject["id"]):
                     raise AccountRemovalPending()
                 if self.is_archived(connection, subject["id"]):
                     raise AccountArchived()
+            if authorize:
+                authorize(connection)
+            if withdrawal:
+                membership.withdraw(connection, subject)
             return self._record(connection, actor, subject, group_name, action, "Unknown")
+
+    @staticmethod
+    def last_lab_event(db, subject):
+        return db.execute("""
+            SELECT MAX(id) FROM membership_events WHERE subject=? AND group_name='Lab access'
+        """, (subject,)).fetchone()[0]
+
+    @staticmethod
+    def superseded(db, subject, group, event_id):
+        # A second server thread may have committed newer intent between
+        # the durable decision and acquisition of the remote-write lock.
+        return db.execute("""
+            SELECT 1 FROM membership_events WHERE subject=? AND group_name=? AND id>?
+            AND (outcome!='Rejected' OR (group_name='Lab access' AND action='revoke'))
+            LIMIT 1
+        """, (subject, group, event_id)).fetchone() is not None
+
+    @staticmethod
+    def complete(db, event_id, outcome):
+        db.execute("UPDATE membership_events SET finished_at=?, outcome=? WHERE id=?",
+                   (timestamp(), outcome, event_id))
+
+    @staticmethod
+    def resolve_prior_lab_changes(db, subject, event_id):
+        # Explicit, successful grant/revoke after an uncertain write resolves
+        # the desired end state without claiming the earlier request succeeded.
+        db.execute("""
+            UPDATE membership_events SET finished_at=?, outcome='Superseded'
+            WHERE id<? AND subject=? AND group_name='Lab access' AND outcome='Unknown'
+            AND action IN ('grant','revoke','accept invitation')
+        """, (timestamp(), event_id, subject))
 
     def _record(self, connection, actor, subject, group_name, action, outcome):
         now = timestamp()
@@ -102,11 +140,17 @@ class Audit:
             LIMIT 1
         """, (subject,)).fetchone() is not None
 
+    @staticmethod
+    def uncertain_admissions(db):
+        return {row["subject"] for row in db.execute("""
+            SELECT DISTINCT subject FROM membership_events
+            WHERE group_name='Lab access' AND outcome='Unknown'
+              AND action IN ('grant','revoke','accept invitation')
+        """)}
+
     def finish(self, event_id, outcome):
         with self.connection() as connection:
-            connection.execute("""
-                UPDATE membership_events SET finished_at = ?, outcome = ? WHERE id = ?
-            """, (timestamp(), outcome, event_id))
+            self.complete(connection, event_id, outcome)
 
     def latest(self):
         with self.connection() as connection:

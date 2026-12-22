@@ -1,0 +1,8 @@
+*
+!*.py
+test_*.py
+!requirements.txt
+!static/
+!static/*
+!templates/
+!templates/*

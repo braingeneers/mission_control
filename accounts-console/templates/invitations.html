@@ -1,11 +1,12 @@
   {% if invitations %}
-  <div class="table-wrap">
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Invitation table">
     <table>
-      <thead><tr><th scope="col">Email</th><th scope="col">Invited by</th><th scope="col">Expires</th><th scope="col">Email status</th><th scope="col">Action</th></tr></thead>
+      <thead><tr><th scope="col">Email</th><th scope="col">Access level</th><th scope="col">Invited by</th><th scope="col">Expires</th><th scope="col">Email status</th><th scope="col">Action</th></tr></thead>
       <tbody>
       {% for invite in invitations %}
         <tr>
           <th scope="row">{{ invite.email }}</th>
+          <td>{{ level_labels.get(invite.level, 'Legacy member') }}{% if invite.github %}<span class="secondary">Includes GitHub</span>{% endif %}</td>
           <td>{{ invite.inviter_email }}</td>
           <td>{{ invite.expires }}</td>
           <td>{{ invite.delivery }}{% if invite.bound_subject %}<span class="secondary">Acceptance started</span>{% endif %}</td>
