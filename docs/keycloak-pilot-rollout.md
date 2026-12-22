@@ -5,6 +5,35 @@ broker upgrade and pilot activation are separate operator changes. The pilot
 uses a static page and has no production application routes. Ordinary Auth0
 browser login and API token issuance continue throughout this pilot.
 
+## Existing Auth0 JWTs after migration
+
+Switching browser sign-in or new token issuance to Keycloak must leave
+every still-valid Auth0 service-account JWT usable on the same routes
+with the same permissions. Callers can keep their current token without
+signing in again, exchanging it or upgrading their client for the switch.
+Keep Auth0 validation available after the browser rollout, including the
+issuer, audience and signing keys needed to verify outstanding tokens.
+The usual signature, expiry and access checks still apply.
+
+Keep the existing protected `/generate_token` route and its Auth0
+client-credentials grant available to callers that already renew there.
+Changing browser sign-in does not change the issuer of the next token.
+Move a caller to Keycloak only after verifying its new sign-in or workload
+credential and a protected request with the replacement token. Never
+silently exchange a shared Auth0 JWT for a personal Keycloak identity.
+
+Before each affected host switches, use an existing JWT without browser
+cookies to make a protected request. Repeat it with the same token after
+the switch and on rollback. Verify the application response and existing
+access restrictions. A rejected bearer must never gain access through a
+browser session. Record results without credentials. Pause the rollout
+if a valid token loses access or gains privileges.
+
+Retiring Auth0 is a separate operator decision. Keep validation while
+Auth0 still issues these tokens and through the last outstanding token's
+signed expiry. A longer lifetime for new credentials cannot extend the
+`exp` of a JWT already issued.
+
 ## Preflight with the existing broker running
 
 1. Confirm the broker serves its existing realm's discovery and JWKS through
@@ -467,7 +496,8 @@ client in Braingeneers Web using the definitions under
 `oauth2-broker/clients/personal-*.json`. The portal returns the existing
 `access_token` and `expires_at` JSON format at
 `https://service-accounts.braingeneers.gi.ucsc.edu/generate_token/keycloak`.
-The legacy token URL and its issuance behavior continue throughout the trial.
+The existing `/generate_token` URL continues to issue Auth0 tokens under
+the [JWT compatibility requirement](#existing-auth0-jwts-after-migration).
 The workstation verifier requires a verified email and membership of
 `/lab-web`. Only Service Logs accepts the new audience during this pilot.
 Use a separate SDK configuration directory to keep the pilot credentials
