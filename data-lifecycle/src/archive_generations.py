@@ -35,6 +35,14 @@ def require(condition, message):
         raise VerificationError(message)
 
 
+class IncompleteCapture(VerificationError):
+    """A capture callback skipped an object. The requested batch cannot be sealed."""
+
+    def __init__(self, planned, entries):
+        super().__init__('Not all planned objects were captured')
+        self.captured = {g: entry for g, entry in zip(planned, entries, strict=True) if entry is not None}
+
+
 def encode(document):
     return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
 
@@ -384,6 +392,10 @@ def seal_recovery_batch(online, archive, hot, *, archive_bucket, catalog_bucket,
         for item in planned:
             archive_key = item.source_key if item.source_key in canonical_keys else item.archive_key
             entries.append(capture(online, archive, archive_bucket, archive_key, item, part_size, storage_class))
+        # Stage 4 can decline individual captures. Never publish fewer entries under
+        # the original plan. Only a new exact plan may reuse the verified results.
+        if any(entry is None for entry in entries):
+            raise IncompleteCapture(planned, entries)
         catalog = {'schema_version': 1, 'batch_id': batch_id, 'archive_bucket': archive_bucket,
                    'part_size': part_size, 'plan_sha256': plan_digest, 'entries': entries}
         if canonical_keys:

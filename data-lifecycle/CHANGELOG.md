@@ -26,3 +26,4 @@
 2026-12-16 | v51 | verify exact source generations, preserve replacement bytes in immutable archive copies, reconcile recovery receipts, and fail closed on incomplete evidence.
 2026-12-18 | v52 | bound and parallelize generation preflight using existing worker controls, report preflight progress, and preserve the complete-plan guard before transfers.
 2026-12-18 | v53 | flag unsafe raw source spellings even when normalized archive metadata and enrolled source identities match; preserve explicit ambiguity and fail-closed publication.
+2026-12-22 | v54 | isolate individual generation capture failures and seal verified copies together while preserving historical recovery and current-source audit failures.

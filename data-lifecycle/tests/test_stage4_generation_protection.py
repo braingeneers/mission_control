@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import csv
 import gzip
+import json
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -15,14 +17,17 @@ from botocore.exceptions import ReadTimeoutError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from archive_generations import PREFIX, VerificationError
+from archive_audit import ArchiveAuditReport
+from archive_generations import (
+    PART_SIZE, PREFIX, VerificationError, catalog_location, generation_plan_digest, read_recovery_catalog,
+)
 from source_generation_plan import GENERATION_PLAN_FIELDS, SourceIdentity, file_sha256
 from stage4_generation_protection import COVERAGE_FIELDS, GenerationProtection, check_source_projection, validate_generation_plan
 from stage4_keys import ArchiveAuditExclusions
-from stage4_process_puts_deletes import ProgressStats, retry_generation_io
+from stage4_process_puts_deletes import ActivityLogger, ProgressStats, process_files, retry_generation_io
 from tests.test_archive_generation_coverage import ListedCatalog
 from tests.test_archive_generations import (
-    A, B, BUCKET, HOT_BUCKET, SOURCE, STAMP, Archive, Online, failure, full_checksum,
+    A, B, BUCKET, HOT_BUCKET, MULTIPART, SOURCE, STAMP, Archive, Online, failure, full_checksum,
 )
 
 
@@ -171,6 +176,181 @@ class GenerationProtectionTest(unittest.TestCase):
         self.assertIsNotNone(result[SOURCE]['reason'])
         self.assertEqual(self.archive.writes, [])
         self.assert_no_receipts()
+
+    def three_sources(self):
+        first, last = 'fixture/a', 'fixture/z'
+        self.source.sources.update({first: Online(b'first'), last: Online(MULTIPART)})
+        keys = (first, SOURCE, last)
+        plan = self.plan('repair', *keys)
+        plan.update(self.plan('new', SOURCE))
+        return keys, plan
+
+    def test_source_change_at_any_position_seals_only_exact_successful_subset(self):
+        for position in range(3):
+            with self.subTest(position=position):
+                self.setUp()
+                keys, plan = self.three_sources()
+                bad = keys[position]
+                changing = self.source.sources[bad]
+                changing.after_get = lambda: changing.replace(b'replacement')
+                stats = ProgressStats(total_files=3)
+                worker = self.worker(stats=stats)
+                outcomes = self.protect(worker, plan, {SOURCE})
+                self.assertEqual(set(outcomes), set(keys))
+                self.assertEqual(outcomes[bad]['reason'], 'source_changed')
+                self.assertEqual(stats.snapshot()['failure_count'], 1)
+                self.assertEqual(stats.snapshot()['completed'], 3)
+                good = set(keys) - {bad}
+                self.assertTrue(all(outcomes[k]['reason'] is None for k in good))
+                self.assertEqual([self.source.sources[k].gets for k in keys], [1, 1, 1])
+                self.assertEqual(len(object_writes(self.archive)), 2)
+                self.assertFalse(self.archive.uploads)
+                rows = self.coverage(worker)
+                self.assertEqual({r['bucket_key'] for r in rows}, good)
+                batch_id, = {r['batch_id'] for r in rows}
+                receipt, = {r['receipt_sha256'] for r in rows}
+                entries = read_recovery_catalog(
+                    self.archive, self.source, archive_bucket=BUCKET, catalog_bucket=HOT_BUCKET,
+                    batch_id=batch_id, receipt_sha256=receipt,
+                )
+                self.assertEqual(set(entries), good)
+                ids = {k: generation.identity for k, (generation, _) in entries.items()}
+                canonical = good & {SOURCE}
+                catalog = json.loads(self.source.catalog.objects[catalog_location(HOT_BUCKET, batch_id)['Key']][0])
+                self.assertEqual(catalog.get('canonical_source_keys', []), sorted(canonical))
+                self.assertEqual(catalog['plan_sha256'], generation_plan_digest(PART_SIZE, ids, canonical))
+                for k, (generation, entry) in entries.items():
+                    self.assertTrue(plan[k][1].matches_generation(generation))
+                    self.assertEqual(entry['archive_key'], k if k in canonical else generation.archive_key)
+                    self.assertEqual(entry['full_sha256'], sha256(self.source.sources[k].data).hexdigest())
+                # A fresh reader checks both receipt stores. A retry must skip these exact copies.
+                retry = self.worker(B)
+                self.assertEqual(set(retry.proofs), good)
+                self.protect(retry, plan, {SOURCE})
+                self.assertEqual([self.source.sources[k].gets for k in keys], [1, 1, 1])
+                self.assertEqual(len(object_writes(self.archive)), 2)
+
+    def test_mixed_attempt_fails_audit_and_retry_only_captures_unsealed_member(self):
+        keys, plan = self.three_sources()
+        first, middle, last = keys
+        self.source.sources[first].truncate = True
+        worker = self.worker()
+        outcomes = self.protect(worker, plan, {middle})
+        with tempfile.TemporaryDirectory() as temp:
+            issues, summary = Path(temp) / 'issues.csv', Path(temp) / 'summary.json'
+            activity = Path(temp) / 'activity.csv'
+            with (ArchiveAuditReport(issues, summary) as audit,
+                  closing(ActivityLogger(activity, STAMP.isoformat())) as logger):
+                process_files(keys, BUCKET, 2, 2, 0, 1, 1, 0, 0, logger, audit, generation_check=outcomes.get)
+            with activity.open(newline='') as handle:
+                self.assertEqual({row['BucketKey'] for row in csv.DictReader(handle)}, {middle, last})
+            report = json.loads(summary.read_text())
+            self.assertEqual(report['status'], 'failed')
+            self.assertEqual(report['issues_by_reason'], {'upload_failed': 1})
+            self.assertEqual(report['checks_without_issues'], 2)
+            with issues.open(newline='') as handle:
+                self.assertEqual([r['bucket_key'] for r in csv.DictReader(handle)], [first])
+
+        original = self.coverage(worker)
+        self.assertEqual({r['bucket_key'] for r in original}, {middle, last})
+        self.source.sources[first].truncate = False
+        retry = self.worker()
+        self.assertTrue(all(r['reason'] is None for r in self.protect(retry, plan, {middle}).values()))
+        self.assertEqual([self.source.sources[k].gets for k in keys], [2, 1, 1])
+        self.assertEqual(len(object_writes(self.archive)), 3)
+        rows = self.coverage(retry)
+        self.assertEqual([r for r in rows if r['bucket_key'] != first], original)
+        self.assertEqual(len({r['batch_id'] for r in rows}), 2)
+
+        # The same survivors as a standalone batch yield the same receipt.
+        self.setUp()
+        self.three_sources()
+        standalone = self.worker()
+        self.protect(standalone, {k: plan[k] for k in (middle, last)}, {middle})
+        self.assertEqual(self.coverage(standalone), original)
+
+    def test_skipped_source_recheck_error_cannot_abort_verified_neighbors(self):
+        (first, middle, last), plan = self.three_sources()
+        get_head = self.source.head_object
+
+        def fail_late_head(**req):
+            if req['Key'] == 'a' and self.source.sources[first].gets:
+                raise OSError('source HEAD interrupted')
+            return get_head(**req)
+
+        self.source.sources[first].truncate = True
+        self.source.head_object = fail_late_head
+        worker = self.worker()
+        result = self.protect(worker, plan, {middle})
+        self.assertEqual(result[first]['reason'], 'source_unreadable')
+        self.assertEqual({r['bucket_key'] for r in self.coverage(worker)}, {middle, last})
+
+    def test_failed_neighbor_preserves_historical_proof_after_later_source_change(self):
+        (first, canonical, last), plan = self.three_sources()
+        before = self.source.sources[first].data
+
+        def change_both():
+            self.source.sources[first].replace(b'new first')
+            self.source.replace(b'new middle')
+
+        self.source.after_get = change_both
+        worker = self.worker()
+        result = self.protect(worker, plan, {canonical})
+        self.assertEqual(result[first]['reason'], 'source_changed')
+        self.assertEqual(result[canonical]['reason'], 'source_changed')
+        self.assertIsNone(result[last]['reason'])
+        self.assertEqual(set(worker.proofs), {first, last})
+        self.assertEqual(worker.audit(first)['reason'], 'source_changed')
+        self.assertEqual([r['bucket_key'] for r in self.coverage(worker)], [last])
+        reader = self.worker(B)
+        self.assertEqual(set(reader.proofs), {first, last})
+        proof, = reader.proofs[first].values()
+        self.assertTrue(plan[first][1].matches_generation(proof.generation))
+        self.assertEqual(proof.full_sha256, sha256(before).hexdigest())
+        self.assertEqual(self.archive.objects[proof.archive_key][0], before)
+        self.assertEqual(reader.audit(first)['reason'], 'source_changed')
+        self.assertEqual(self.source.sources[first].gets, 1)
+        self.assertEqual(self.coverage(reader), [])
+
+    def test_multiple_individual_errors_and_no_success_publish_no_catalog(self):
+        keys, plan = self.three_sources()
+        self.source.sources[keys[0]].truncate = True
+        self.archive.failed_writes.add(SOURCE)
+        self.archive.bad_part_receipt = True
+        worker = self.worker()
+        result = self.protect(worker, plan, {SOURCE})
+        self.assertEqual([result[k]['reason'] for k in keys], ['upload_failed'] * 3)
+        self.assertEqual([self.source.sources[k].gets for k in keys], [1, 1, 1])
+        self.assertFalse(self.archive.uploads)
+        self.assertFalse(self.archive.objects)
+        self.assertFalse(self.source.catalog.objects)
+        self.assertEqual(self.coverage(worker), [])
+
+    def test_subset_publication_and_readback_errors_keep_failed_member_separate(self):
+        for step in ('catalog', 'readback'):
+            with self.subTest(step=step):
+                self.setUp()
+                (first, middle, last), plan = self.three_sources()
+                self.source.after_get = lambda: self.source.replace(b'other')
+                worker = self.worker()
+                fault = (patch.object(self.source.catalog, 'put_object', side_effect=OSError('catalog failed'))
+                         if step == 'catalog' else
+                         patch('stage4_generation_protection.read_recovery_catalog',
+                               side_effect=VerificationError('receipt failed')))
+                with fault:
+                    result = self.protect(worker, plan, {middle})
+                self.assertEqual(result[middle]['reason'], 'source_changed')
+                self.assertEqual([result[k]['reason'] for k in (first, last)], ['upload_failed'] * 2)
+                self.assertEqual(self.coverage(worker), [])
+                if step == 'catalog':
+                    self.assert_no_receipts()
+                # Recover a staged copy only by re-verifying it, or use a committed receipt.
+                retry = self.worker()
+                outcomes = self.protect(retry, plan, {middle})
+                self.assertEqual(outcomes[middle]['reason'], 'source_changed')
+                self.assertEqual({r['bucket_key'] for r in self.coverage(retry)}, {first, last})
+                self.assertEqual(len(object_writes(self.archive)), 2)
+                self.assertEqual(self.source.sources[first].gets, 2 if step == 'catalog' else 1)
 
     def test_known_key_with_unprotected_current_etag_never_falls_back(self):
         self.protect(self.worker(), self.plan('new'), {SOURCE}, 1)

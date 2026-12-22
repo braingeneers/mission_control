@@ -167,6 +167,17 @@ preflight completes the entire plan and enforces the combined upload
 fraction guard before starting any new data transfers. Capture order
 remains deterministic across concurrent metadata checks.
 
+Stage 4 continues after an individual capture fails. A mixed batch gets
+one receipt for exactly the verified copies, with a batch ID and plan
+digest derived from those versions and their archive destinations.
+The worker reuses each completed capture's full SHA-256 and AWS checksum
+without rereading its source. An empty batch produces no catalog. A
+publication or readback failure leaves every affected copy unverified.
+A later source change preserves the historical receipt and keeps the
+current version out of coverage. The backup audit fails while issues
+remain. The reviewed command-line batch still requires every planned
+object to succeed under its original batch ID.
+
 Run `python src/archive_generation_cli.py --help` in the worker image for the
 reviewed plan, restore status and verification commands. Cold recovery first
 restores the AWS receipt and catalog, then selects and verifies their pinned

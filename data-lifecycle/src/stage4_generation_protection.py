@@ -13,14 +13,15 @@ from botocore.exceptions import BotoCoreError, ClientError
 from archive_audit import audit_result, parse_head
 from archive_generation_coverage import CoverageRecord, iter_committed_generations
 from archive_generations import (
-    Generation, MAX_RECEIPT_BYTES, VerificationError, call_once, encode, head, put_ceph_document, put_generation,
-    read_recovery_catalog, require, seal_recovery_batch, sha256, verify_archive,
+    Generation, IncompleteCapture, MAX_RECEIPT_BYTES, VerificationError, call_once, encode, head,
+    put_ceph_document, put_generation, read_recovery_catalog, require, seal_recovery_batch, sha256, verify_archive,
 )
 from lifecycle_controls import is_lifecycle_control_key, is_retention_marker
 from source_generation_plan import file_sha256, load_generation_plan, open_source_identities
 from stage4_keys import UNSAFE_KEY, normalize_bucket_object_key
 
 
+CAPTURE_ERRORS = (BotoCoreError, ClientError, OSError, VerificationError)
 BATCH_OBJECTS = 128
 BATCH_BYTES = 8 * 2**30
 COVERAGE_FIELDS = ('bucket_key', 'source_size', 'source_last_modified', 'source_etag', 'source_version_id',
@@ -79,6 +80,14 @@ def collect_proofs(records, wanted):
     return proofs
 
 
+def failure_summary(error):
+    if isinstance(error, VerificationError):
+        return str(error)
+    if isinstance(error, ClientError):
+        return f"{error.operation_name} returned {error.response.get('Error', {}).get('Code', 'unknown')}"
+    return type(error).__name__
+
+
 def transfer_batches(entries):
     batch = []
     total = 0
@@ -119,7 +128,7 @@ class GenerationProtection:
         except ClientError as error:
             status = error.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
             return None, None, 'source_missing' if status == 404 else 'source_unreadable'
-        except BotoCoreError:
+        except (BotoCoreError, OSError):
             return None, None, 'source_unreadable'
         state, metadata = parse_head(response)
         if state != 'present':
@@ -169,20 +178,23 @@ class GenerationProtection:
         return previous.get('Metadata', {}).get('source-generation') == generation.identity
 
     def capture(self, online, archive, bucket, archive_key, generation, part_size, storage_class):
-        if self.stats is None:
-            return self.retry(put_generation, online, archive, bucket, archive_key, generation, part_size, storage_class)
-        # Display the identity digest in shared progress logs.
         identity = generation.identity
-        self.stats.record_transfer_start(identity)
+        options = {}
+        if self.stats is not None:
+            self.stats.record_transfer_start(identity)
+            options['on_bytes'] = partial(self.stats.record_transfer_progress, identity)
         try:
             return self.retry(
-                put_generation, online, archive, bucket, archive_key, generation, part_size, storage_class,
-                on_bytes=partial(self.stats.record_transfer_progress, identity),
+                put_generation, online, archive, bucket, archive_key, generation, part_size, storage_class, **options,
             )
+        except CAPTURE_ERRORS as error:
+            print(f'Generation {identity} could not be captured: {failure_summary(error)}', flush=True)
+            return None
         finally:
-            self.stats.record_transfer_end(identity)
+            if self.stats is not None:
+                self.stats.record_transfer_end(identity)
 
-    def capture_batch(self, batch):
+    def seal_batch(self, batch, capture):
         generations = [generation for generation, _, _ in batch]
         canonical = [generation.source_key for generation, _, use_canonical in batch if use_canonical]
         batch_scope = sha256(encode({'generations': [generation.identity for generation in generations],
@@ -194,37 +206,54 @@ class GenerationProtection:
                 archive_bucket=self.archive_bucket, catalog_bucket=self.catalog_bucket,
                 batch_id=batch_id, generations=generations, canonical_source_keys=canonical,
                 max_objects=len(batch), max_bytes=sum(item.size for item in generations),
-                capture=self.capture, retry=self.retry,
+                capture=capture, retry=self.retry,
             )
             entries = self.retry(
                 read_recovery_catalog,
                 self.archive, self.source, archive_bucket=self.archive_bucket, catalog_bucket=self.catalog_bucket,
                 batch_id=batch_id, receipt_sha256=receipt['sha256'],
             )
-        except (BotoCoreError, ClientError, OSError, VerificationError) as error:
-            if isinstance(error, VerificationError):
-                failure = str(error)
-            elif isinstance(error, ClientError):
-                failure = f"{error.operation_name} returned {error.response.get('Error', {}).get('Code', 'unknown')}"
-            else:
-                failure = type(error).__name__
-            print(f'Generation batch {batch_id} could not commit: {failure}', flush=True)
+        except IncompleteCapture:
+            raise
+        except CAPTURE_ERRORS as error:
+            print(f'Generation batch {batch_id} could not commit: {failure_summary(error)}', flush=True)
             return {item.source_key: audit_result('upload_failed', metadata) for item, metadata, _ in batch}
+
         results = {}
         for item, metadata, _ in batch:
+            generation, entry = entries[item.source_key]
+            require(generation == item, 'Published generation differs from the captured source')
+            proof = CoverageRecord(
+                batch_id, receipt['sha256'], generation, entry['archive_key'], entry['full_sha256'],
+                entry['checksum_sha256'], entry['checksum_type'],
+            )
+            self.proofs.setdefault(item.source_key, {})[item] = proof
             observed, current, reason = self.source_observation(item.source_key)
             if observed != item:
                 reason = reason if reason == 'source_unreadable' else 'source_changed'
             else:
-                generation, entry = entries[item.source_key]
-                require(generation == item, 'Published generation differs from the captured source')
-                proof = CoverageRecord(
-                    batch_id, receipt['sha256'], generation, entry['archive_key'], entry['full_sha256'],
-                    entry['checksum_sha256'], entry['checksum_type'],
-                )
-                self.proofs.setdefault(item.source_key, {})[item] = proof
                 self.verified[item.source_key] = proof
             results[item.source_key] = audit_result(reason, current or metadata)
+        return results
+
+    def capture_batch(self, batch):
+        try:
+            return self.seal_batch(batch, self.capture)
+        except IncompleteCapture as incomplete:
+            captured = incomplete.captured
+
+        # Reuse only the verified results of this attempt. Reopening a source
+        # here could lose an earlier version that changed after capture.
+        def reuse(online, archive, bucket, archive_key, generation, part_size, storage_class):
+            return captured[generation]
+
+        subset = [candidate for candidate in batch if candidate[0] in captured]
+        results = self.seal_batch(subset, reuse) if subset else {}
+        for item, metadata, _ in batch:
+            if item not in captured:
+                observed, current, reason = self.source_observation(item.source_key)
+                reason = reason or ('source_changed' if observed != item else 'upload_failed')
+                results[item.source_key] = audit_result(reason, current or metadata)
         return results
 
     def preflight(self, planned, *, put_keys):
