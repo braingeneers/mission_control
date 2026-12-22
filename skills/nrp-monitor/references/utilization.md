@@ -50,7 +50,9 @@ read from its tag).
 ## Running task observations
 
 **Measured GPU flags (`rule=gpu`) trigger an automatic safety stop.** For a registered running stage, the monitor records one
-ramp-up event per flagged pod younger than 10 minutes. Set `gpu_ramp_up_minutes` in `config.json` or
+ramp-up event per flagged pod during the first 10 minutes of GPU container runtime. The clock starts at the latest
+current running.startedAt among containers requesting or limiting nvidia.com/gpu. Image pulls and init time are excluded.
+Missing start evidence defers this stop until the next check. Stuck-pod checks and long-window alarms remain separate. Set `gpu_ramp_up_minutes` in `config.json` or
 `NRP_MONITOR_GPU_RAMP_UP_MINUTES` to raise the ramp-up to at most 20 minutes. At or after that age, the monitor saves logs and
 descriptions, deletes the owned Job (including for watch-only tasks), records a util/gpu failure, and wakes the coordinator once
 with GPU %, pod age, GPU model and CPU % when reported. Redesign with CPU staging or prefetch, batching, several items per pod,
