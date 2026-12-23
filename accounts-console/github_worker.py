@@ -23,9 +23,8 @@ MEMBER_INTERVAL = 1800
 
 
 def configured_org():
-    path = Path(os.environ["ACCOUNTS_GITHUB_APP_FILE"])
-    settings = json.loads(path.read_bytes())
-    return GitHubOrg(settings["app_id"], settings["installation_id"], ORG_ID,
+    return GitHubOrg(int(os.environ["ACCOUNTS_GITHUB_APP_ID"]),
+                     int(os.environ["ACCOUNTS_GITHUB_INSTALLATION_ID"]), ORG_ID,
                      Path(os.environ["ACCOUNTS_GITHUB_KEY_FILE"]).read_bytes())
 
 

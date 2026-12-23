@@ -4,7 +4,6 @@ import socket
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 from flask import Flask, Response, abort, g, redirect, render_template, request, url_for
@@ -41,17 +40,6 @@ def configured_audit():
     return Audit(os.environ.get("ACCOUNTS_AUDIT_FILE", "/state/audit.sqlite"))
 
 
-def share_worker_settings(directory, client, lab, approver):
-    """Publish only the existing Accounts client settings to worker-only tmpfs."""
-    for name, value in (
-        ("client-secret", client.client_secret),
-        ("groups.json", json.dumps({"lab": lab, "approver": approver})),
-    ):
-        with NamedTemporaryFile(mode="w", dir=directory, delete=False, encoding="utf-8") as f:
-            f.write(value)
-        os.replace(f.name, Path(directory) / name)
-
-
 def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, send_invitation=None,
                github_login=None):
     app = Flask(__name__)
@@ -70,8 +58,6 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         raise ValueError("Each assignable role needs a display name")
     managed = {lab: "Lab access", **roles}
     app.config["GITHUB_ENABLED"] = github_login is not None
-    if github_login and os.environ.get("ACCOUNTS_WORKER_SESSION_DIR"):
-        share_worker_settings(os.environ["ACCOUNTS_WORKER_SESSION_DIR"], keycloak, lab, approver)
 
     def require_manager(db):
         """Recheck the actor under the write lock at the point of approval."""

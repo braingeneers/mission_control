@@ -1,7 +1,6 @@
 """Link one verified GitHub ID to the currently signed-in full member."""
 import base64
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -21,13 +20,16 @@ TTL = 600
 
 
 def configured_login():
-    path = os.environ.get("ACCOUNTS_GITHUB_LOGIN_FILE")
-    if not path:
+    paths = [os.environ.get(name) for name in ("ACCOUNTS_GITHUB_CLIENT_ID_FILE", "ACCOUNTS_GITHUB_CLIENT_SECRET_FILE")]
+    if paths == [None, None]:
         return None
-    config = json.loads(Path(path).read_bytes())
-    if not all(isinstance(config.get(k), str) and config[k].strip() for k in ("client_id", "client_secret")):
+    if not all(paths):
         raise ValueError("GitHub login settings are incomplete")
-    return GitHubLogin(config["client_id"], config["client_secret"])
+    # The fetcher preserves the final newline of each operator-supplied file.
+    values = [Path(path).read_bytes().rstrip(b"\r\n") for path in paths]
+    if not all(re.fullmatch(rb"[!-~]{1,512}", value) for value in values):
+        raise ValueError("Expected a single nonempty line for each GitHub login setting")
+    return GitHubLogin(*(value.decode("ascii") for value in values))
 
 
 def digest(text):
