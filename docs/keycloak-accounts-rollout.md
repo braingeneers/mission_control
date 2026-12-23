@@ -372,37 +372,66 @@ Use [organization settings](https://github.com/organizations/braingeneers/settin
 
 ### Credential and deployment checks
 
-Keep writes disabled until an operator approves the credential source,
-the trust in Accounts and Keycloak administration, and a named pilot
-participant. The general namespace Secret fetcher shares credentials
-across services. Anyone able to control Keycloak, the proxy, the Accounts
-database or the Docker host may influence approvals. Review those readers
-before enabling the pilot. Keep the two GitHub credentials out of that
-namespace, `/secrets`, Git, logs and chat.
+The two registrations share one Kubernetes Secret named `accounts-github` in
+the `braingeneers` namespace on `nautilus`. Keep the
+[administrator inventory](https://github.com/braingeneers/wiki/blob/main/shared/administrators.md#shared-secret-inventory)
+in sync with the key names. Never put values in Git, chat, logs or SQLite.
 
-The optional `docker-compose.accounts-github.yaml` overlay expects two private
-external volumes. Only Accounts reads `braingeneers-accounts-github-login`
-(`login.json`). Only the worker reads `braingeneers-accounts-github-members`
-(`app.json` and `private-key.pem`). Use UID 10001 and mode 0600. The
-worker receives the existing Accounts client and group settings via a
-separate in-memory volume. Recreate both processes after rotating that
-client. No provider credential belongs in the persisted SQLite database.
+| Key under `/secrets/accounts-github/` | File contents | Used by |
+| --- | --- | --- |
+| `oauth-client-id` | OAuth App client ID, one line | `accounts-console` |
+| `oauth-client-secret` | OAuth App client secret, one line | `accounts-console` |
+| `private-key.pem` | Membership App private key in PEM format | `accounts-github-worker` |
 
-One proposed delivery option is operator-provisioned volumes on GI.
-They persist on GI and need reprovisioning on a new host. If approved,
-first update the GI checkout and pull the pinned `accounts-console` image.
-On a trusted workstation at the **same revision**, run the following with
-the real identifiers and downloaded owner-only PEM. This runs two
-network-disabled, single-volume installers via `docker --host ssh://braingeneers`.
-The OAuth secret is entered at a hidden prompt. Repeating identical input
-is safe. For rotation, stop the affected processes first and use `--replace`.
+The public numeric App and installation IDs are in
+`docker-compose.accounts-github.yaml`. Verify them after any reinstallation.
+The worker also uses the existing `accounts-console` client and group files.
+Both processes mount the shared `secrets` volume read-only. Other services
+that mount it and users with namespace Secret access can also read these
+credentials. The lab trusts those readers and the administrators of Keycloak,
+the proxy, the Docker host and Accounts state.
+
+For a **new namespace without the Secret**, create it from three private
+files named as above. Skip this step for an existing Secret.
 
 ```bash
-python3 accounts-console/github_setup.py install --client-id OAUTH_CLIENT_ID \
-  --app-id APP_ID --installation-id INSTALLATION_ID --private-key /private/path/app.pem
+kubectl --context nautilus -n braingeneers create secret generic accounts-github \
+  --from-file=oauth-client-id=/private/oauth-client-id \
+  --from-file=oauth-client-secret=/private/oauth-client-secret \
+  --from-file=private-key.pem=/private/private-key.pem
 ```
 
-Before rollout, capture a private SQLite online backup of `/state/audit.sqlite`
+On GI, update the checkout, stage the common image and recreate only the
+fetcher. It reads the namespace once at startup. Confirm the local
+`secret-fetcher` image matches the running image before using `--pull never`.
+
+```bash
+git pull --ff-only &&
+docker compose --profile keycloak-pilot pull accounts-console &&
+docker compose up -d --no-deps --pull never --force-recreate --wait secret-fetcher
+```
+
+Fetcher health only signals that the download pass finished. Verify file
+access as the service user without displaying any values.
+
+```bash
+docker compose exec -T --user 10001:10001 secret-fetcher sh -ec '
+  for key in oauth-client-id oauth-client-secret private-key.pem; do
+    file=/secrets/accounts-github/$key
+    test -r "$file"
+    test -s "$file"
+  done
+'
+```
+
+Staging leaves the pilot off. After a rotation, repeat the fetch and file
+checks, recreate the affected consumers with the same overlays and verify
+the new credential at the provider. File presence alone cannot establish
+that a previous credential was replaced. Recreate both processes after a
+change to the shared Accounts client or group settings.
+
+Before enabling the integration, confirm a named pilot and approval for
+membership changes. Capture a private SQLite online backup of `/state/audit.sqlite`
 in `accounts-console-state`, verify `PRAGMA integrity_check` on the copy and
 preserve it outside the checkout. Accounts adds tables and columns at
 startup. Earlier invitation rows default to legacy access without GitHub.

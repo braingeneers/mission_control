@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Accounts deployment isolation without provisioning any credentials."""
+"""Check Accounts credential and deployment wiring without provisioning any credentials."""
 import json
 from pathlib import Path
 import re
@@ -49,35 +49,33 @@ for prior in ([], [f"docker-compose.{name}.yaml" for name in overlays]):
     assert "ports" not in job and "expose" not in job and job["read_only"]
     assert job["cap_drop"] == ["ALL"]
     assert "healthcheck" in job
-    assert job["depends_on"][service]["condition"] == "service_healthy"
+    for consumer in (web, job):
+        assert consumer["depends_on"]["secret-fetcher"]["condition"] == "service_healthy"
+        assert mounts(consumer) == {
+            "/state": ("accounts-console-state", False),
+            "/secrets": ("secrets", True),
+        }
+    assert model["volumes"]["secrets"]["driver_opts"]["type"] == "tmpfs"
     assert set(job["networks"]) == {"accounts-github-egress"}
     assert not any("accounts-github-egress" in s.get("networks", {})
                    for name, s in services.items() if name != worker)
-    assert users(services, "accounts-github-login") == {service}
-    assert users(services, "accounts-github-members") == {worker}
     assert users(services, "accounts-console-state") == {service, worker}
-    assert users(services, "accounts-worker-session") == {service, worker}
-    for name in ("accounts-github-login", "accounts-github-members"):
-        assert model["volumes"][name]["external"] and model["volumes"][name]["name"] == f"braingeneers-{name}"
-    tmpfs = model["volumes"]["accounts-worker-session"]["driver_opts"]
-    assert tmpfs["type"] == "tmpfs" and "mode=0700" in tmpfs["o"]
-    assert mounts(job) == {
-        "/state": ("accounts-console-state", False),
-        "/run/github-members": ("accounts-github-members", True),
-        "/run/accounts-worker": ("accounts-worker-session", True),
-    }
-    assert mounts(web)["/run/github-login"] == ("accounts-github-login", True)
-    assert mounts(web)["/run/accounts-worker"] == ("accounts-worker-session", False)
-    assert mounts(web)["/state"] == ("accounts-console-state", False)
-    for key in ("ACCOUNTS_ADMIN_CLIENT_ID", "ACCOUNTS_KEYCLOAK_ISSUER"):
+    assert not {"accounts-worker-session", "accounts-github-login", "accounts-github-members"} & set(model["volumes"])
+    for key in ("ACCOUNTS_ADMIN_CLIENT_ID", "ACCOUNTS_KEYCLOAK_ISSUER",
+                "ACCOUNTS_ADMIN_SECRET_FILE", "ACCOUNTS_GROUPS_FILE"):
         assert job["environment"][key] == web["environment"][key]
-    assert web["environment"]["ACCOUNTS_GITHUB_LOGIN_FILE"] == "/run/github-login/login.json"
-    assert "ACCOUNTS_GITHUB_LOGIN_FILE" not in job["environment"]
-    assert "ACCOUNTS_GITHUB_KEY_FILE" not in web["environment"]
-    assert job["environment"]["ACCOUNTS_GITHUB_KEY_FILE"] == "/run/github-members/private-key.pem"
-    assert job["environment"]["ACCOUNTS_GITHUB_APP_FILE"] == "/run/github-members/app.json"
-    assert job["environment"]["ACCOUNTS_ADMIN_SECRET_FILE"] == "/run/accounts-worker/client-secret"
-    assert job["environment"]["ACCOUNTS_GROUPS_FILE"] == "/run/accounts-worker/groups.json"
+    assert job["environment"]["ACCOUNTS_ADMIN_SECRET_FILE"] == "/secrets/accounts-console/client-secret"
+    assert job["environment"]["ACCOUNTS_GROUPS_FILE"] == "/secrets/accounts-console/groups.json"
+    assert {k: v for k, v in web["environment"].items() if k.startswith("ACCOUNTS_GITHUB_")} == {
+        "ACCOUNTS_GITHUB_CLIENT_ID_FILE": "/secrets/accounts-github/oauth-client-id",
+        "ACCOUNTS_GITHUB_CLIENT_SECRET_FILE": "/secrets/accounts-github/oauth-client-secret",
+    }
+    assert {k: v for k, v in job["environment"].items() if k.startswith("ACCOUNTS_GITHUB_")} == {
+        "ACCOUNTS_GITHUB_APP_ID": "6370276",
+        "ACCOUNTS_GITHUB_INSTALLATION_ID": "196750759",
+        "ACCOUNTS_GITHUB_KEY_FILE": "/secrets/accounts-github/private-key.pem",
+    }
+    assert "ACCOUNTS_WORKER_SESSION_DIR" not in web["environment"]
     assert job["environment"].get("VIRTUAL_HOST") is None
 
-print("Accounts base and both GitHub pilot configurations passed isolation checks.")
+print("Accounts base and both GitHub pilot configurations passed secret-fetcher wiring checks.")
