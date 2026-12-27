@@ -160,11 +160,13 @@ def _gpu_runtime(pods, name):
 
 
 WARM_PCT, WARM_SAMPLES, NEVER_WARM_S, POST_WARM_S, IDLE_WINDOW_S = 80, 3, 900, 180, 600
+QUERY_FAILS = 3             # consecutive failed history queries before the old flag-window stop applies
 
 
 def gpu_warm_judgement(samples, start, now, floor_pct, limit_s=NEVER_WARM_S):
     """One GPU's [(ts, percent)] since its container started -> (verdict, warmup seconds, post-warm mean of the last 10 minutes).
-    Warmup ends at the first of 3 consecutive samples at 80% or more. Verdicts: wait, healthy, idle, never_warm."""
+    Warmup ends at the first of 3 consecutive samples at 80% or more. Verdicts: wait, healthy, idle, never_warm.
+    never_warm needs a sample at or after the deadline: metrics lag, so an older history says nothing about it yet."""
     samples = sorted((ts, v) for ts, v in samples if ts >= start)
     run = []
     for i, (ts, v) in enumerate(samples):
@@ -182,7 +184,7 @@ def gpu_warm_judgement(samples, start, now, floor_pct, limit_s=NEVER_WARM_S):
             if post[-1][0] - first < POST_WARM_S:
                 return "wait", first - start, None
             return "idle" if mean < floor_pct else "healthy", first - start, mean
-    if not samples or now - start < limit_s or (run and samples[run[0]][0] - start <= limit_s):
+    if not samples or samples[-1][0] - start < limit_s or (run and samples[run[0]][0] - start <= limit_s):
         return "wait", None, None                            # no telemetry is not evidence of an idle GPU
     return "never_warm", None, None
 
@@ -226,8 +228,23 @@ def gpu_flag_action(n, sid, pod, line):
                 verdict, warmup, post_mean = found
                 break
         # No sample history at all: decide as before warmup judging, on the flag's window mean after the ramp-up.
-        if isinstance(rows, _m_cluster.QueryFailed):                    # skip and retry, unless never seen warm by the deadline
+        failed = isinstance(rows, _m_cluster.QueryFailed)
+        fails = 0
+
+        def count_failures(cur):
+            nonlocal fails
+            seen = _m_state.tstage(cur, sid).setdefault("gpu_query_failures", {})
+            if not failed:
+                seen.pop(pod, None)
+                return
+            fails = seen[pod] = seen.get(pod, 0) + 1
+            _m_state.tev(cur, "GPU history query failed for %s (%d in a row)" % (pod, fails))
+        if failed or pod in (stage.get("gpu_query_failures") or {}):
+            _m_state.task_txn(n, count_failures)
+        if failed:                    # skip and retry, unless never seen warm by the deadline or the query keeps failing
             verdict = "unread" if age >= never_warm and not warm else "wait"
+            if verdict == "wait" and fails >= QUERY_FAILS and age >= grace:
+                verdict = "query_failed"
         elif age >= grace and not any(float(ts) >= now - age for r in rows for ts, _ in r.get("values", [])):
             verdict = "no_samples"
         if verdict == "idle" and age < grace:
@@ -248,6 +265,8 @@ def gpu_flag_action(n, sid, pod, line):
         evidence += "; warmup %.0f s, post-warm GPU mean %.0f%% over the last 10 minutes at most (floor %.0f%%)" % (warmup, post_mean, 100 * _m_config.gpu_floor())
     elif verdict == "no_samples":
         evidence += "; no GPU sample history, stopped on the window mean"
+    elif verdict == "query_failed":
+        evidence += "; GPU history query failed %d passes in a row, stopped on the window mean" % fails
     elif verdict == "unread":
         evidence += "; GPU history query failed and the pod was never seen warm by %.0f s" % never_warm
     else:
@@ -488,9 +507,7 @@ def canary_stop_plan(t, s, pod):
 
 
 def exempt_cpu_block(t, s, containers, sizes, since):
-    """Why an exempt-size restart may not lower CPU under the peak rule (which also covers a throttled pod, peak >= 80% of
-    its limit), or None."""
-    import math
+    """Why an exempt-size restart may not lower CPU under the peak rule (the new limit must reach peak x 1.10), or None."""
     for c in containers:
         new, res = sizes[c["name"]], c.get("resources", {})
         if not any(_m_sizing.cpu_quantity(new[key]) < _m_sizing.cpu_quantity((res.get(kind) or {}).get("cpu") or "0")
@@ -499,8 +516,8 @@ def exempt_cpu_block(t, s, containers, sizes, since):
         peak = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], c["name"], since, _m_sizing.known_pod_names(t, s))
         if peak is None:
             return "CPU not lowered: no measured peak"
-        if math.ceil(round(peak * _m_sizing.CPU_PEAK_HEADROOM, 6)) > _m_sizing.cpu_quantity(new["cpu"]):
-            return "CPU not lowered: measured peak %.3g cores needs more than %s" % (peak, new["cpu"])
+        if round(peak * _m_sizing.CPU_PEAK_HEADROOM, 6) > _m_sizing.cpu_quantity(new["cpu_limit"]):
+            return "CPU not lowered: measured peak %.3g cores needs a limit above %s" % (peak, new["cpu_limit"])
     return None
 
 

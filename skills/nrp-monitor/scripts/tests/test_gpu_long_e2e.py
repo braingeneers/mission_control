@@ -328,8 +328,38 @@ def test_gpu_no_sample_history_keeps_the_old_stop(env, monkeypatch, age, stopped
 def test_gpu_warm_judgement_sparse_samples(monitor):  # noqa: F811
     judge = monitor._modules["util"].gpu_warm_judgement
     assert judge([(0, 90), (60, 90), (120, 90), (240, 10), (360, 10)], 0, 400, 40) == ("healthy", 0, 58)
-    assert judge([(0, 90), (120, 90), (240, 10), (360, 10)], 0, 1000, 40)[0] == "never_warm"      # two samples are not warm
-    assert judge([(0, 90), (60, 90), (240, 10), (600, 10)], 0, 1000, 40)[0] == "never_warm"
+    assert judge([(0, 90), (120, 90), (240, 10), (900, 10)], 0, 1000, 40)[0] == "never_warm"      # two samples are not warm
+    assert judge([(0, 90), (60, 90), (240, 10), (900, 10)], 0, 1000, 40)[0] == "never_warm"
+
+
+def test_gpu_never_warm_needs_a_sample_at_the_deadline(monitor):  # noqa: F811
+    judge = monitor._modules["util"].gpu_warm_judgement
+    assert judge([(0, 3), (600, 3), (899, 3)], 0, 1000, 40)[0] == "wait"       # metrics lag: nothing from the deadline yet
+    assert judge([(0, 3), (600, 3), (900, 3)], 0, 1000, 40)[0] == "never_warm"
+
+
+@pytest.mark.parametrize("age,fails,stopped", [(12, 2, False), (12, 3, True), (9, 3, False)])
+def test_gpu_three_failed_history_queries_use_the_flag_window_stop(env, age, fails, stopped):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)                   # seen warm: the never-warm deadline does not apply
+    run_pass(env)
+    short_flag(env, age)
+    env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    for _ in range(fails):
+        run_pass(env)
+    task = env.m.task_load(env.name)
+    assert (task["stages"][0]["state"] == "failed") is stopped
+    assert sum("GPU history query failed for" in str(e) for e in task["events"]) == fails
+
+
+def test_gpu_a_readable_query_resets_the_failure_count(env):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)
+    query = env.m.thanos_query
+    for q in (lambda q: failed(), lambda q: failed(), query, lambda q: failed(), lambda q: failed()):
+        env.patch.setattr(env.m, "thanos_query", q)
+        run_pass(env)
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "running"
 
 
 @pytest.mark.parametrize("age,series,stopped", [

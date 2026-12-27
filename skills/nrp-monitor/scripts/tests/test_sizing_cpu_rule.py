@@ -15,13 +15,21 @@ MEANS = (0.93828, 0.91, 0.88)
 RECORD = {"version": 1, "samples": [{"container": "worker", "input": str(i), "mean_cpu_cores": m} for i, m in enumerate(MEANS)]}
 
 
-def test_replay_peak_304_keeps_4000m(sz):
+def test_replay_peak_304_gives_3000m(sz):
     old, new = sz.replay_cpu(RECORD, peak=3.04)["worker"]
-    assert old == "939m" and (new["request"], new["limit"], new["needs_coordinator"]) == ("4000m", "4800m", False)
+    assert old == "939m" and (new["request"], new["limit"], new["needs_coordinator"]) == ("3000m", "3600m", False)
     resources, verdict = sz.measured_resources(2**30, 2**29, max(MEANS), 10, peak_cpu=3.04, manifest_cpu=("4000m", "4800m"))
     assert verdict == "pass"
-    assert (resources["requests"]["cpu"], resources["limits"]["cpu"]) == ("4000m", "4800m")
+    assert (resources["requests"]["cpu"], resources["limits"]["cpu"]) == ("3000m", "3600m")
     assert sz.measured_resources(2**30, 2**29, max(MEANS), 100, peak_cpu=3.04)[0]["limits"]["cpu"] == "4000m"
+
+
+@pytest.mark.parametrize("mean,peak,pods,request_,limit", [
+    (.5, 3.0, 1, "3000m", "3600m"), (.5, 3.3, 1, "4000m", "4800m"),      # 3.3 x 1.1 = 3.63 is over 3600m
+    (.5, 2.0, 100, "3000m", "3000m"), (2.21, 2.0, 1, "2300m", "2760m")])  # the mean, to 0.1 core, is the floor
+def test_limit_reaches_peak_times_1_1(sz, mean, peak, pods, request_, limit):
+    got = sz.cpu_sizing(mean, peak, None, pods)
+    assert (got["request"], got["limit"]) == (request_, limit)
 
 
 def test_old_mean_request_cannot_occur(sz):
@@ -34,7 +42,7 @@ def test_old_mean_request_cannot_occur(sz):
 def test_no_peak_keeps_manifest_exactly_and_over_cap_is_not_lowered(sz):
     kept = sz.cpu_sizing(max(MEANS), None, ("4", "7"), 200)
     assert (kept["request"], kept["limit"], kept["needs_coordinator"]) == ("4", "7", False)
-    for peak, manifest, request in ((None, ("6", "6"), "6"), (5.0, ("4", "4"), "7000m")):
+    for peak, manifest, request in ((None, ("6", "6"), "6"), (5.0, ("4", "4"), "5000m")):
         held = sz.cpu_sizing(max(MEANS), peak, manifest)
         assert held["request"] == request and held["needs_coordinator"]
 
@@ -43,7 +51,7 @@ def test_replay_command(sz, tmp_path, capsys):
     path = tmp_path / "record.json"
     path.write_text(json.dumps(RECORD))
     sz.replay_main([str(path), "--peak", "3.04"])
-    assert "old request 939m; new CPU request 4000m limit 4800m" in capsys.readouterr().out
+    assert "old request 939m; new CPU request 3000m limit 3600m" in capsys.readouterr().out
 
 
 def test_record_gets_the_canary_peak_and_an_over_cap_request_holds_the_fan_out(monitor, sz, monkeypatch):  # noqa: F811
@@ -55,12 +63,12 @@ def test_record_gets_the_canary_peak_and_an_over_cap_request_holds_the_fan_out(m
     doc = prod_doc(cpu="4000m")
     built = sz.build_sizing_record({"namespace": "x"}, stage_(), doc, [{"nrp_sizing": good_record()["samples"]}])
     assert all(r["peak_cpu_cores"] == 3.04 for r in built["samples"])
-    assert built["cpu"]["worker"]["request"] == "4000m" and built["cpu"]["worker"]["mean"] == 1.0
+    assert built["cpu"]["worker"]["request"] == "3000m" and built["cpu"]["worker"]["mean"] == 1.0
     applied = sz.apply_sizing_record({}, stage_(), doc, built, 21)
     assert applied["verdict"] == "pass" and applied["cpu"]["worker"]["peak"] == 3.04
     for row in built["samples"]:
         row["peak_cpu_cores"] = 7.0
-    with pytest.raises(sz.SizingHold, match=r"needs the coordinator: CPU request 9000m limit 10800m \(peak 7, mean 1, cap 5 "):
+    with pytest.raises(sz.SizingHold, match=r"needs the coordinator: CPU request 7000m limit 8400m \(peak 7, mean 1, cap 5 "):
         sz.apply_sizing_record({}, stage_(), prod_doc(), built, 21)
 
 
@@ -93,10 +101,10 @@ def test_one_light_input_under_the_band_floor_holds_and_is_not_trimmed(sz):
     rec = good_record()
     for row, mean in zip(rec["samples"], (3.0, 3.0, 0.5)):
         row.update(mean_cpu_cores=mean, peak_cpu_cores=3.0)
-    with pytest.raises(sz.SizingHold, match=r"CPU request 4000m .*mean 3, lowest input 0.5, cap 2.5 "):
+    with pytest.raises(sz.SizingHold, match=r"CPU request 3000m .*mean 3, lowest input 0.5, cap 2.5 "):
         sz.apply_sizing_record({}, stage_(), prod_doc(), rec, 21)
     held = sz.record_cpu([dict(r, container="worker") for r in rec["samples"]], prod_doc())["worker"]
-    assert held["needs_coordinator"] and held["request"] == "4000m"
+    assert held["needs_coordinator"] and held["request"] == "3000m"
     assert not sz.cpu_sizing(0.1, 0.5, None, 1, 0.01)["needs_coordinator"]      # 1 core is exempt
 
 

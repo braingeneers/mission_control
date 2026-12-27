@@ -416,9 +416,10 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
     def amounts(d):
         return [(c["name"], kind, key, (_m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes)(str(value)))
                 for c in resource_values(d) for kind in ("requests", "limits") for key, value in sorted(c[kind].items())]
-    noop = amounts(live) == amounts(doc)
+    old, new = amounts(live), amounts(doc)
+    noop = [a[:3] for a in old] == [a[:3] for a in new] and all(a[3] == b[3] or abs(b[3] - a[3]) < .05 * a[3] for a, b in zip(old, new))
     if noop and s["state"] == "running" and (cpu or mem or container_resources):
-        return False, "proposed resources equal the current ones: not restarted"
+        return False, "proposed resources equal the current ones (each within 5%): not restarted"
     new_text = resource_text(doc)
     replacement = f"{n}/{s['id']}/{s.get('attempt', 1) + 2}"
     r = delete_stage_job(t, s, "utilization restart")

@@ -52,8 +52,8 @@ read from its tag).
 **Measured GPU flags (`rule=gpu`) trigger an automatic safety stop** for a registered running stage, judged on the DCGM
 samples since GPU container start (the latest running.startedAt among GPU containers). Warmup ends at the first of 3 consecutive
 samples at 80% or more (2 samples when they span 2 minutes). A warm pod needs 3 minutes of post-warm samples and is stopped when
-their mean is under NRP's floor. A pod not warm by 15 minutes (`gpu_ramp_up_minutes` can raise this to 20) is stopped. Without a
-GPU start time the monitor waits; with no sample history it stops on the flag's window mean after `gpu_ramp_up_minutes`. The stop saves logs, deletes the owned Job (watch-only tasks too), records util/gpu
+their mean is under NRP's floor. A pod not warm by 15 minutes (`gpu_ramp_up_minutes` can raise this to 20) is stopped, once a sample from that time or later shows it. Without a
+GPU start time the monitor waits; with no sample history, or after 3 consecutive failed history queries, it stops on the flag's window mean after `gpu_ramp_up_minutes`. The stop saves logs, deletes the owned Job (watch-only tasks too), records util/gpu
 and wakes the coordinator once with GPU %, model, CPU %, warmup seconds, post-warm mean and CPU throttling when known. A retry
 with the same manifest and shipped code is refused. The stop bypasses the judge, fixer and waiver. Flags without a measured DCGM
 reading remain observations. The 1 h warning and 90 min stop remain backstops for jobs that alternate phases.
@@ -105,8 +105,8 @@ image) supersedes it. An OOM on a record-sized stage allows one raised retry; th
 ## Sizing and the lab 40% floor
 
 Sizes come from one script and one record (nrp-cluster SKILL, "Sizing"): `limit = max(1.15 x P, P + 300 MiB)` with P the largest
-anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs). CPU request = measured peak x 1.25 rounded up to a whole core, never below the
-mean, limit 1.2 x (equal from 100); with no measured peak the manifest's request and limit are kept as submitted. A CPU request above
+anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs). CPU limit is at least measured peak x 1.10; the request is the smallest whole number
+of cores whose limit (1.2 x, equal from 100) reaches that, never below the mean rounded up to 0.1 core; with no measured peak the manifest's request and limit are kept as submitted. A CPU request above
 max(1 core, mean / 0.20) is not lowered: the record is held for the coordinator. The lab 40% floor does not apply to such a CPU
 request. Replay a saved record offline, from `scripts/`: `python3 -m nrp_monitor.sizing RECORD.json --peak CORES`. The monitor's submit path
 applies the record (`stage.sizing_applied`), locks the size (`coordinator_sized`) and refuses a fan-out without a passing record

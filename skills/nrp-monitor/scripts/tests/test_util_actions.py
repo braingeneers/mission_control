@@ -85,9 +85,9 @@ def test_violation_actions(monitor, resumable, elapsed, count, stop):
             assert kc.called and push.call_count == 1
             assert m.task_load('sample')['status'] == 'WITH_COORDINATOR'
         elif resumable:
-            # the sizing rule's request and limit; CPU = peak (2 cores) x 1.25 rounded up, limit 1.2x
+            # the sizing rule's request and limit; CPU limit reaches peak (2 cores) x 1.1
             assert restart.called and restart.call_args.kwargs['container_resources'] == {'worker': {
-                'cpu': '3000m', 'memory': '10240Mi', 'cpu_limit': '3600m', 'memory_limit': '12288Mi'}}
+                'cpu': '2000m', 'memory': '10240Mi', 'cpu_limit': '2400m', 'memory_limit': '12288Mi'}}
             push.assert_not_called()
         else:
             wakes = m.task_load('sample')['webhook_outbox']
@@ -335,9 +335,21 @@ def test_equal_resources_neither_restart_nor_reset_the_flag_clock(monitor):
         ok, why = m.utilization_restart('sample', 'a', container_resources={
             'worker': {'cpu': '3000m', 'cpu_limit': '3.6', 'memory': '10Gi', 'memory_limit': '12Gi'}})
     assert not ok and 'equal' in why and not kc.called
-    assert not band(m, '2').called                                     # peak 2 cores proposes the running size
+    assert not band(m, '2.7').called                                   # peak 2.7 cores proposes the running size
     s = m.task_load('sample')['stages'][0]
     assert s['state'] == 'running' and s['nrp_flag_since'] == 9999
+
+
+@pytest.mark.parametrize('cpu,memory,refused', [('3100m', '10600Mi', True), ('3200m', '10240Mi', False), ('3000m', '10800Mi', False)])
+def test_resources_within_five_percent_are_refused(monitor, cpu, memory, refused):
+    m = monitor
+    running(m, True)
+    set_resources(m, '3', '3600m', nrp_flag_since=9999)
+    with patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
+        ok, _ = m.utilization_restart('sample', 'a', container_resources={
+            'worker': {'cpu': cpu, 'cpu_limit': '3600m', 'memory': memory, 'memory_limit': '12288Mi'}})
+    assert ok != refused and kc.called != refused
+    assert (m.task_load('sample')['stages'][0].get('nrp_flag_since') == 9999) == refused
 
 
 def test_coordinator_resize_clears_cpu_rule(monitor):
@@ -368,4 +380,4 @@ def test_band_restart_of_a_throttled_pod_raises_cpu(monitor):
     set_resources(m, '4', '4')
     band(m, '3.4')                                                     # 85% of the limit
     s = m.task_load('sample')['stages'][0]
-    assert m.manifest_doc(s['manifest'])['spec']['template']['spec']['containers'][0]['resources']['requests']['cpu'] == '5000m'
+    assert m.manifest_doc(s['manifest'])['spec']['template']['spec']['containers'][0]['resources']['limits']['cpu'] == '4800m'

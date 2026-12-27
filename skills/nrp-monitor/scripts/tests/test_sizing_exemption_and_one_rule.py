@@ -97,7 +97,7 @@ def test_above_the_exemption_the_verdict_still_refuses(sz):
 
 
 def test_the_exemption_is_judged_on_the_sized_request_not_the_manifest_or_the_limit(sz):
-    peaked = [dict(r, peak_cpu_cores=0.6) for r in S21_RATES]                          # 0.6 cores x 1.25 -> 1 core
+    peaked = [dict(r, peak_cpu_cores=0.6) for r in S21_RATES]                          # 0.6 cores x 1.1 -> 1 core
     out, res = sized(sz, peaked, doc=prod_doc(cpu='8', mem='64Gi'))                    # a huge manifest is resized into the exemption
     assert out['exempt'] is True and res['requests']['memory'] == '783Mi'
     # limit 2.4e9 is fine as long as the request stays at or under 2,000,000,000 bytes (D6 tests requests)
@@ -173,7 +173,7 @@ def test_thanos_peak_is_rss_never_the_working_set(sz):
 def test_resize_advice_never_applies_a_multiplier_to_the_flag_line(monitor):
     advice = monitor.resize_advice('LOW p cpu 0.1/1 (10%) mem 2.1/5Gi (42%, max 2.1)')
     assert 'limit = max(1.15 x P, P + 300 MiB)' in advice and 'request = limit / 1.2' in advice
-    assert 'rounded up to a whole core' in advice and '4Gi' not in advice and '3Gi' not in advice
+    assert 'smallest whole number of cores' in advice and '4Gi' not in advice and '3Gi' not in advice
 
 
 RETIRED = [re.compile(p) for p in (r'(?:x|×|\*)\s?1\.5\b(?!\s*[,;)\]])', r'\b1\.5\s?(?:x|×|\*)\s', r'working-set peak', r'ceil\(\s*(?:need|peak)\b[^)]*1\.5',

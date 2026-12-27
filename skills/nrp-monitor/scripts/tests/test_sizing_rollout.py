@@ -67,7 +67,7 @@ def test_request_equals_limit_from_100_pods(sz):
 
 def test_cpu_request_is_the_peak_with_headroom_and_limit_within_1_2(sz):
     res, _ = sz.measured_resources(GIB, GIB / 2, 1.5, 1, peak_cpu=2.0)
-    assert (res['requests']['cpu'], res['limits']['cpu']) == ('3000m', '3600m')
+    assert (res['requests']['cpu'], res['limits']['cpu']) == ('2000m', '2400m')
 
 
 def test_oom_floor_is_a_minimum(sz):

@@ -64,6 +64,19 @@ Weaker: a CPU request between 20% and 40% used is no longer flagged or refused.
   `thanos_mean_cpu` and `thanos_peak_mem` still match `JOB-.*`.
 - A restart through `utilization_restart` with `coordinator_sized` clears `cpu_rule`.
 
+## 5. Follow-up (these replace the matching lines above)
+- CPU: NRP asks for limits "slightly above your highest anticipated peak", in whole cores. Limit >= peak x 1.10; request =
+  smallest whole number of cores whose limit (1.2 x, equal from 100 pods) reaches that, never below the mean rounded up to 0.1
+  core. Peak 3.04, means to 0.938: 3000m / 3600m. Exempt-size restarts are blocked only when the new limit is under peak x 1.10.
+  Weaker: less headroom, and a throttled pod's limit is only sure to rise when its measured peak is above limit / 1.10.
+- GPU: 3 consecutive failed history queries (counted per pod over flagged passes, reset by a readable one, each logged as a
+  task event) fall back to the flag-window stop, not before `gpu_ramp_up_minutes`. A never-seen-warm pod is still stopped on a
+  failed query from 15 minutes.
+- GPU never-warm stop needs a sample at or after the deadline. Later: a series that stops before it is never judged never-warm
+  (the 90 min stop still applies).
+- A restart whose CPU and memory requests and limits are each within 5% of current is refused like an equal one (all restart
+  paths, including a coordinator's resize); `nrp_flag_since` is kept.
+
 ## Not changed
 - `test_the_digest_says_how_many_tasks_are_still_grandfathered` fails because its 2026-12-17 date has passed
   (it also failed before these changes).

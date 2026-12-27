@@ -340,20 +340,23 @@ def cpu_millicores(mean_cores, fleet_size=1):
     return request, request if fleet_size >= EQUAL_RESOURCES_AT else request * 6 // 5
 
 
-CPU_PEAK_HEADROOM = 1.25
+CPU_PEAK_HEADROOM = 1.10      # NRP: limits slightly above the highest anticipated peak
 
 
 def cpu_sizing(mean_cores, peak_cores=None, manifest=None, fleet_size=1, low_mean=None):
-    """THE CPU request rule. With a measured peak: request = peak x 1.25 rounded up to a whole core, never below the mean, limit
-    1.2 x the request (equal at 100 pods or more). Without one: the manifest's (request, limit) exactly as submitted. A request above
+    """THE CPU request rule. With a measured peak: the limit is at least peak x 1.10; the request is the smallest whole number of
+    cores whose limit (1.2 x the request, equal at 100 pods or more) reaches that, never below the mean rounded up to 0.1 core.
+    Without one: the manifest's (request, limit) exactly as submitted. A request above
     the cap (the larger of the small-pod CPU value and the lowest input's mean `low_mean` / band floor) is never lowered: `needs_coordinator` holds the record. None when there is neither."""
     from . import config
     policy = config.util_policy()      # NRP does not check the CPU band at or under the small-pod CPU value
     cap = max(policy.get("small_pod_exempt", {}).get("cpu", 1), (mean_cores if low_mean is None else low_mean) / policy.get("cpu_band", [.2, 2.0])[0])
     if positive_number(peak_cores):
-        milli = max(math.ceil(round(peak_cores * CPU_PEAK_HEADROOM, 6)) * 1000, math.ceil(mean_cores * 1000))
-        request, limit = f"{milli}m", f"{milli if fleet_size >= EQUAL_RESOURCES_AT else milli * 6 // 5}m"
-        reason = "measured peak x 1.25 rounded up to a whole core"
+        equal = fleet_size >= EQUAL_RESOURCES_AT
+        need = math.ceil(round(peak_cores * CPU_PEAK_HEADROOM * 1000, 6))       # millicores the limit must reach
+        milli = max(math.ceil(need / (1000 if equal else 1200)) * 1000, math.ceil(round(mean_cores * 10, 6)) * 100)
+        request, limit = f"{milli}m", f"{milli if equal else milli * 6 // 5}m"
+        reason = "limit reaches measured peak x 1.10, request in whole cores"
     elif manifest and manifest[0]:
         request, limit = str(manifest[0]), str(manifest[1] or manifest[0])
         reason = "no measured CPU peak: manifest request and limit kept as submitted"
