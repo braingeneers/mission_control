@@ -78,3 +78,10 @@ def test_lab_floor_does_not_flag_a_rule_sized_cpu(monitor):  # noqa: F811
         util.task_pod_flag(st, "sample", "a", "p", "LOW",
                            "LOW p age 60m, 10m mean: cpu 0.30/2.00 (15%), mem 1.0/4.0Gi (25%, max 1.0) [lab 40% rule] rule=lab")
     assert " cpu " not in seen.call_args.args[3] and "mem 1.0/4.0Gi" in seen.call_args.args[3]
+
+
+def test_mean_under_a_fifth_of_a_core_sizes_to_one_core_and_passes(sz):
+    one = sz.cpu_sizing(0.05, 0.4, ("4", "4"))
+    assert (one["request"], one["limit"], one["cap"], one["needs_coordinator"]) == ("1000m", "1200m", 1, False)
+    doc_verdict = sz.measured_resources(3 * 2**30, 2**31, 0.05, 10, peak_cpu=0.4)[1]
+    assert doc_verdict == "pass"

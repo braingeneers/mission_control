@@ -328,9 +328,10 @@ CPU_PEAK_HEADROOM = 1.25
 def cpu_sizing(mean_cores, peak_cores=None, manifest=None, fleet_size=1):
     """THE CPU request rule. With a measured peak: request = peak x 1.25 rounded up to a whole core, never below the mean, limit
     1.2 x the request (equal at 100 pods or more). Without one: the manifest's (request, limit) exactly as submitted. A request above
-    NRP's band cap (mean / band floor) is never lowered: `needs_coordinator` holds the record. None when there is neither."""
+    the cap (the larger of the small-pod CPU value and mean / band floor) is never lowered: `needs_coordinator` holds the record. None when there is neither."""
     from . import config
-    cap = mean_cores / config.util_policy().get("cpu_band", [.2, 2.0])[0]
+    policy = config.util_policy()      # NRP does not check the CPU band at or under the small-pod CPU value
+    cap = max(policy.get("small_pod_exempt", {}).get("cpu", 1), mean_cores / policy.get("cpu_band", [.2, 2.0])[0])
     if positive_number(peak_cores):
         milli = max(math.ceil(round(peak_cores * CPU_PEAK_HEADROOM, 6)) * 1000, math.ceil(mean_cores * 1000))
         request, limit = f"{milli}m", f"{milli if fleet_size >= EQUAL_RESOURCES_AT else milli * 6 // 5}m"

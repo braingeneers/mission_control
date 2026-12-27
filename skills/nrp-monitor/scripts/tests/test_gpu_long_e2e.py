@@ -317,11 +317,12 @@ def test_gpu_judged_after_warmup(env, age, series, stopped):
     assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
 
 
-def test_gpu_no_telemetry_waits(env, monkeypatch):
-    short_flag(env, 30)
+@pytest.mark.parametrize("age,stopped", [(9, False), (10, True)])
+def test_gpu_no_sample_history_keeps_the_old_stop(env, monkeypatch, age, stopped):
+    short_flag(env, age)
     monkeypatch.setattr(env.m, "thanos_query", lambda q: [])
     run_pass(env)
-    assert not env.kube and env.m.task_load(env.name)["stages"][0]["state"] == "running"
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
 
 
 def test_gpu_warm_judgement_sparse_samples(monitor):  # noqa: F811

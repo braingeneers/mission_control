@@ -220,6 +220,9 @@ def gpu_flag_action(n, sid, pod, line):
             if found:
                 verdict, warmup, post_mean = found
                 break
+        # No sample history at all: decide as before warmup judging, on the flag's window mean after the ramp-up.
+        if age >= 60 * _m_config.gpu_ramp_up_minutes() and not any(float(ts) >= now - age for r in rows for ts, _ in r.get("values", [])):
+            verdict = "no_samples"
     if verdict in ("wait", "healthy"):
         def log_wait(cur):
             seen = _m_state.tstage(cur, sid).setdefault("gpu_ramp_up_logged", [])
@@ -234,6 +237,8 @@ def gpu_flag_action(n, sid, pod, line):
     evidence = "pod %s after %.3gm GPU container runtime: GPU %s%% (%s), CPU %s" % (pod, age / 60, pct, model, cpu)
     if verdict == "idle":
         evidence += "; warmup %.0f s, post-warm GPU mean %.0f%% (floor %.0f%%)" % (warmup, post_mean, 100 * _m_config.gpu_floor())
+    elif verdict == "no_samples":
+        evidence += "; no GPU sample history, stopped on the window mean"
     else:
         evidence += "; warmup not reached in %.0f s (no sustained GPU >= %d%%), post-warm mean none" % (age, WARM_PCT)
     sel = '{namespace=%s,pod=%s}[%ds]' % (json.dumps(t["namespace"]), json.dumps(pod), int(age) + 60)

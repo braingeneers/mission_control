@@ -61,12 +61,12 @@ def test_s21_rates_canary_is_sized_into_the_exemption_not_sent_to_redesign(sz):
 
 
 def test_lqe_prep_canary_is_sized_into_the_exemption(sz):
-    """0.03 cores against the kept 1-core request is above NRP's band cap, and the pod is exempt."""
+    """0.03 cores against the kept request is above NRP's band cap, and the pod is exempt."""
     assert measured(sz, 401727488, 357983345.7, 0.0314, 1)[1] == 'pass'        # memory is at 60% of the request; the CPU cap refuses it
-    refused = prod_doc(cpu='1', mem='5Gi')
+    refused = prod_doc(cpu='2', mem='5Gi')
     refused['spec']['template']['spec']['initContainers'] = [{'name': 'fetch', 'image': 'img@' + DIGEST, 'resources': {
         'requests': {'cpu': '2', 'memory': '1Gi', 'ephemeral-storage': '10Gi'}, 'limits': {'cpu': '2', 'memory': '1Gi', 'ephemeral-storage': '10Gi'}}}]
-    with pytest.raises(sz.SizingHold, match="needs the coordinator: CPU request 1 "):     # the same record, pod made non-exempt: held
+    with pytest.raises(sz.SizingHold, match="needs the coordinator: CPU request 2 "):     # the same record, pod made non-exempt: held
         sized(sz, LQE_V1, doc=refused)
     out, res = sized(sz, LQE_V1, stage={'id': 'prep', 'sizing': stage_()['sizing']})
     assert out['verdict'] == 'pass' and out['exempt'] is True
@@ -173,7 +173,7 @@ def test_thanos_peak_is_rss_never_the_working_set(sz):
 def test_resize_advice_never_applies_a_multiplier_to_the_flag_line(monitor):
     advice = monitor.resize_advice('LOW p cpu 0.1/1 (10%) mem 2.1/5Gi (42%, max 2.1)')
     assert 'limit = max(1.15 x P, P + 300 MiB)' in advice and 'request = limit / 1.2' in advice
-    assert '100m' in advice and '4Gi' not in advice and '3Gi' not in advice
+    assert 'rounded up to a whole core' in advice and '4Gi' not in advice and '3Gi' not in advice
 
 
 RETIRED = [re.compile(p) for p in (r'(?:x|×|\*)\s?1\.5\b(?!\s*[,;)\]])', r'\b1\.5\s?(?:x|×|\*)\s', r'working-set peak', r'ceil\(\s*(?:need|peak)\b[^)]*1\.5',
