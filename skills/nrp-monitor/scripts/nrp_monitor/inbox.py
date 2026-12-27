@@ -149,7 +149,8 @@ def put(thread, events, target=None, sessions=()):
     def change(box):
         for event in events:
             old = box["items"].get(event["event_id"])
-            if old:                                  # same event again (crash before the outbox was cleared); a rewritten summary wins
+            # A transfer is not a resolution. A task can come back to this chat.
+            if old and not old.get("transferred"):
                 if old["state"] == "unread":
                     old["event"] = event
                 continue
@@ -199,11 +200,26 @@ def rehome(thread):
             where = "the task's %s chat" % target["harness"]
 
         def moved(box):
-            _close(box["items"][event["event_id"]], "monitor", "moved to %s with the task" % where)
+            current = box["items"][event["event_id"]]
+            if current["state"] != "closed":
+                _close(current, "monitor", "moved to %s with the task" % where)
+                current["transferred"] = True
         txn(thread, moved)
 
 
 # ---- is it still true? -------------------------------------------------------------------------------------------------------
+
+def display_summary(item):
+    """Keep the original in the audit record, never replay a delayed delete instruction."""
+    summary = item["event"].get("summary") or ""
+    if item["kind"] != "gpu_warning":
+        return summary
+    match = GPU_POD_RE.search(summary)
+    pod = match.group(1) if match else "unknown"
+    return ("Urgent GPU warning for pod %s, task %s. Immediately verify the original pod UID, "
+            "job ownership and current GPU utilization before acting. Never delete on this alert alone."
+            % (pod, item["task"]))
+
 
 def verify(item):
     """("current" | "stale" | "unknown", reason). Only positive evidence makes an alert stale."""
@@ -247,6 +263,8 @@ def _verify(item):
         if not (gpu or event.get("observation") or _m_wake.legacy_util_pod(event)):
             return "unknown", "the alert does not name a pod to check"
         stale = _m_wake.pod_gone(t["namespace"], gpu.group(1)) if gpu else _m_wake.stale_util_wake(t, event)
+        if not stale and kind == "gpu_warning":
+            return "unknown", "a running pod name cannot confirm identity or continued low GPU utilization"
         return ("stale", stale) if stale else ("current", "the pod is still running")
     if kind == "escalation":
         if status not in ("WITH_COORDINATOR", "NEEDS_OWNER", "blocked"):
@@ -407,7 +425,7 @@ def undelivered(thread, fails, why):
     items = unread(load(thread))
     for item in items:
         if item["kind"] == "gpu_warning":
-            _m_notify.push("GPU ALARM NOT DELIVERED to the chat (%s); act yourself: %s" % (why[:40], item["event"].get("summary") or ""),
+            _m_notify.push("GPU ALARM NOT DELIVERED to the chat (%s); act yourself: %s" % (why[:40], display_summary(item)),
                            "gpu-warn-undelivered:%s" % item["event"]["event_id"], refs=["task:" + item["task"]])
     if fails != _m_state.WAKE_MAX_TRIES:
         return
@@ -443,7 +461,7 @@ def owner_dms(thread):
             continue
         _m_notify.push("Unread by its chat for %d min: %s alert, task %s%s. %s" % (
             (now - item["queued_at"]) // 60, item["kind"], item["task"], " (not verified)" if verdict == "unknown" else "",
-            item["event"].get("summary") or ""), "inbox-unread:" + eid, refs=["task:" + item["task"]])
+            display_summary(item)), "inbox-unread:" + eid, refs=["task:" + item["task"]])
         told.append(eid)
     if stale:
         settle_stale(thread, stale)
@@ -489,7 +507,8 @@ def read(thread, limit=SHOW_LIMIT, peek=False):
                         first.append(item)
                         item["read_at"] = now
                     item.update(state="read", check=list(checks[k]))
-            out["closed"] = [dict(i) for i in cur["items"].values() if i["state"] == "closed" and not i.get("shown", True)]
+            out["closed"] = [dict(i, event=dict(i["event"], summary=display_summary(i)))
+                             for i in cur["items"].values() if i["state"] == "closed" and not i.get("shown", True)]
             for i in cur["items"].values():
                 if i["state"] == "closed":
                     i["shown"] = True
@@ -504,7 +523,8 @@ def read(thread, limit=SHOW_LIMIT, peek=False):
     left = {i["event"]["event_id"]: i for i in open_items(box)}
     for k, (verdict, reason) in checks.items():
         if k in left:
-            out["open"].append(dict(left[k], verdict=verdict, reason=reason, newer=newer_work(left[k])))
+            event = dict(left[k]["event"], summary=display_summary(left[k]))
+            out["open"].append(dict(left[k], event=event, verdict=verdict, reason=reason, newer=newer_work(left[k])))
     out["more"] = len(left) - len(out["open"])
     return out
 

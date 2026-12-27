@@ -469,6 +469,14 @@ def test_threads_are_separate_and_alerts_follow_a_moved_task(m):
     deliver(m)
     assert items(m, A)[ea]["state"] == "closed" and "moved" in items(m, A)[ea]["why"]
     assert items(m, B)[ea]["state"] == "unread"
+    m.w.task_txn("a1", lambda t: t["origin"].update(link="t3-thread://v2/env/" + A))
+    deliver(m)
+    assert items(m, A)[ea]["state"] == "unread"
+    assert items(m, B)[ea]["state"] == "closed"
+    m.box.read(A)
+    m.box.resolve(A, ea, "coordinator", "handled on return")
+    m.box.put(A, [items(m, A)[ea]["event"]])
+    assert items(m, A)[ea]["state"] == "closed"
 
 
 def test_rollout_by_thread_and_rollback_drains_the_inbox(m, monkeypatch):
@@ -720,3 +728,20 @@ def test_released_safety_stops_say_why(m, monkeypatch):
     count = len(m.w.task_load("t")["events"])
     m.w.reset_recovered({"p1": "t-a"}, set())
     assert len(m.w.task_load("t")["events"]) == count
+
+
+def test_old_gpu_command_is_not_reissued_even_when_pod_name_is_live(m):
+    task(m, "t")
+    alert(m, "t", "gpu_warning", summary="GPU pod g1 (Job j) STOP THIS JOB NOW")
+    m.pods["g1"] = "x"
+    deliver(m)
+    for state in ("x", "down"):
+        m.pods["g1"] = state
+        entry = m.box.read(A)["open"][0]
+        assert entry["verdict"] == "unknown"
+        assert "STOP THIS JOB NOW" not in json.dumps(entry)
+        assert "g1" in entry["event"]["summary"] and "UID" in entry["event"]["summary"]
+    assert "STOP THIS JOB NOW" in next(iter(items(m).values()))["event"]["summary"]
+    m.pods["g1"] = "gone"
+    closed = m.box.read(A)["closed"]
+    assert len(closed) == 1 and "STOP THIS JOB NOW" not in json.dumps(closed)
