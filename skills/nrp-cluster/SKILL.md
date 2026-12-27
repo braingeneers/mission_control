@@ -60,7 +60,7 @@ Jobs and data:
 - Run `nrp_preflight.py` on the rendered manifest and always server-side dry-run; leave `NRP_PREFLIGHT_ALLOW` unset ([coverage gaps](references/sizing.md#preflight-coverage)).
 
 Sizing:
-- CPU request = measured peak including warmup x 1.25, rounded up to whole cores; never the whole-run mean.
+- CPU: the limit must reach the measured peak (warmup included) x 1.10; the request is the smallest whole number of cores whose limit does (NRP: limit "slightly above your highest anticipated peak"). Never the whole-run mean. Judge use on the warmed-up state: steady use must stay inside NRP's CPU band.
 - Never request so much CPU that use falls below NRP's CPU band; the monitor never lowers CPU below the peak-based request.
 - There is no 40% lab floor for CPU.
 - Never pin one GPU type or region; allow every card the measured GPU memory fits.
