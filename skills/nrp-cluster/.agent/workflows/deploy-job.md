@@ -6,8 +6,8 @@ description: Render, validate, and submit a Braingeneers Kubernetes Job on Nauti
 
 1. Verify connectivity with `kubectl --context=nautilus -n braingeneers cluster-info`.
 2. Use the intended `<user>-<purpose>` name with your NRP username, a [pinned image](build-push.md),
-   [measured resources](../../SKILL.md#smokeprofile-sizing), and the
-   [lab rules](../../SKILL.md#stricter-lab-rules). Confirm required Secret keys
+   [measured resources](../../SKILL.md#sizing), and the
+   [lab-only rules](../../SKILL.md#lab-only-rules-not-nrps). Confirm required Secret keys
    exist without printing values. Set `activeDeadlineSeconds` from measured
    runtime with queue margin. Extend the existing Job's deadline if needed
    to retain its place in the queue.
@@ -24,7 +24,7 @@ job_dir=$(mktemp -d) &&
 4. Inspect the file, then follow upstream `nrp-run` → Check, show, submit.
    Set `NRP_PREFLIGHT_SCRIPT` to the approved plugin’s
    `skills/nrp/scripts/nrp_preflight.py`. The example below uses the local
-   marketplace checkout from the [plugin installation instructions](../../SKILL.md#nrps-own-agent-tooling).
+   marketplace from the [installed plugin](../../SKILL.md#nrps-plugin-required).
    For a cached plugin or a different checkout, export the actual absolute
    script path first. Without any of these, use the pinned copy bundled with
    nrp-monitor (`$HOME/.local/bin/nrp_monitor/vendor/nrp_preflight/nrp_preflight.py`).
@@ -33,7 +33,7 @@ job_dir=$(mktemp -d) &&
    its cleanup path. Repeat validation on the final render after any change.
 
 ```bash
-local_preflight="$HOME/.local/share/nrp-nautilus/sdsc-marketplace/plugins/nrp-nautilus/skills/nrp/scripts/nrp_preflight.py"
+local_preflight="$HOME/.claude/plugins/marketplaces/sdsc-marketplace/plugins/nrp-nautilus/skills/nrp/scripts/nrp_preflight.py"
 [[ -r "$local_preflight" ]] || local_preflight="$HOME/.local/bin/nrp_monitor/vendor/nrp_preflight/nrp_preflight.py"
 NRP_PREFLIGHT_SCRIPT="${NRP_PREFLIGHT_SCRIPT:-${NRP_PREFLIGHT_PATH:-$local_preflight}}"
 if [[ -n "${NRP_PREFLIGHT_SCRIPT:-}" && -r "$NRP_PREFLIGHT_SCRIPT" ]]; then
