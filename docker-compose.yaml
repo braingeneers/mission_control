@@ -1255,7 +1255,7 @@ services:
   # and digest come from service/image.lock. Paper processing runs in this container.
   # Uploads use relay mode because the braingeneers bucket CORS only allows the uploader origins.
   lit-map:
-    image: hschweiger15/lit-map-service:20261224-b534ed93@sha256:c3599d74d89b960d2c3b7c665b64d9e10947465121ed5ff1ebdeac0f01841345
+    image: hschweiger15/lit-map-service:20261227-4fe0cfe6@sha256:00e65bb422f5fa2ef32e209180029ed469ba9c180101c153a145acf57cb375a8
     container_name: lit-map
     restart: unless-stopped
     init: true
