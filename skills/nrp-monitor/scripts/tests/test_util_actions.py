@@ -305,3 +305,67 @@ def test_ramp_up_age_from_line_or_unknown(monitor, line, pods, acted):
          patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
         m.task_pod_flag({}, 'sample', 'a', 'work-17-abc', 'LOW', line)
     assert kc.called == acted
+
+
+def set_resources(m, cpu, limit, **stage):
+    s = m.task_load('sample')['stages'][0]
+    doc = m.manifest_doc(s['manifest'])
+    doc['spec']['template']['spec']['containers'][0]['resources'] = {
+        'requests': {'cpu': cpu, 'memory': '10240Mi'}, 'limits': {'cpu': limit, 'memory': '12288Mi'}}
+    m.manifest_write(s['manifest'], doc)
+    m.task_txn('sample', lambda t: t['stages'][0].update(stage))
+
+
+def band(m, peak):
+    evidence = {'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6.1}
+    with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'now', return_value=10000), \
+         patch.object(m, 'namespace_offenders', return_value=[]), patch.object(m, 'memory_low_evidence', return_value=evidence), \
+         patch.object(m, 'thanos_query', return_value=[{'value': [0, peak]}]), patch.object(m, 'save_task_logs'), \
+         patch.object(m, 'kubectl', return_value=result([])), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, \
+         patch.object(m, 'push'):
+        m.utilization_band_action('sample', 'a', 'work-17-abc', 'LOW work-17-abc mem 1/32Gi (3%) rule=nrp')
+    return kc
+
+
+def test_equal_resources_neither_restart_nor_reset_the_flag_clock(monitor):
+    m = monitor
+    running(m, True)
+    set_resources(m, '3', '3600m', nrp_flag_since=9999)
+    with patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job') as kc, patch.object(m, 'push'):
+        ok, why = m.utilization_restart('sample', 'a', container_resources={
+            'worker': {'cpu': '3000m', 'cpu_limit': '3.6', 'memory': '10Gi', 'memory_limit': '12Gi'}})
+    assert not ok and 'equal' in why and not kc.called
+    assert not band(m, '2').called                                     # peak 2 cores proposes the running size
+    s = m.task_load('sample')['stages'][0]
+    assert s['state'] == 'running' and s['nrp_flag_since'] == 9999
+
+
+def test_coordinator_resize_clears_cpu_rule(monitor):
+    m = monitor
+    running(m)
+    m.task_txn('sample', lambda t: t['stages'][0].update(cpu_rule=True))
+    with patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])), patch.object(m, 'push'):
+        assert m.utilization_restart('sample', 'a', '2', '8Gi', coordinator_sized=True)[0]
+    assert 'cpu_rule' not in m.task_load('sample')['stages'][0]
+
+
+@pytest.mark.parametrize('elapsed', [0, 1801])          # the planned exempt restart, and the one that replaces a stop
+@pytest.mark.parametrize('peak,restarted', [('3.5', False), ('0.5', True)])
+def test_band_restart_never_lowers_cpu_under_the_peak_rule(monitor, elapsed, peak, restarted):
+    m = monitor
+    running(m, True)
+    set_resources(m, '4', '4', sizing_canary=True, nrp_flag_since=10000 - elapsed)
+    with patch.object(m, 'memory_floor', return_value=(100, 120, 90 * 2**20)):
+        band(m, peak)
+    s = m.task_load('sample')['stages'][0]
+    cpu = m.manifest_doc(s['manifest'])['spec']['template']['spec']['containers'][0]['resources']['requests']['cpu']
+    assert cpu == ('1' if restarted else '4')
+
+
+def test_band_restart_of_a_throttled_pod_raises_cpu(monitor):
+    m = monitor
+    running(m, True)
+    set_resources(m, '4', '4')
+    band(m, '3.4')                                                     # 85% of the limit
+    s = m.task_load('sample')['stages'][0]
+    assert m.manifest_doc(s['manifest'])['spec']['template']['spec']['containers'][0]['resources']['requests']['cpu'] == '5000m'

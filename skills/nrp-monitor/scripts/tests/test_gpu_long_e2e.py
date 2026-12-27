@@ -327,5 +327,29 @@ def test_gpu_no_sample_history_keeps_the_old_stop(env, monkeypatch, age, stopped
 
 def test_gpu_warm_judgement_sparse_samples(monitor):  # noqa: F811
     judge = monitor._modules["util"].gpu_warm_judgement
-    assert judge([(0, 90), (120, 90), (240, 10), (360, 10)], 0, 400, 40) == ("healthy", 0, 50)
+    assert judge([(0, 90), (60, 90), (120, 90), (240, 10), (360, 10)], 0, 400, 40) == ("healthy", 0, 58)
+    assert judge([(0, 90), (120, 90), (240, 10), (360, 10)], 0, 1000, 40)[0] == "never_warm"      # two samples are not warm
     assert judge([(0, 90), (60, 90), (240, 10), (600, 10)], 0, 1000, 40)[0] == "never_warm"
+
+
+@pytest.mark.parametrize("age,series,stopped", [
+    (9, lambda t: 95 if t <= 120 else 3, False),               # warm then idle, still inside the 10-minute grace
+    (10, lambda t: 95 if t <= 120 else 3, True),
+    (70, lambda t: 95 if t < 3600 else 3, True),               # whole-life mean stays high; the last 10 minutes are idle
+])
+def test_gpu_idle_is_the_last_ten_minutes_after_the_grace(env, age, series, stopped):
+    short_flag(env, age, series=series)
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+@pytest.mark.parametrize("age,warm,stopped", [(14, False, False), (15, False, True), (30, True, False)])
+def test_gpu_failed_history_query_is_not_no_samples(env, age, warm, stopped):
+    failed = env.m._modules["cluster"].QueryFailed
+    if warm:                                                   # one readable pass sees it warm
+        short_flag(env, 12, series=lambda t: 95)
+        run_pass(env)
+    short_flag(env, age)
+    env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped

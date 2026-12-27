@@ -309,7 +309,7 @@ def _do_submit(n, sid, reason, by):
                 _m_pod_evidence.compact(s2["pod_evidence"], s2["attempt"])
             t["failure"] = None
         s2.update(state="running", submitted=_m_state.now(), submitted_job_fingerprint=fingerprint)
-        for key in ("gpu_stopped_fingerprint", "gpu_stop_notified", "gpu_ramp_up_logged"):
+        for key in ("gpu_stopped_fingerprint", "gpu_stop_notified", "gpu_ramp_up_logged", "gpu_warm_pods"):
             s2.pop(key, None)
         if sizing:
             if (s2.get("sizing_applied") or {}).get("record") != sizing["record"]:
@@ -413,7 +413,12 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
     if sizing_health.breaker_active() and not coordinator_sized:
         return False, "sizing circuit breaker is observe-only"
     live = _m_task_registry.manifest_doc(s["manifest"])
-    noop = resource_values(live) == resource_values(doc)
+    def amounts(d):
+        return [(c["name"], kind, key, (_m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes)(str(value)))
+                for c in resource_values(d) for kind in ("requests", "limits") for key, value in sorted(c[kind].items())]
+    noop = amounts(live) == amounts(doc)
+    if noop and s["state"] == "running" and (cpu or mem or container_resources):
+        return False, "proposed resources equal the current ones: not restarted"
     new_text = resource_text(doc)
     replacement = f"{n}/{s['id']}/{s.get('attempt', 1) + 2}"
     r = delete_stage_job(t, s, "utilization restart")
@@ -424,6 +429,7 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
         stage = _m_state.tstage(cur, s["id"])
         stage.update(state="pending", attempt=stage.get("attempt", 1) + 1, sizing_replacement=replacement)
         if coordinator_sized:
+            stage.pop("cpu_rule", None)
             stage["coordinator_sized"] = _m_state.now()
             if mem is not None or any("memory" in v for v in (container_resources or {}).values()):
                 # An explicit memory resize: at submit it stands over the sizing record and the OOM floor (sizing.explicit_resize).

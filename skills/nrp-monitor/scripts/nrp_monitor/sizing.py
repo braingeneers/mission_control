@@ -269,10 +269,28 @@ def canary_exempt_plan(doc, floors):
     return sizes, seen + ": fits NRP's exemption"
 
 
-def thanos_peak_cpu(ns, job, container, since_ts):
+def known_pod_names(t, s):
+    """The exact names of the Job's pods (live listing and this attempt's records) when at least as many are known as the Job
+    has pods; otherwise () so that no pod's peak is left out."""
+    from . import cluster as _m_cluster
+    from . import pod_evidence as _m_pod_evidence
+    from .task import registry as _m_task_registry
+    try:
+        count = pod_count(_m_task_registry.manifest_doc(s["manifest"]))
+        names = {p["metadata"]["name"] for p in _m_cluster.job_pods(t["namespace"], s["job"])}
+        names |= {n for n, r in _m_pod_evidence.stage_records(t, s).items()
+                  if not r.get("compact") and r.get("attempt") == s.get("attempt", 1)}
+    except Exception:
+        return ()
+    return tuple(sorted(names)) if len(names) >= count else ()
+
+
+def thanos_peak_cpu(ns, job, container, since_ts, pods=()):
     """Whole-life peak CPU rate for one Job container; None without samples."""
     window = max(300, int(_m_state.now() - since_ts) + 120)
-    rows = _m_cluster.thanos_query('max(max_over_time(rate(container_cpu_usage_seconds_total{namespace=%s,pod=~%s,container=%s}[5m])[%ds:30s]))' % (json.dumps(ns), json.dumps(re.escape(job) + "-.*"), json.dumps(container), window))
+    # Job pods are JOB-xxxxx, or JOB-INDEX-xxxxx when Indexed: never another Job's JOB-full-xxxxx.
+    pattern = "|".join(map(re.escape, pods)) if pods else re.escape(job) + "-([0-9]+-)?[a-z0-9]{5}"
+    rows = _m_cluster.thanos_query('max(max_over_time(rate(container_cpu_usage_seconds_total{namespace=%s,pod=~%s,container=%s}[5m])[%ds:30s]))' % (json.dumps(ns), json.dumps(pattern), json.dumps(container), window))
     return float(rows[0]["value"][1]) if rows else None
 
 
@@ -325,13 +343,13 @@ def cpu_millicores(mean_cores, fleet_size=1):
 CPU_PEAK_HEADROOM = 1.25
 
 
-def cpu_sizing(mean_cores, peak_cores=None, manifest=None, fleet_size=1):
+def cpu_sizing(mean_cores, peak_cores=None, manifest=None, fleet_size=1, low_mean=None):
     """THE CPU request rule. With a measured peak: request = peak x 1.25 rounded up to a whole core, never below the mean, limit
     1.2 x the request (equal at 100 pods or more). Without one: the manifest's (request, limit) exactly as submitted. A request above
-    the cap (the larger of the small-pod CPU value and mean / band floor) is never lowered: `needs_coordinator` holds the record. None when there is neither."""
+    the cap (the larger of the small-pod CPU value and the lowest input's mean `low_mean` / band floor) is never lowered: `needs_coordinator` holds the record. None when there is neither."""
     from . import config
     policy = config.util_policy()      # NRP does not check the CPU band at or under the small-pod CPU value
-    cap = max(policy.get("small_pod_exempt", {}).get("cpu", 1), mean_cores / policy.get("cpu_band", [.2, 2.0])[0])
+    cap = max(policy.get("small_pod_exempt", {}).get("cpu", 1), (mean_cores if low_mean is None else low_mean) / policy.get("cpu_band", [.2, 2.0])[0])
     if positive_number(peak_cores):
         milli = max(math.ceil(round(peak_cores * CPU_PEAK_HEADROOM, 6)) * 1000, math.ceil(mean_cores * 1000))
         request, limit = f"{milli}m", f"{milli if fleet_size >= EQUAL_RESOURCES_AT else milli * 6 // 5}m"
@@ -344,13 +362,14 @@ def cpu_sizing(mean_cores, peak_cores=None, manifest=None, fleet_size=1):
     over = cpu_quantity(request) > cap + 1e-9
     if over:
         reason += "; above NRP's band cap, not lowered: needs the coordinator"
-    return {"peak": peak_cores, "mean": mean_cores, "cap": round(cap, 3), "request": request, "limit": limit,
+    return {"peak": peak_cores, "mean": mean_cores, "low_mean": mean_cores if low_mean is None else low_mean, "cap": round(cap, 3), "request": request, "limit": limit,
             "reason": reason, "needs_coordinator": over}
 
 
 def cpu_text(c):
     peak = "unknown" if c["peak"] is None else f"{c['peak']:.3g}"
-    return f"CPU request {c['request']} limit {c['limit']} (peak {peak}, mean {c['mean']:.3g}, cap {c['cap']:.3g} cores): {c['reason']}"
+    low = f", lowest input {c['low_mean']:.3g}" if c.get("low_mean", c["mean"]) < c["mean"] else ""
+    return f"CPU request {c['request']} limit {c['limit']} (peak {peak}, mean {c['mean']:.3g}{low}, cap {c['cap']:.3g} cores): {c['reason']}"
 
 
 def utilization_verdict(lowest_mean_bytes, request_bytes):
@@ -831,7 +850,8 @@ def build_sizing_record(task, stage, doc, markers):
         raise SizingHold("the measuring Job's markers carry no NRP_SIZING rows")
     _, canary = resolve_canary(task, stage.get("sizing"))
     if canary and canary.get("job") and canary.get("submitted"):        # rows without their own CPU peak get the whole canary Job's
-        peaks = {c: thanos_peak_cpu(task["namespace"], canary["job"], c, canary["submitted"]) for c in {r.get("container") for r in rows} if c}
+        names = known_pod_names(resolve_canary(task, stage.get("sizing"))[0], canary)
+        peaks = {c: thanos_peak_cpu(task["namespace"], canary["job"], c, canary["submitted"], names) for c in {r.get("container") for r in rows} if c}
         rows = [dict(r, peak_cpu_cores=peaks[r["container"]]) if peaks.get(r.get("container")) and not r.get("peak_cpu_cores") else r
                 for r in rows]
     record = {"version": 1, "identity": sizing_identity(task, stage, doc), "samples": rows}
@@ -850,7 +870,7 @@ def record_cpu(rows, doc):
         means = [r["mean_cpu_cores"] for r in mine if positive_number(r.get("mean_cpu_cores"))]
         peaks = [r["peak_cpu_cores"] for r in mine if positive_number(r.get("peak_cpu_cores"))]
         manifest = tuple(((c.get("resources") or {}).get(k) or {}).get("cpu") for k in ("requests", "limits"))
-        sized = means and cpu_sizing(max(means), max(peaks, default=None), manifest, pod_count(doc))
+        sized = means and cpu_sizing(max(means), max(peaks, default=None), manifest, pod_count(doc), min(means))
         if sized:
             out[c["name"]] = sized
     return out
@@ -864,7 +884,7 @@ def replay_cpu(record, peak=None, manifest=None, fleet_size=1):
         mean = max(r["mean_cpu_cores"] for r in mine)
         found = peak or max((r["peak_cpu_cores"] for r in mine if positive_number(r.get("peak_cpu_cores"))), default=None)
         old = "%dm" % cpu_millicores(mean, fleet_size)[0]
-        out[name] = (old, cpu_sizing(mean, found, manifest, fleet_size))
+        out[name] = (old, cpu_sizing(mean, found, manifest, fleet_size, min(r["mean_cpu_cores"] for r in mine)))
     return out
 
 
@@ -1406,7 +1426,8 @@ def apply_sizing_record(task, stage, doc, record, fleet_size, extra_pods=0):
             resources = {kind: {k: mine[kind][k] for k in ("cpu", "memory")} for kind in ("requests", "limits")}
             verdict = "unmeasured" if lowest is None else utilization_verdict(lowest, mem_bytes(resources["requests"]["memory"]))
         if not mine:
-            cpus[container["name"]] = cpu_sizing(high_cpu, peak_cpu, manifest_cpu, fleet_size + count - 1)
+            cpus[container["name"]] = cpu_sizing(high_cpu, peak_cpu, manifest_cpu, fleet_size + count - 1,
+                                                 min(s["mean_cpu_cores"] for s in samples))
         # The lab floor judges CPU only on the coordinator's own numbers; a request from cpu_sizing is judged by NRP's band cap.
         if verdict == "pass" and (lowest < floor * mem_bytes(resources["requests"]["memory"])
                                   or (mine and min(s["mean_cpu_cores"] for s in samples) < floor * cpu_quantity(resources["requests"]["cpu"]))):

@@ -1,5 +1,6 @@
 """CPU sizing from the measured peak; offline."""
 import json
+import re
 
 import pytest
 from test_escalation_costs import monitor  # noqa: F401
@@ -85,3 +86,29 @@ def test_mean_under_a_fifth_of_a_core_sizes_to_one_core_and_passes(sz):
     assert (one["request"], one["limit"], one["cap"], one["needs_coordinator"]) == ("1000m", "1200m", 1, False)
     doc_verdict = sz.measured_resources(3 * 2**30, 2**31, 0.05, 10, peak_cpu=0.4)[1]
     assert doc_verdict == "pass"
+
+
+def test_one_light_input_under_the_band_floor_holds_and_is_not_trimmed(sz):
+    from test_sizing_rollout import good_record, prod_doc, stage_
+    rec = good_record()
+    for row, mean in zip(rec["samples"], (3.0, 3.0, 0.5)):
+        row.update(mean_cpu_cores=mean, peak_cpu_cores=3.0)
+    with pytest.raises(sz.SizingHold, match=r"CPU request 4000m .*mean 3, lowest input 0.5, cap 2.5 "):
+        sz.apply_sizing_record({}, stage_(), prod_doc(), rec, 21)
+    held = sz.record_cpu([dict(r, container="worker") for r in rec["samples"]], prod_doc())["worker"]
+    assert held["needs_coordinator"] and held["request"] == "4000m"
+    assert not sz.cpu_sizing(0.1, 0.5, None, 1, 0.01)["needs_coordinator"]      # 1 core is exempt
+
+
+def test_peak_query_matches_only_this_jobs_pods(monitor, sz, monkeypatch):  # noqa: F811
+    seen = []
+    monkeypatch.setattr(monitor, "thanos_query", lambda q: seen.append(q) or [])
+
+    def pattern(*pods):
+        sz.thanos_peak_cpu("ns", "x", "worker", 0, *pods)
+        return re.compile(json.loads(re.search(r'pod=~("(?:[^"\\]|\\.)*")', seen[-1]).group(1)))
+    found = pattern()
+    assert found.fullmatch("x-abcde") and found.fullmatch("x-3-abcde")
+    assert not found.fullmatch("x-full-abcde") and not found.fullmatch("x-full-3-abcde")
+    exact = pattern(("x-abcde", "x-fghij"))
+    assert exact.fullmatch("x-fghij") and not exact.fullmatch("x-zzzzz")

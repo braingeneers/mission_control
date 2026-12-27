@@ -50,6 +50,20 @@ and `gpu_ramp_up_minutes` no longer delays that.
 
 Weaker: a CPU request between 20% and 40% used is no longer flagged or refused.
 
+## 4. Review fixes (these replace the matching lines above)
+- GPU stop: never before `gpu_ramp_up_minutes` (10). Warm is 3 consecutive samples >= 80% (no 2-sample shortcut). Idle is judged
+  on the last 10 minutes of post-warm samples (at least 3 minutes of them), not the whole post-warm mean.
+- A failed history query (`cluster.QueryFailed`) skips the stop for that pass. From 15 minutes it still stops a pod never seen
+  warm (`gpu_warm_pods`, written only on flagged passes, so a warm pod not flagged before the outage counts as not seen).
+- CPU hold: the cap now uses the lowest input's mean (20% floor, 1 core exempt). Never trimmed. This removes the
+  "lighter input can run under NRP's 20%" weakness above, for records. The band restart path still sees only the pods' average.
+- A resize equal to a running stage's resources is refused: no restart, `nrp_flag_since` kept. A restart with no values still restarts.
+- Exempt-size canary restarts (both paths) do not lower CPU without a measured peak, or when peak x 1.25 rounded up exceeds the
+  new request (covers throttled pods). The sizing-rule path already cannot lower a throttled pod.
+- `thanos_peak_cpu` uses exact pod names when at least as many are known as the Job has pods, else `JOB-(INDEX-)?xxxxx`.
+  `thanos_mean_cpu` and `thanos_peak_mem` still match `JOB-.*`.
+- A restart through `utilization_restart` with `coordinator_sized` clears `cpu_rule`.
+
 ## Not changed
 - `test_the_digest_says_how_many_tasks_are_still_grandfathered` fails because its 2026-12-17 date has passed
   (it also failed before these changes).
