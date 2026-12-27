@@ -85,9 +85,9 @@ def test_violation_actions(monitor, resumable, elapsed, count, stop):
             assert kc.called and push.call_count == 1
             assert m.task_load('sample')['status'] == 'WITH_COORDINATOR'
         elif resumable:
-            # the sizing rule's request and limit, CPU request = the measured mean (2 cores) with its limit within 1.2x
+            # the sizing rule's request and limit; CPU = peak (2 cores) x 1.25 rounded up, limit 1.2x
             assert restart.called and restart.call_args.kwargs['container_resources'] == {'worker': {
-                'cpu': '2000m', 'memory': '10240Mi', 'cpu_limit': '2400m', 'memory_limit': '12288Mi'}}
+                'cpu': '3000m', 'memory': '10240Mi', 'cpu_limit': '3600m', 'memory_limit': '12288Mi'}}
             push.assert_not_called()
         else:
             wakes = m.task_load('sample')['webhook_outbox']

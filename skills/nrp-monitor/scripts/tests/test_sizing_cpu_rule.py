@@ -1,0 +1,80 @@
+"""CPU sizing from the measured peak; offline."""
+import json
+
+import pytest
+from test_escalation_costs import monitor  # noqa: F401
+
+
+@pytest.fixture
+def sz(monitor):  # noqa: F811
+    return monitor._modules["sizing"]
+
+
+MEANS = (0.93828, 0.91, 0.88)
+RECORD = {"version": 1, "samples": [{"container": "worker", "input": str(i), "mean_cpu_cores": m} for i, m in enumerate(MEANS)]}
+
+
+def test_replay_peak_304_keeps_4000m(sz):
+    old, new = sz.replay_cpu(RECORD, peak=3.04)["worker"]
+    assert old == "939m" and (new["request"], new["limit"], new["needs_coordinator"]) == ("4000m", "4800m", False)
+    resources, verdict = sz.measured_resources(2**30, 2**29, max(MEANS), 10, peak_cpu=3.04, manifest_cpu=("4000m", "4800m"))
+    assert verdict == "pass"
+    assert (resources["requests"]["cpu"], resources["limits"]["cpu"]) == ("4000m", "4800m")
+    assert sz.measured_resources(2**30, 2**29, max(MEANS), 100, peak_cpu=3.04)[0]["limits"]["cpu"] == "4000m"
+
+
+def test_old_mean_request_cannot_occur(sz):
+    for peak in (None, 3.04, max(MEANS)):
+        assert sz.cpu_sizing(max(MEANS), peak, ("4000m", "4800m"))["request"] != "939m"
+    with pytest.raises(sz.SizingHold, match="no measured CPU peak"):
+        sz.measured_resources(2**30, 2**29, max(MEANS), 10)
+
+
+def test_no_peak_keeps_manifest_exactly_and_over_cap_is_not_lowered(sz):
+    kept = sz.cpu_sizing(max(MEANS), None, ("4", "7"), 200)
+    assert (kept["request"], kept["limit"], kept["needs_coordinator"]) == ("4", "7", False)
+    for peak, manifest, request in ((None, ("6", "6"), "6"), (5.0, ("4", "4"), "7000m")):
+        held = sz.cpu_sizing(max(MEANS), peak, manifest)
+        assert held["request"] == request and held["needs_coordinator"]
+
+
+def test_replay_command(sz, tmp_path, capsys):
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(RECORD))
+    sz.replay_main([str(path), "--peak", "3.04"])
+    assert "old request 939m; new CPU request 4000m limit 4800m" in capsys.readouterr().out
+
+
+def test_record_gets_the_canary_peak_and_an_over_cap_request_holds_the_fan_out(monitor, sz, monkeypatch):  # noqa: F811
+    from test_sizing_rollout import good_record, prod_doc, stage_
+    canary = {"id": "probe", "job": "probe-1", "submitted": 1}
+    monkeypatch.setattr(sz, "resolve_canary", lambda task, sizing: (task, canary))
+    monkeypatch.setattr(sz, "sizing_identity", lambda *a: good_record()["identity"])
+    monkeypatch.setattr(sz, "thanos_peak_cpu", lambda *a: 3.04)
+    doc = prod_doc(cpu="4000m")
+    built = sz.build_sizing_record({"namespace": "x"}, stage_(), doc, [{"nrp_sizing": good_record()["samples"]}])
+    assert all(r["peak_cpu_cores"] == 3.04 for r in built["samples"])
+    assert built["cpu"]["worker"]["request"] == "4000m" and built["cpu"]["worker"]["mean"] == 1.0
+    applied = sz.apply_sizing_record({}, stage_(), doc, built, 21)
+    assert applied["verdict"] == "pass" and applied["cpu"]["worker"]["peak"] == 3.04
+    for row in built["samples"]:
+        row["peak_cpu_cores"] = 7.0
+    with pytest.raises(sz.SizingHold, match=r"needs the coordinator: CPU request 9000m limit 10800m \(peak 7, mean 1, cap 5 "):
+        sz.apply_sizing_record({}, stage_(), prod_doc(), built, 21)
+
+
+def test_lab_floor_does_not_flag_a_rule_sized_cpu(monitor):  # noqa: F811
+    from unittest.mock import patch
+    from test_util_actions import running
+    m, util = monitor, monitor._modules["util"]
+    running(m)
+    m.task_txn("sample", lambda t: t["stages"][0].update(sizing_applied={"cpu": {"worker": {}}}))
+    st = {"strikes": {"p": {}}}
+    with patch.object(util, "shadow_utilization") as seen:
+        util.task_pod_flag(st, "sample", "a", "p", "LOW", "LOW p age 60m, 10m mean: cpu 0.30/2.00 (15%) [lab 40% rule] rule=lab")
+    assert not seen.called and st["strikes"] == {}
+    with patch.object(util, "shadow_utilization") as seen, patch.object(util, "active_waiver", return_value={}) as memory_path:
+        memory_path.return_value = {"job": "x"}
+        util.task_pod_flag(st, "sample", "a", "p", "LOW",
+                           "LOW p age 60m, 10m mean: cpu 0.30/2.00 (15%), mem 1.0/4.0Gi (25%, max 1.0) [lab 40% rule] rule=lab")
+    assert " cpu " not in seen.call_args.args[3] and "mem 1.0/4.0Gi" in seen.call_args.args[3]

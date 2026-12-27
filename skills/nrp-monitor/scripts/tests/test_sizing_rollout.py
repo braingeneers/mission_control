@@ -35,18 +35,23 @@ def ledger(**kw):
     return base
 
 
+def measured(sz, *args, **kw):
+    """measured_resources for the memory rules: a 1-core manifest CPU request is kept (no CPU peak)."""
+    return sz.measured_resources(*args, manifest_cpu=('1', '1'), **kw)
+
+
 # ---- B2 formula and rounding ------------------------------------------------------------------------------------
 
 def test_limit_is_the_larger_of_115_percent_and_300_mib(sz):
-    small, _ = sz.measured_resources(1000 * MIB, 900 * MIB, 1.0, 10)
+    small, _ = measured(sz, 1000 * MIB, 900 * MIB, 1.0, 10)
     assert small['limits']['memory'] == '1300Mi'                       # 1000 + 300 beats 1150
-    large, _ = sz.measured_resources(10000 * MIB, 9000 * MIB, 1.0, 10)
+    large, _ = measured(sz, 10000 * MIB, 9000 * MIB, 1.0, 10)
     assert large['limits']['memory'] == '11500Mi'                      # 1.15 x beats +300
 
 
 def test_request_is_limit_over_1_2_and_rounding_never_exceeds_the_ratio(sz):
     for peak in list(range(1, 4000, 37)) + [10**6, 123456]:
-        res, _ = sz.measured_resources(peak * MIB + 12345, peak * MIB, 1.0, 10)
+        res, _ = measured(sz, peak * MIB + 12345, peak * MIB, 1.0, 10)
         limit, request = (int(res[k]['memory'][:-2]) for k in ('limits', 'requests'))
         assert limit * MIB >= max(1.15 * (peak * MIB + 12345), peak * MIB + 12345 + 300 * MIB) - MIB
         assert limit / request <= 1.2 + 1e-12
@@ -54,27 +59,26 @@ def test_request_is_limit_over_1_2_and_rounding_never_exceeds_the_ratio(sz):
 
 
 def test_request_equals_limit_from_100_pods(sz):
-    res, _ = sz.measured_resources(2000 * MIB, 1800 * MIB, 2.0, 100)
+    res, _ = sz.measured_resources(2000 * MIB, 1800 * MIB, 2.0, 100, peak_cpu=3.0)
     assert res['requests'] == res['limits']
-    res, _ = sz.measured_resources(2000 * MIB, 1800 * MIB, 2.0, 99)
+    res, _ = sz.measured_resources(2000 * MIB, 1800 * MIB, 2.0, 99, peak_cpu=3.0)
     assert res['requests'] != res['limits']
 
 
-def test_cpu_request_is_measured_mean_with_a_floor_and_limit_within_1_2(sz):
-    assert sz.measured_resources(GIB, GIB / 2, 0.01, 1)[0]['requests']['cpu'] == '100m'
-    res, _ = sz.measured_resources(GIB, GIB / 2, 1.5, 1)
-    assert (res['requests']['cpu'], res['limits']['cpu']) == ('1500m', '1800m')
+def test_cpu_request_is_the_peak_with_headroom_and_limit_within_1_2(sz):
+    res, _ = sz.measured_resources(GIB, GIB / 2, 1.5, 1, peak_cpu=2.0)
+    assert (res['requests']['cpu'], res['limits']['cpu']) == ('3000m', '3600m')
 
 
 def test_oom_floor_is_a_minimum(sz):
-    res, _ = sz.measured_resources(1000 * MIB, 900 * MIB, 1.0, 1, oom_floor=8 * GIB)
+    res, _ = measured(sz, 1000 * MIB, 900 * MIB, 1.0, 1, oom_floor=8 * GIB)
     assert int(res['limits']['memory'][:-2]) == 8192
 
 
 @pytest.mark.parametrize('args', [(0, 1, 1), (1e9, 0, 1), (1e9, 2e9, 1), (1e9, 1e8, float('nan')), (float('inf'), 1, 1)])
 def test_unusable_measurements_hold_instead_of_sizing(sz, args):
     with pytest.raises(sz.SizingHold):
-        sz.measured_resources(*args, 1)
+        measured(sz, *args, 1)
 
 
 # ---- B3 feasibility verdict -------------------------------------------------------------------------------------
@@ -86,19 +90,19 @@ def test_unusable_measurements_hold_instead_of_sizing(sz, args):
 ])
 def test_verdict_from_lowest_mean_against_the_real_request(sz, mean_mib, fleet, verdict):
     # peak 1000 MiB gives limit 1300 MiB; request 1084 MiB (below 100 pods) or 1300 MiB (equal sizing)
-    assert sz.measured_resources(1000 * MIB, mean_mib * MIB, 1.0, fleet)[1] == verdict
+    assert measured(sz, 1000 * MIB, mean_mib * MIB, 1.0, fleet)[1] == verdict
 
 
 def test_verdict_matches_the_spec_peak_to_mean_ratios(sz):
     """~2.6x below 100 pods, ~2.2x at 100+ (lab); NRP's 20% is ~5.2x / ~4.3x at the same formula."""
     peak = 10000 * MIB
-    assert sz.measured_resources(peak, peak / 2.5, 1, 10)[1] == 'pass'
-    assert sz.measured_resources(peak, peak / 2.7, 1, 10)[1] == 'lab-infeasible'
-    assert sz.measured_resources(peak, peak / 2.1, 1, 100)[1] == 'pass'
-    assert sz.measured_resources(peak, peak / 2.3, 1, 100)[1] == 'lab-infeasible'
-    assert sz.measured_resources(peak, peak / 4.0, 1, 100)[1] == 'lab-infeasible'
-    assert sz.measured_resources(peak, peak / 4.6, 1, 100)[1] == 'NRP-infeasible'
-    assert sz.measured_resources(peak, peak / 5.3, 1, 10)[1] == 'NRP-infeasible'
+    assert measured(sz, peak, peak / 2.5, 1, 10)[1] == 'pass'
+    assert measured(sz, peak, peak / 2.7, 1, 10)[1] == 'lab-infeasible'
+    assert measured(sz, peak, peak / 2.1, 1, 100)[1] == 'pass'
+    assert measured(sz, peak, peak / 2.3, 1, 100)[1] == 'lab-infeasible'
+    assert measured(sz, peak, peak / 4.0, 1, 100)[1] == 'lab-infeasible'
+    assert measured(sz, peak, peak / 4.6, 1, 100)[1] == 'NRP-infeasible'
+    assert measured(sz, peak, peak / 5.3, 1, 10)[1] == 'NRP-infeasible'
 
 
 # ---- C3 phases --------------------------------------------------------------------------------------------------
@@ -287,12 +291,12 @@ def stage_():
     return {'id': 'full', 'sizing': {'canary': 'probe', 'record': 's3://b/rec.json', 'input_tier': 't', 'process_count': 1}}
 
 
-def test_a_passing_record_sets_limit_request_and_cpu_from_the_measured_peak(sz):
+def test_a_passing_record_sets_memory_from_the_peak_and_keeps_cpu_without_one(sz):
     doc = prod_doc()
     out = sz.apply_sizing_record({}, stage_(), doc, good_record(), 21)
     res = doc['spec']['template']['spec']['containers'][0]['resources']
     assert res['limits']['memory'] == '3533Mi' and res['requests']['memory'] == '2945Mi'       # 3 GiB x 1.15, / 1.2
-    assert res['requests']['cpu'] == '1000m' and res['limits']['cpu'] == '1200m'
+    assert res['requests']['cpu'] == prod_doc()['spec']['template']['spec']['containers'][0]['resources']['requests']['cpu']
     assert out['verdict'] == 'pass' and out['means']['worker'] == int(1.6 * GIB)
 
 

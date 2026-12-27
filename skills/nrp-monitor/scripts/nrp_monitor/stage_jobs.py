@@ -315,6 +315,8 @@ def _do_submit(n, sid, reason, by):
             if (s2.get("sizing_applied") or {}).get("record") != sizing["record"]:
                 s2.pop("sizing_fleet", None)
             s2.update(sizing_applied=sizing, coordinator_sized=_m_state.now())
+            for name, c in (sizing.get("cpu") or {}).items():
+                _m_state.tev(t, "sizing %s/%s: %s" % (sid, name, _m_sizing.cpu_text(c)))
             if s2.get("sizing_oom_pending") == sizing["record"]:          # the one raised retry after an OOM: stale from now on
                 s2["sizing_stale"] = s2.pop("sizing_oom_pending")
         s2.pop("sizing_hold", None)

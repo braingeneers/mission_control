@@ -20,6 +20,11 @@ def sz(monitor):
     return mod(monitor, 'sizing')
 
 
+def measured(sz, *args, **kw):
+    """measured_resources for the memory rules: a 1-core manifest CPU request is kept (no CPU peak)."""
+    return sz.measured_resources(*args, manifest_cpu=('1', '1'), **kw)
+
+
 def record(rows):
     roles = ['heavy', 'heavy', 'typical']
     return {'version': 1, 'identity': dict(IDENT, commit=CODE),
@@ -48,32 +53,32 @@ def sized(sz, rows, doc=None, fleet=21, **kw):
 
 def test_s21_rates_canary_is_sized_into_the_exemption_not_sent_to_redesign(sz):
     """Lowest mean 283 MB against the 783 Mi request is 34.5%: under the lab floor, but the pod (459m, 783 Mi) is exempt."""
-    assert sz.measured_resources(669609984, 283240846.6, 0.4589, 21)[1] == 'lab-infeasible'      # what the verdict said without the exemption
+    assert measured(sz, 669609984, 283240846.6, 0.4589, 21)[1] == 'lab-infeasible'      # what the verdict said without the exemption
     out, res = sized(sz, S21_RATES)
     assert out['verdict'] == 'exempt' and out['exempt'] is True
     assert (res['requests']['memory'], res['limits']['memory']) == ('783Mi', '939Mi')      # 638.6 MiB x 1.15 = 734 < P + 300 = 939
-    assert (res['requests']['cpu'], res['limits']['cpu']) == ('459m', '550m')
+    assert (res['requests']['cpu'], res['limits']['cpu']) == ('1', '1')      # no peak: manifest kept
 
 
 def test_lqe_prep_canary_is_sized_into_the_exemption(sz):
-    """0.03 cores against the 0.1-core minimum request is 29%: under the lab CPU floor by construction, and the pod is exempt."""
-    assert sz.measured_resources(401727488, 357983345.7, 0.0314, 1)[1] == 'pass'        # memory is at 60% of the request; the CPU floor refuses it
+    """0.03 cores against the kept 1-core request is above NRP's band cap, and the pod is exempt."""
+    assert measured(sz, 401727488, 357983345.7, 0.0314, 1)[1] == 'pass'        # memory is at 60% of the request; the CPU cap refuses it
     refused = prod_doc(cpu='1', mem='5Gi')
     refused['spec']['template']['spec']['initContainers'] = [{'name': 'fetch', 'image': 'img@' + DIGEST, 'resources': {
         'requests': {'cpu': '2', 'memory': '1Gi', 'ephemeral-storage': '10Gi'}, 'limits': {'cpu': '2', 'memory': '1Gi', 'ephemeral-storage': '10Gi'}}}]
-    with pytest.raises(sz.SizingHold, match='lab-infeasible; redesign'):                 # the same record, pod made non-exempt: refused as before
+    with pytest.raises(sz.SizingHold, match="needs the coordinator: CPU request 1 "):     # the same record, pod made non-exempt: held
         sized(sz, LQE_V1, doc=refused)
     out, res = sized(sz, LQE_V1, stage={'id': 'prep', 'sizing': stage_()['sizing']})
-    assert out['verdict'] == 'exempt'
-    assert (res['requests']['cpu'], res['requests']['memory'], res['limits']['memory']) == ('100m', '570Mi', '684Mi')
+    assert out['verdict'] == 'pass' and out['exempt'] is True
+    assert (res['requests']['cpu'], res['requests']['memory'], res['limits']['memory']) == ('1', '570Mi', '684Mi')
 
 
 def test_a_run_too_short_for_a_post_ramp_mean_is_sized_when_the_pod_is_exempt(sz):
     """The lqe v2 re-measure: 26-47 s runs have no ten-minute mean, which only the utilization verdict needs."""
-    assert sz.measured_resources(374919168, None, 0.1425, 1)[1] == 'unmeasured'
+    assert measured(sz, 374919168, None, 0.1425, 1)[1] == 'unmeasured'
     out, res = sized(sz, LQE_V2)
     assert out['verdict'] == 'exempt' and out['means']['worker'] is None
-    assert (res['requests']['cpu'], res['limits']['cpu'], res['requests']['memory']) == ('220m', '264m', '549Mi')
+    assert (res['requests']['cpu'], res['limits']['cpu'], res['requests']['memory']) == ('1', '1', '549Mi')
 
 
 def test_a_run_too_short_for_a_mean_is_held_when_the_pod_is_not_exempt(sz):
@@ -86,13 +91,14 @@ def test_above_the_exemption_the_verdict_still_refuses(sz):
     low = [dict(r, lowest_10m_anon_shmem_bytes=.3 * GIB) for r in [dict(peak_anon_shmem_bytes=3 * GIB, mean_cpu_cores=1.0, runtime_seconds=3000)] * 3]
     with pytest.raises(sz.SizingHold, match='infeasible; redesign before fan-out'):     # 2945 Mi request is over 2,000,000,000 bytes
         sized(sz, low)
-    cpu = [dict(r, mean_cpu_cores=1.3) for r in S21_RATES]                               # 1300m request is over 1 CPU
+    cpu = [dict(r, mean_cpu_cores=1.3, peak_cpu_cores=1.2) for r in S21_RATES]           # 2000m request is over 1 CPU
     with pytest.raises(sz.SizingHold, match='lab-infeasible; redesign'):
         sized(sz, cpu)
 
 
 def test_the_exemption_is_judged_on_the_sized_request_not_the_manifest_or_the_limit(sz):
-    out, res = sized(sz, S21_RATES, doc=prod_doc(cpu='8', mem='64Gi'))                # a huge manifest is resized into the exemption
+    peaked = [dict(r, peak_cpu_cores=0.6) for r in S21_RATES]                          # 0.6 cores x 1.25 -> 1 core
+    out, res = sized(sz, peaked, doc=prod_doc(cpu='8', mem='64Gi'))                    # a huge manifest is resized into the exemption
     assert out['exempt'] is True and res['requests']['memory'] == '783Mi'
     # limit 2.4e9 is fine as long as the request stays at or under 2,000,000,000 bytes (D6 tests requests)
     big = [dict(r, peak_anon_shmem_bytes=int(2.025e9), lowest_10m_anon_shmem_bytes=.1e9) for r in S21_RATES]
@@ -132,7 +138,7 @@ def test_a_passing_non_exempt_record_is_unchanged(sz):
 def test_slow_band_entry_is_waived_only_for_exempt_pods(sz):
     rows = [dict(r, time_to_band_seconds=1200) for r in S21_RATES]
     assert sized(sz, rows)[0]['exempt'] is True
-    over = [dict(r, time_to_band_seconds=1200, mean_cpu_cores=1.3) for r in S21_RATES]
+    over = [dict(r, time_to_band_seconds=1200, mean_cpu_cores=1.3, peak_cpu_cores=1.2) for r in S21_RATES]
     with pytest.raises(sz.SizingHold, match='to reach NRP|infeasible'):
         sized(sz, over)
 
@@ -147,13 +153,8 @@ def test_memory_sizing_is_the_one_rule(sz):
     for peak in (1, 123456789, 5 * GIB, 40 * GIB):
         request, limit = sz.memory_sizing(peak)
         assert limit / request <= 1.2 + 1e-12 and request == math.ceil(limit / 1.2)
-        assert sz.measured_resources(peak, peak / 2, 1.0, 1)[0]['limits']['memory'] == f'{limit}Mi'
+        assert measured(sz, peak, peak / 2, 1.0, 1)[0]['limits']['memory'] == f'{limit}Mi'
 
-
-def test_cpu_sizing_is_the_measured_mean_at_least_one_tenth_core(sz):
-    assert sz.cpu_request(0.01) == ('100m', '120m') and sz.cpu_request(2.0) == ('2000m', '2400m')
-    assert sz.cpu_request(2.0, fleet_size=100) == ('2000m', '2000m') and sz.cpu_request(None) is None
-    assert sz.cpu_millicores(0.459) == (459, 550)
 
 
 def test_the_review_of_the_logged_case_no_longer_says_ceil_times_1_5(sz, monitor):
