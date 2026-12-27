@@ -575,7 +575,7 @@ WAKE_TOOLS = ["Bash(nrp-monitor task show:*)", "Bash(nrp-monitor task resume:*)"
               "Bash(nrp-monitor task needs-owner:*)", "Bash(nrp-monitor digest:*)", "Bash(nrp-monitor status:*)"]
 
 # a resumed chat may still run the old command name from its handoff; `nrp-watchdog` is an installed shim of nrp-monitor
-WAKE_TOOLS += ["Bash(nrp-monitor decide:*)", "Bash(nrp-monitor wake-review:*)"]
+WAKE_TOOLS += ["Bash(nrp-monitor decide:*)", "Bash(nrp-monitor wake-review:*)", "Bash(nrp-monitor inbox:*)"]
 
 WAKE_TOOLS += [t.replace("nrp-monitor", "nrp-watchdog") for t in WAKE_TOOLS]
 

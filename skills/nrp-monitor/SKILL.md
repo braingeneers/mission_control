@@ -76,6 +76,12 @@ warning and "NO runner left" everywhere. Everything is also in `nrp-monitor dige
    `nrp-monitor task show NAME` prints `handoff: accepted`. A task without one only gets a warning, and its fix and
    continue agents start with nothing but the task fields.
 8. **Return.** Do not wait. Later: `nrp-monitor digest --hours 6` shows what happened and what needs a person.
+   - **Never keep the turn open for a registered Job:** no foreground command that watches a task file, a log or `kubectl`, and no
+     listener left in the background. T3 starts a queued message only when the running turn ends.
+   - **When only NRP work is left, pause any active goal (`/goal`) and end the turn.** A goal restarts the chat inside the same turn, so
+     monitor messages can wait for hours even with no listener open. Resume the goal when an alert gives it work. If you cannot pause it,
+     say so in one line and ask the owner to.
+   - While other work continues, read `nrp-monitor inbox` at each natural break.
 
 If a Job already belongs to a chain, feeder or earlier registration, inspect that first and do not register a second
 submitter.
@@ -198,6 +204,16 @@ Missing binaries, nonzero exits, timeouts and an unavailable server count as una
 `WAKE_MAX_TRIES` (six passes), then fall back to NEEDS_OWNER for an escalation. No new thread is created.
 Claude and Codex origins still resume their recorded sessions. Plan-step completion keeps one aggregate wake per step.
 
+### T3 inbox
+
+With `"t3_delivery": "inbox"` in `config.json` (default `"direct"`: one T3 message per alert), a T3 chat gets at most one pending message, which
+says to run `nrp-monitor inbox`. The alerts wait in that chat's inbox and are checked when read:
+- `nrp-monitor inbox` lists open alerts, urgent first, each with what is true now. One proven out of date is closed with its reason and shown
+  once. One that cannot be checked says `NOT VERIFIED` and stays open.
+- Reading does not close an alert. Close each one you handled: `nrp-monitor inbox ack EVENT --why TEXT`.
+- Pass `--thread ID` (the message prints it) when the shell does not know its T3 thread, or in a delegated child.
+Urgent alerts during a running turn, the optional owner DM and rollback: [operations](references/operations.md#t3-inbox).
+
 Held tasks still check completion each pass. A Complete Job with every exact S3 marker clears its hold and continues the plan. Missing or unreadable markers keep the hold with an updated reason.
 
 Change a task's owning chat with `nrp-monitor task origin NAME --replace --chat REF --evidence TEXT [--by ID]`.
@@ -219,7 +235,8 @@ Use `nrp-monitor decide TASK FINGERPRINT --action ACTION [--scope task] --why TE
 
 Before a failure wakes the coordinator, one fresh Sonnet deputy may resolve it within the same approval and retry/class budgets. Configure `tiers.deputy` / `limits.deputy` in `agents.json`, or disable it with owner `config.json` `"deputy_enabled": false`. The deputy cannot change scientific checks or contact the owner.
 
-After handling a wake, record `nrp-monitor wake-review TASK --by rule|agent|coordinator --why TEXT`. Use `nrp-monitor costs [--days N] [--task NAME]` to inspect `<state>/costs.jsonl`: wakes by task/kind, tier resolution shares, reported costs and avoidable-wake reviews. Completion wake behavior is unchanged. Details: [operations](references/operations.md) and [tasks](references/tasks.md).
+After handling a wake, record `nrp-monitor wake-review TASK --event EVENT_ID --by rule|agent|coordinator --why TEXT` (the wake text names the id;
+without `--event` it is refused when several wakes wait for a review). Use `nrp-monitor costs [--days N] [--task NAME]` to inspect `<state>/costs.jsonl`: wakes by task/kind, tier resolution shares, reported costs and avoidable-wake reviews. Completion wake behavior is unchanged. Details: [operations](references/operations.md) and [tasks](references/tasks.md).
 
 ### Plan completion groups
 

@@ -153,6 +153,12 @@ def continue_task(n, a):
         _m_state.log("plan %s: continue agent for task %s waits: %s" % (od["plan"], n, _m_agents.unavailable_text()))
         return
 
+    _, problem = _m_plans.plan_text(od["plan"])
+    if problem:                                                                   # our fault, not the step's: say so and spend no agent on it
+        if _m_state.task_txn(n, lambda t: False if t.get("continuation") else t.update(continuation={"state": "running", "started": _m_state.now(), "go": go, "registered": []})):
+            close_continuation(n, "FAILED", "monitor fault: %s; the step's \"done when\" was not checked" % problem)
+        return
+
     def claim(t):
         if t.get("continuation") or _m_plans.plan_state(od["plan"])["status"] == "closed":
             return False

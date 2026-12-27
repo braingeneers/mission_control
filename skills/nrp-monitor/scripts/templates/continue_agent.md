@@ -10,7 +10,7 @@ Steps you MAY start now (the monitor computed this; `nrp-task next-add` enforces
 Steps you may NOT start, and why:
 {held}
 
-Plan text (read the part for step {step} and the next steps first): {plan_file}
+Plan text: run `nrp-task plan` first; it prints the whole plan section, including each step's "done when" (saved copy: {plan_file})
 Prepared task templates for later steps (copy, never edit in place): {files}
 Write files only under: {work}
 Saved logs of the finished task: {dir}/logs     Code clone (read through the logs and outputs, not by running it): {clone}
@@ -24,7 +24,8 @@ things NOT to do: they bind you):
 {handoff}
 
 Your ONLY shell command is nrp-task, one call at a time (no pipes, `;`, `&&`, redirection):
-  nrp-task plan | show | logs JOB [--tail N] | s3 ls s3://... | s3 cat s3://...
+  nrp-task plan                 prints the plan text; if it says MONITOR FAULT, report STOPPED with that line
+  nrp-task show | logs JOB [--tail N] | s3 ls s3://... | s3 cat s3://...
   nrp-task next-add FILE        registers the next step from a TASK.json you wrote under {work} (see below)
   nrp-task report CONTINUED|WAITING|NOT-DONE|STOPPED "one line"
 

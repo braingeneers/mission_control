@@ -490,9 +490,14 @@ def queue_task_webhook(t, kind, **extra):
     """Called inside the task transaction, so the event and transition are atomic. `extra` (the `summary`) joins the event. The event goes
     to the task's wake target: the T3 webhook, or a Claude Code / Codex session resumed non-interactively (process_task_webhooks)."""
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
+    from . import inbox as _m_inbox  # Local import breaks orchestration cycle; patches stay on the defining module.
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     if wake_target(t):
         generation = uuid.uuid4().hex
         event = dict({"task": t["name"], "event_type": kind, "event_id": generation, "generation": generation}, **extra)
+        target = wake_target(t)
+        if target["harness"] == "t3-cli" and _m_inbox.enabled(target["session"]):
+            event["queued_at"] = _m_state.now()
         t.setdefault("webhook_outbox", []).append(event)
         f = t.get("failure") or {}
         _m_decisions.cost_event(t["name"], "coordinator_wake", "coordinator", "escalated" if kind != "done" else "done",
@@ -583,6 +588,10 @@ def wake_tools(target):
 
 
 def wake_text(t, event, harness="claude"):
+    return _wake_text(t, event, harness).replace("--event EVENT_ID", "--event " + str(event.get("event_id")))
+
+
+def _wake_text(t, event, harness="claude"):
     """What a resumed claude/codex chat or a T3 thread reads (a T3 relay composes its own text from the event). Short: summary, pointers and the commands."""
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     n, kind = t["name"], event.get("event_type")
@@ -599,18 +608,18 @@ def wake_text(t, event, harness="claude"):
     if kind == "gpu_warning":
         return ("[NRP monitor GPU ALARM: automated, from the monitor script, not from the owner. Highest priority: handle this before anything "
                 "else in this chat.]\n%s\nThis is not a judgment call: stopping the Job is required. After you have deleted it and recorded what "
-                "must change (LOG/PLAN beside the work), run `nrp-monitor wake-review %s --by coordinator --why TEXT`. Resubmit only with the "
+                "must change (LOG/PLAN beside the work), run `nrp-monitor wake-review %s --event EVENT_ID --by coordinator --why TEXT`. Resubmit only with the "
                 "changed design and inside the plan's approval; if the redesign is the owner's decision, say so in one line and use "
                 "`nrp-monitor task needs-owner`." % (body, n))[:3000]
     if kind == "red_alert":
         return ("[NRP monitor RED ALERT: automated, from the monitor script, not from the owner. Highest priority: handle this before "
                 "anything else in this chat.]\n%s\nAct in this turn: resize or delete the pods, or hand each pod that is not yours to its real "
-                "owner with `t3 thread send`. Then record `nrp-monitor wake-review %s --by coordinator --why TEXT`." % (body, n))[:3000]
+                "owner with `t3 thread send`. Then record `nrp-monitor wake-review %s --event EVENT_ID --by coordinator --why TEXT`." % (body, n))[:3000]
     head = ("[NRP monitor wake: an automated message from the monitor script, not from the owner. The monitor's own subagents already handled "
             "what they could; you are woken as a last resort, and the owner only after you.]\n")
     tail = ("\nUse your judgment on what to do next. "
             "Usually you can and should keep going now, in this turn: no later turn follows this message, so work you defer will not happen "
-            "until someone asks. After handling this wake, record `nrp-monitor wake-review %s --by rule|agent|coordinator --why TEXT`. Continue the plan's next steps inside its approved range and the task's approval (review outputs, fix, "
+            "until someone asks. After handling this wake, record `nrp-monitor wake-review %s --event EVENT_ID --by rule|agent|coordinator --why TEXT`. Continue the plan's next steps inside its approved range and the task's approval (review outputs, fix, "
             "resume, register the next step). Stop only at a stop_for_owner step, the owner's decision, or a fix that needs "
             "tools you do not have here; then say in one line what is needed, and use `nrp-monitor task needs-owner` only if the owner must act.\n" % n) + (
                "This wake is a visible turn in the owner's T3 chat with this chat's normal tools: finish the whole fix yourself (rebuild and "
@@ -722,10 +731,14 @@ def wake_t3(target, text):
 WAKE_EXEC = {"claude": wake_session, "codex": wake_session, "t3-cli": wake_t3}     # tests replace these; the T3 relay is the webhook path below
 
 
+def legacy_util_pod(event):
+    """The pod named in the summary of a band warning queued without an `observation`, or None."""
+    match = re.search(r"mean/request: LOW ([a-z0-9][a-z0-9.-]*)\b", event.get("summary") or "")
+    return match.group(1) if match else None
+
+
 def stale_util_wake(task, event):
     """Return a reason only when a pod-specific NRP warning is no longer current."""
-    from . import cluster
-
     if event.get("event_type") != "util_nrp":
         return None
     observation = event.get("observation")
@@ -733,16 +746,17 @@ def stale_util_wake(task, event):
         stage = next((s for s in task.get("stages", []) if s["id"] == observation["stage"]), {})
         if stage.get("state") != "running" or stage.get("submitted") != observation["submitted"]:
             return "stage %s is no longer running the observed submission" % observation["stage"]
-        pod = observation["pod"]
-    else:
-        # Older band warnings carried only the checker output in the summary.
-        legacy = re.search(r"mean/request: LOW ([a-z0-9][a-z0-9.-]*)\b", event.get("summary") or "")
-        if not legacy:
-            return None
-        pod = legacy.group(1)
+        return pod_gone(task["namespace"], observation["pod"], observation.get("uid"))
+    # Older band warnings carried only the checker output in the summary.
+    pod = legacy_util_pod(event)
+    return pod_gone(task["namespace"], pod) if pod else None
 
+
+def pod_gone(namespace, pod, uid=None):
+    """Why the observed pod no longer counts, or None while it runs. WakeError when the cluster does not answer."""
+    from . import cluster
     try:
-        result = cluster.kubectl("-n", task["namespace"], "get", "pod", pod, "-o", "json",
+        result = cluster.kubectl("-n", namespace, "get", "pod", pod, "-o", "json",
                                  "--ignore-not-found", timeout=10)
         if result.returncode:
             raise WakeError("could not verify observed pod %s (kubectl rc %d)" % (pod, result.returncode))
@@ -751,18 +765,27 @@ def stale_util_wake(task, event):
         doc = json.loads(result.stdout)
         metadata = doc["metadata"]
         phase = doc["status"]["phase"]
-        uid = metadata["uid"]
+        live_uid = metadata["uid"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
         raise WakeError("could not verify observed pod %s (%s)" % (pod, type(exc).__name__)) from exc
-    if observation and observation.get("uid") and uid != observation["uid"]:
+    if uid and live_uid != uid:
         return "observed pod %s was replaced" % pod
     if metadata.get("deletionTimestamp") or phase != "Running":
         return "observed pod %s is no longer running" % pod
     return None
 
 
+def report_needs_you(n, key, usage):
+    """A headless reply is invisible in T3: a "NEEDS YOU:" goes to the owner now instead of after the 24h coordinator timeout."""
+    from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
+    reply = str((usage or {}).get("result") or "") if isinstance(usage, dict) else ""
+    if reply.lstrip().startswith("NEEDS YOU:"):
+        _m_notify.push("coordinator chat could not finish: " + reply.strip(), "needs-you:%s:%s" % (n, key), refs=["task:" + n])
+
+
 def process_task_webhooks(a, st):
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
+    from . import inbox as _m_inbox  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     if a.dry_run or os.environ.get("NRP_MONITOR_NO_WAKE"):
@@ -771,6 +794,12 @@ def process_task_webhooks(a, st):
     for n in _m_state.task_names():
         t = _m_state.task_load(n) or {}
         target = wake_target(t) or {"harness": "t3"}                   # no target: the webhook path fails and is counted like any failed wake
+        if target["harness"] == "t3-cli" and _m_inbox.enabled(target["session"]):
+            try:
+                _m_inbox.take(t, target)
+            except Exception as e:                                     # the events stay in the task's outbox for the next pass
+                _m_state.log("task %s: alerts not moved to the inbox: %s: %s" % (n, type(e).__name__, str(e)[:200]))
+            continue
         for event in (t.get("webhook_outbox") or [])[:10]:
             current = _m_state.task_load(n) or {}
             if not any(e["event_id"] == event["event_id"] for e in current.get("webhook_outbox", [])):
@@ -808,10 +837,8 @@ def process_task_webhooks(a, st):
                         _m_state.log("task %s t3 wake failed (%s); falling back to the headless session" % (n, first))
                         used = target["fallback"]
                         usage = WAKE_EXEC[used["harness"]](used, wake_text(t, event, used["harness"]))
-                    reply = str((usage or {}).get("result") or "") if isinstance(usage, dict) else ""
-                    if used["harness"] != "t3-cli" and reply.lstrip().startswith("NEEDS YOU:"):
-                        # A headless reply is invisible in T3: tell the owner now instead of after the 24h coordinator timeout.
-                        _m_notify.push("coordinator chat could not finish: " + reply.strip(), "needs-you:%s:%s" % (n, event["event_id"]), refs=["task:" + n])
+                    if used["harness"] != "t3-cli":
+                        report_needs_you(n, event["event_id"], usage)
                 else:
                     url, workstream = webhook_config(n)
                     payload = dict(event, workstream=workstream)
@@ -838,4 +865,4 @@ def process_task_webhooks(a, st):
                 (t.get("wake_tries") or {}).pop(event["event_id"], None)
                 _m_state.tev(t, "wake delivered: %s via %s" % (event.get("event_type"), target["harness"]))
             _m_state.task_txn(n, ack)
-
+    _m_inbox.process()

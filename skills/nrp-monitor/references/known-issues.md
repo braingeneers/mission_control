@@ -30,6 +30,10 @@ can still race. Closed-Claude wake and Codex resume from another cwd were seen w
 coordinator CLI tests on November 11. Relay delivery to the intended T3 chat is still unverified.
 Wakes block a pass for up to 600 seconds each. Separate task escalations are not merged.
 
+T3 inbox mode has run only against a fake T3. Unverified: that Codex shows hook output to the model in a running turn, that both harnesses
+give hooks `T3CODE_THREAD_ID`, and the live `t3 thread show --json` run ids beyond one read. T3's CLI has no `steer` mode, so nothing the
+monitor sends can interrupt a single long tool call. A bell cancelled while the thread is busy is noticed only when the thread is idle.
+
 ## Remaining limits and unverified behavior
 
 - Codex agents can read any file the user can, including credentials; its sandbox constrains

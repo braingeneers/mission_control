@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Agent hook (Claude Code and Codex; PostToolUse, also UserPromptSubmit): tell a chat, inside its running turn, about unread NRP alerts.
+
+Reads the chat's inbox file only: no network, no locks on the inbox, never marks anything read, always exits 0. Urgent alerts repeat every
+10 minutes until read, routine ones every hour. Stand-alone on purpose, because it runs after every tool call.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+URGENT_S, ROUTINE_S = 600, 3600
+
+
+def state_dir():
+    base = Path.home() / ".local/state"
+    old = base / "nrp-watchdog"
+    return Path(os.environ.get("NRP_MONITOR_STATE") or
+                (old if not (base / "nrp-monitor").exists() and old.is_dir() and not old.is_symlink() else base / "nrp-monitor"))
+
+
+def find_box(folder, session):
+    thread = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
+    if thread:                                       # a known thread sees its own inbox or nothing
+        path = folder / (hashlib.sha256(thread.encode()).hexdigest()[:32] + ".json")
+        box = json.loads(path.read_text()) if path.exists() else {}
+        return (path, box) if box.get("thread") == thread else (None, None)
+    for path in folder.glob("*.json") if session else ():
+        try:
+            box = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if session in box.get("sessions", []):
+            return path, box
+    return None, None
+
+
+def main():
+    event = json.load(sys.stdin)
+    if event.get("agent_id") or os.environ.get("NRP_MONITOR_AGENT_ROLE"):         # a subagent, or one of the monitor's own agents
+        return
+    folder = state_dir() / "inbox"
+    if not folder.is_dir():
+        return
+    path, box = find_box(folder, event.get("session_id"))
+    if not box:
+        return
+    unread = [i for i in box["items"].values() if i["state"] == "unread"]
+    urgent = sorted((i for i in unread if i["urgent"]), key=lambda i: i["queued_at"])
+    if not unread:
+        return
+    with open(path.with_suffix(".hook.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)                          # a parallel tool call is already telling the chat
+        memo = path.with_suffix(".hook.json")
+        try:
+            told = json.loads(memo.read_text())
+        except (OSError, ValueError):
+            told = {}
+        now, ids = time.time(), [i["event"]["event_id"] for i in urgent]
+        new = set(ids) - set(told.get("urgent_ids", []))
+        if urgent and (new or now - told.get("urgent_at", 0) >= URGENT_S):
+            told.update(urgent_at=now, routine_at=now, urgent_ids=ids)
+        elif not urgent and now - told.get("routine_at", 0) >= ROUTINE_S:
+            told.update(routine_at=now)
+        else:
+            return
+        tmp = memo.with_suffix(".tmp")
+        tmp.write_text(json.dumps(told))
+        os.replace(tmp, memo)
+    run = "`nrp-monitor inbox --thread %s`" % box["thread"]
+    if urgent:
+        text = "[nrp-monitor, automated] %d URGENT unread NRP alert(s) for this chat, not re-checked yet: %s. Run %s now, before other work; it says which still apply." % (
+            len(urgent), "; ".join("%s, task %s" % (i["kind"], i["task"]) for i in urgent[:5]) + ("; ..." if len(urgent) > 5 else ""), run)
+    else:
+        text = "[nrp-monitor, automated] %d unread routine NRP result(s) for this chat. Run %s at the next natural break. Nothing urgent." % (len(unread), run)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event.get("hook_event_name") or "PostToolUse", "additionalContext": text}}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:                                # a hook must never break the chat's tool call
+        pass

@@ -148,7 +148,7 @@ resumes never show in T3, so a NEEDS YOU sat unseen). If T3 is not running, it f
 that starts with "NEEDS YOU:" is pushed to the owner at once (it is invisible in T3).
 For a closed session, for `claude` the monitor runs `claude -p --resume ID` in the chat's directory, for `codex` `codex exec resume
 ID -` (prompt on stdin), so the wake lands in that chat's history. The Claude wake may run `nrp-monitor task show|resume|cancel|needs-owner`,
-`decide`, `wake-review`, `digest` and `status`, plus what it needs to fix what it finds: `nrp-task` with NRP_TASK set to the woken task,
+`decide`, `wake-review`, `inbox`, `digest` and `status`, plus what it needs to fix what it finds: `nrp-task` with NRP_TASK set to the woken task,
 Read in the state dir, Edit/Write in its `tasks/` and `plans/` and in the chat's own repo, a few git commands (commit, push origin main),
 Grep/Glob and PushNotification. No arbitrary shell, kubectl or aws. A wake that still cannot finish puts "NEEDS YOU:" at the top of its
 reply; the monitor DMs the owner that line. Before Claude resume, the monitor checks for a running process naming the session or
@@ -163,6 +163,32 @@ on stdin to `t3 thread send THREAD -`. It selects `NRP_MONITOR_T3_BIN`, then `~/
 Missing binaries, nonzero exits, timeouts and an unavailable server count as unavailable delivery: retry up to
 `WAKE_MAX_TRIES` (six passes), then fall back to NEEDS_OWNER for an escalation. No new thread is created.
 Claude and Codex origins still resume their recorded sessions. Plan-step completion keeps one aggregate wake per step.
+
+#### T3 inbox
+
+`t3 thread send` can only queue a new turn behind the running one. A chat that stayed busy for 6.6 hours collected 19 messages, most of them
+out of date when read. Inbox mode replaces them with one pending pointer message, the **bell**. Settings in `<state>/config.json`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `t3_delivery` | `"direct"` | `"inbox"` turns it on; any other value means direct |
+| `t3_inbox_threads` | all T3 threads | a list of thread ids limits inbox mode to them |
+| `inbox_owner_dm` | off | `{"enabled": true}` sends the owner one DM per urgent alert still unread after 10 min (`gpu_warning`, `red_alert`), 15 (`util_nrp`, `gpu_stop`) or 60 (`escalation`); a number under the same key changes one delay |
+
+- **Storage:** `<state>/inbox/<hash of the thread id>.json`, one lock per thread. An alert leaves the task's outbox only after the inbox holds
+  it. A damaged file is reported in `monitor.log` and never overwritten; new alerts then wait in the task. Closed alerts move to
+  `*.closed.jsonl` after 30 days. Open alerts follow a task whose origin moves to another chat.
+- **States:** `unread`, `read`, `closed`. `coordinator_result` in `costs.jsonl` is written at the first read, not when T3 accepts the bell.
+- **Bell:** none is sent while an earlier one still waits in T3's queue. A bell that was cancelled or ignored is repeated only once the
+  thread is idle, after 10 minutes, then 20, 40, up to 6 hours. If T3 cannot say whether the thread is idle, it is repeated after 6 hours.
+  A send that timed out counts as sent.
+- **T3 down:** the bell is retried every pass and alerts stay unread. The existing owner routes still apply: a GPU alarm at once, an
+  escalation as `NEEDS_OWNER` after six failed passes. A chat with a recorded Claude or Codex session gets the bell by headless resume.
+- **What closes an alert at read time:** its pod is gone or replaced; its task was cancelled or finished; the escalation was resolved or
+  replaced by a newer one; NRP accepts pods again; its plan was closed. A completion stays open until `ack`. A failed check closes nothing.
+- **Urgent during a running turn:** the `nrp-inbox-hook` agent hook ([install](install.md#inbox-hook)) names unread urgent alerts after a tool
+  call, every 10 minutes until read; routine ones at most hourly. It cannot interrupt one long tool call. Only the owner DM covers that.
+- **Rollback:** set `t3_delivery` back to `"direct"`. New alerts are sent one by one again, and bells continue until unread alerts are read.
 
 **What wakes the chat:** (1) once when a plan step finishes (several tasks of one step send one wake, from the last task to finish, naming
 all of them); (2) as a last resort, once per escalation, when Tier 0/1/2 could not fix a failure (`escalation`); (3) a watch-only task's final
@@ -247,7 +273,7 @@ Running/pending Jobs are never deleted by the submit path; unknown status fails 
 
 Each new agent run, rule/decision resolution, coordinator wake queue event and owner notification appends a JSON line to `<state>/costs.jsonl`. Rows include task/stage, kind, tier, runner/model, outcome, fingerprint when relevant, USD cost and runner usage (null when unreported). Claude structured usage is retained; Gemini stats and Codex's reported token total are retained when available. No prices or token counts are invented. Reported Claude coordinator-session consumption is appended as a linked `coordinator_result` delivery event; coordinator routes that do not return usage have null cost. A wake is counted when queued, once per event id, rather than on every delivery retry; delivery success/failure remains in task events.
 
-After handling a wake, run `nrp-monitor wake-review TASK --by rule|agent|coordinator --why TEXT`. This records who should have handled it, linked to that task's latest queued coordinator wake. Later reviews of the same wake supersede earlier reviews in the report while preserving the ledger history. `nrp-monitor costs --days 7 [--task NAME]` prints wakes per task/kind, recorded resolution percentages by tier, reported agent costs per tier/model and wake-review counts per intended handler/reason. Unreviewed wakes cannot be called avoidable from this evidence alone. Resolution percentages describe recorded recovery events, not eventual scientific correctness.
+After handling a wake, run `nrp-monitor wake-review TASK --event EVENT_ID --by rule|agent|coordinator --why TEXT` (`inbox ack` records the same). This records who should have handled that wake. Without `--event` it applies to the task's only unreviewed wake, and is refused when there are several. Later reviews of the same wake supersede earlier reviews in the report while preserving the ledger history. `nrp-monitor costs --days 7 [--task NAME]` prints wakes per task/kind, recorded resolution percentages by tier, reported agent costs per tier/model and wake-review counts per intended handler/reason. Unreviewed wakes cannot be called avoidable from this evidence alone. Resolution percentages describe recorded recovery events, not eventual scientific correctness.
 
 Completion wakes retain their existing behavior in this batch. Their volume is measured, not grouped or suppressed. Historical logs do not contain enough usage to reconstruct total coordinator-chat cost.
 

@@ -181,7 +181,7 @@ fi
 
 mkdir -p "$HOME/.local/bin" "$state/templates"
 if [ "$platform" != Linux ]; then mkdir -p "$HOME/Library/LaunchAgents"; fi
-for f in nrp-monitor nrp-util-check nrp-s3-read; do python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$here/$f"; done; sh -n "$here/nrp-task"   # syntax check without writing bytecode into the skill
+for f in nrp-monitor nrp-util-check nrp-s3-read nrp-inbox-hook; do python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$here/$f"; done; sh -n "$here/nrp-task"   # syntax check without writing bytecode into the skill
 cp -R "$here/nrp_monitor" "$HOME/.local/bin/"
 sed "s/@NRP_MONITOR_VERSION@/$version/" "$here/nrp-monitor" > "$HOME/.local/bin/nrp-monitor.new"
 chmod 755 "$HOME/.local/bin/nrp-monitor.new"
@@ -192,6 +192,7 @@ printf '%s\n' '#!/bin/sh' '# former name of nrp-monitor; kept so existing handof
 chmod 755 "$HOME/.local/bin/nrp-watchdog.new" && mv "$HOME/.local/bin/nrp-watchdog.new" "$HOME/.local/bin/nrp-watchdog"
 install -m 755 "$here/nrp-s3-read" "$HOME/.local/bin/nrp-s3-read.new" && mv "$HOME/.local/bin/nrp-s3-read.new" "$HOME/.local/bin/nrp-s3-read"
 install -m 755 "$here/nrp-task" "$HOME/.local/bin/nrp-task.new" && mv "$HOME/.local/bin/nrp-task.new" "$HOME/.local/bin/nrp-task"
+install -m 755 "$here/nrp-inbox-hook" "$HOME/.local/bin/nrp-inbox-hook.new" && mv "$HOME/.local/bin/nrp-inbox-hook.new" "$HOME/.local/bin/nrp-inbox-hook"   # installed only; add it to the agents' hooks yourself (references/install.md)
 install -m 755 "$here/nrp-util-check" "$HOME/.local/bin/nrp-util-check.new" && mv "$HOME/.local/bin/nrp-util-check.new" "$HOME/.local/bin/nrp-util-check"
 # launchd cannot read ~/.claude/skills when it links into ~/Desktop, so keep a copy of the shared policy in the state dir.
 policy="$here/../../nrp-cluster/references/utilization-policy.json"

@@ -189,7 +189,22 @@ def cmd_wake_review(a):
     wakes = [r for r in cost_rows() if r.get("task") == a.name and r.get("kind") == "coordinator_wake"]
     if not wakes:
         sys.exit("no coordinator wake recorded for " + a.name)
-    cost_event(a.name, "wake_review", "coordinator", "done", by=a.by, why=a.why, wake_id=wakes[-1]["event_id"])
+    ids, ref = [w["event_id"] for w in wakes], getattr(a, "event", None)
+    if ref:
+        hits = [i for i in ids if i == ref] or [i for i in ids if len(ref) >= 6 and i.startswith(ref)]
+        if len(hits) != 1:
+            sys.exit("--event %s matches %s of the wakes of %s" % (ref, "none" if not hits else "more than one", a.name))
+        wake = hits[0]
+    else:
+        reviewed = {r.get("wake_id") for r in cost_rows() if r.get("kind") == "wake_review"}
+        waiting = [w for w in wakes if w["event_id"] not in reviewed]
+        if len(waiting) > 1:                       # guessing the newest one filed reviews of an old warning under a later completion
+            sys.exit("%s has %d wakes without a review; say which one with --event ID: %s" % (a.name, len(waiting), ", ".join(
+                "%s (%s, %s)" % (w["event_id"][:12], w.get("wake_kind"), _m_state.iso(w["ts"])) for w in waiting)))
+        wake = waiting[0]["event_id"] if waiting else ids[-1]
+    cost_event(a.name, "wake_review", "coordinator", "done", by=a.by, why=a.why, wake_id=wake)
+    from . import inbox as _m_inbox  # Local import breaks orchestration cycle; patches stay on the defining module.
+    _m_inbox.reviewed(wake, a.by, a.why)
 
 
 def cmd_costs(a):

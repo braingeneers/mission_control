@@ -720,10 +720,11 @@ def due_nrp_stops():
             if stage.get("state") != "running" or observation.get("deadline", float("inf")) > state.now():
                 continue
             pod, line = observation["pod"], observation["line"]
-            def release(cur, sid=stage["id"]):
+            def release(cur, why, sid=stage["id"], pod=pod):
                 live = state.tstage(cur, sid)
                 live.pop("nrp_stop_observation", None)
                 live.pop("nrp_flag_since", None)
+                state.tev(cur, "NRP safety stop of stage %s released, nothing deleted: %s" % (sid, why))
             try:
                 flagged = {o["pod"]: o["line"] for o in _m_cluster.namespace_offenders(task["namespace"])}
             except Exception:
@@ -732,7 +733,8 @@ def due_nrp_stops():
                 if pod in flagged:
                     utilization_band_action(name, stage["id"], pod, flagged[pod], scheduled=True)
                 else:
-                    state.task_txn(name, release)               # back in band, finished or gone
+                    why = "at the deadline pod %s was not among the pods outside NRP's bands (back in band, finished or gone)" % pod
+                    state.task_txn(name, lambda cur: release(cur, why))
                 continue
             if state.now() - observation["deadline"] < STOP_OUTAGE_GRACE_S:
                 continue                                        # metrics are down: keep the deadline, look again next pass
@@ -740,7 +742,8 @@ def due_nrp_stops():
             if running:
                 utilization_band_action(name, stage["id"], pod, line, scheduled=True)
             elif running is False:
-                state.task_txn(name, release)
+                why = "metrics were unavailable and pod %s is no longer running" % pod
+                state.task_txn(name, lambda cur: release(cur, why))
 
 
 def reset_recovered(mine, band_flagged):
@@ -758,5 +761,12 @@ def reset_recovered(mine, band_flagged):
         task = _m_state.task_load(name)
         stage = next((x for x in (task or {}).get("stages", []) if x["id"] == sid), None)
         if stage and stage.get("state") == "running" and (stage.get("nrp_flag_since") or stage.get("nrp_stop_observation")):
-            _m_state.task_txn(name, lambda cur, sid=sid: [_m_state.tstage(cur, sid).pop(k, None)
-                                                            for k in ("nrp_flag_since", "nrp_stop_observation", "nrp_ramp_up_logged")])
+            def recovered(cur, sid=sid, pods=pods):
+                live = _m_state.tstage(cur, sid)
+                stop = live.get("nrp_stop_observation")
+                for k in ("nrp_flag_since", "nrp_stop_observation", "nrp_ramp_up_logged"):
+                    live.pop(k, None)
+                if stop:
+                    _m_state.tev(cur, "NRP safety stop of stage %s (due %s, pod %s) released, nothing deleted: a successful check found the stage's "
+                                 "pod(s) back inside NRP's bands: %s" % (sid, _m_state.iso(stop["deadline"]), stop["pod"], ", ".join(pods)[:120]))
+            _m_state.task_txn(name, recovered)

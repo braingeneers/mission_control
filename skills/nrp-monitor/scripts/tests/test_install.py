@@ -25,7 +25,7 @@ class Install(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             r = install(home, NRP_MONITOR_LABEL="test.nrp-monitor")
             self.assertEqual(r.returncode, 0, r.stderr)
-            for f in ("nrp-monitor", "nrp-watchdog", "nrp-util-check", "nrp-task", "nrp-s3-read"):
+            for f in ("nrp-monitor", "nrp-watchdog", "nrp-util-check", "nrp-task", "nrp-s3-read", "nrp-inbox-hook"):
                 self.assertTrue(os.access(Path(home, ".local/bin", f), os.X_OK), f)
             self.assertTrue(Path(home, "Library/LaunchAgents/test.nrp-monitor.plist").exists())
             version = (HERE.parent / "VERSION").read_text().strip()

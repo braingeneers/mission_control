@@ -1,0 +1,252 @@
+{
+ "about": "Sanitized from one real night: 24 alerts for one T3 chat that stayed busy. Times are seconds from the first registration; names replaced; no text, pods or paths.",
+ "busy_until_s": 23543,
+ "passes_s": [
+  1429,
+  1430,
+  1432,
+  2718,
+  2720,
+  3230,
+  3232,
+  3725,
+  4556,
+  5585,
+  8750,
+  9230,
+  9785,
+  16685,
+  17464,
+  18252,
+  19090
+ ],
+ "tasks": {
+  "task-01": {
+   "step": null,
+   "final": "cancelled",
+   "ended_s": 6830
+  },
+  "task-02": {
+   "step": null,
+   "final": "done",
+   "ended_s": 1108
+  },
+  "task-03": {
+   "step": null,
+   "final": "cancelled",
+   "ended_s": 1347
+  },
+  "task-04": {
+   "step": null,
+   "final": "done",
+   "ended_s": 1261
+  },
+  "task-05": {
+   "step": null,
+   "final": "done",
+   "ended_s": 1310
+  },
+  "task-06": {
+   "step": null,
+   "final": "cancelled",
+   "ended_s": 16220
+  },
+  "task-07": {
+   "step": null,
+   "final": "done",
+   "ended_s": 2313
+  },
+  "task-08": {
+   "step": null,
+   "final": "cancelled",
+   "ended_s": 2450
+  },
+  "task-09": {
+   "step": null,
+   "final": "cancelled",
+   "ended_s": 2597
+  },
+  "task-10": {
+   "step": "step-1",
+   "final": "cancelled",
+   "ended_s": 2657
+  },
+  "task-11": {
+   "step": "step-2",
+   "final": "done",
+   "ended_s": 5286
+  },
+  "task-12": {
+   "step": null,
+   "final": "done",
+   "ended_s": 3110
+  },
+  "task-13": {
+   "step": null,
+   "final": "done",
+   "ended_s": 3179
+  },
+  "task-14": {
+   "step": null,
+   "final": "done",
+   "ended_s": 3604
+  },
+  "task-15": {
+   "step": null,
+   "final": "done",
+   "ended_s": 4500
+  },
+  "task-16": {
+   "step": "step-1",
+   "final": "done",
+   "ended_s": 8494
+  },
+  "task-17": {
+   "step": "step-3",
+   "final": "cancelled",
+   "ended_s": 9155
+  },
+  "task-18": {
+   "step": "step-2",
+   "final": "done",
+   "ended_s": 16202
+  },
+  "task-19": {
+   "step": "step-1",
+   "final": "done",
+   "ended_s": 9591
+  },
+  "task-20": {
+   "step": "step-3",
+   "final": "done",
+   "ended_s": 18147
+  },
+  "task-21": {
+   "step": "step-1",
+   "final": "done",
+   "ended_s": 18963
+  }
+ },
+ "alerts": [
+  {
+   "task": "task-01",
+   "kind": "util_nrp",
+   "queued_s": 1049
+  },
+  {
+   "task": "task-02",
+   "kind": "done",
+   "queued_s": 1108
+  },
+  {
+   "task": "task-03",
+   "kind": "escalation",
+   "queued_s": 1254
+  },
+  {
+   "task": "task-04",
+   "kind": "done",
+   "queued_s": 1261
+  },
+  {
+   "task": "task-05",
+   "kind": "done",
+   "queued_s": 1310
+  },
+  {
+   "task": "task-06",
+   "kind": "util_nrp",
+   "queued_s": 2252
+  },
+  {
+   "task": "task-07",
+   "kind": "done",
+   "queued_s": 2313
+  },
+  {
+   "task": "task-08",
+   "kind": "escalation",
+   "queued_s": 2428
+  },
+  {
+   "task": "task-09",
+   "kind": "escalation",
+   "queued_s": 2546
+  },
+  {
+   "task": "task-10",
+   "kind": "done",
+   "queued_s": 2657
+  },
+  {
+   "task": "task-11",
+   "kind": "util_nrp",
+   "queued_s": 3077
+  },
+  {
+   "task": "task-12",
+   "kind": "done",
+   "queued_s": 3110
+  },
+  {
+   "task": "task-13",
+   "kind": "done",
+   "queued_s": 3179
+  },
+  {
+   "task": "task-14",
+   "kind": "done",
+   "queued_s": 3604
+  },
+  {
+   "task": "task-15",
+   "kind": "done",
+   "queued_s": 4500
+  },
+  {
+   "task": "task-11",
+   "kind": "done",
+   "queued_s": 5287
+  },
+  {
+   "task": "task-16",
+   "kind": "done",
+   "queued_s": 8494
+  },
+  {
+   "task": "task-17",
+   "kind": "done",
+   "queued_s": 9155
+  },
+  {
+   "task": "task-18",
+   "kind": "escalation",
+   "queued_s": 9191
+  },
+  {
+   "task": "task-19",
+   "kind": "done",
+   "queued_s": 9591
+  },
+  {
+   "task": "task-18",
+   "kind": "done",
+   "queued_s": 16202
+  },
+  {
+   "task": "task-20",
+   "kind": "util_nrp",
+   "queued_s": 17448
+  },
+  {
+   "task": "task-20",
+   "kind": "done",
+   "queued_s": 18147
+  },
+  {
+   "task": "task-21",
+   "kind": "done",
+   "queued_s": 18963
+  }
+ ]
+}

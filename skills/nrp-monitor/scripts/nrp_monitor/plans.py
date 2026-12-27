@@ -16,6 +16,21 @@ def plan_dir(pid):
     return _m_state.PLANS / pid
 
 
+def plan_text(pid):
+    """(the saved plan section, None), or (None, why it cannot be used). plan_sync refuses sections above PLAN_MAX, so a larger file is damage."""
+    from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    p = plan_dir(pid) / "plan.md"
+    try:
+        with open(p, "rb") as f:
+            raw = f.read(_m_state.PLAN_MAX + 1)
+        text = raw.decode()
+    except (OSError, UnicodeDecodeError) as e:
+        return None, "the saved plan text %s cannot be read (%s)" % (p, type(e).__name__)
+    if len(raw) > _m_state.PLAN_MAX:
+        return None, "the saved plan text %s is over %d KB" % (p, _m_state.PLAN_MAX >> 10)
+    return (text, None) if text.strip() else (None, "the saved plan text %s is empty" % p)
+
+
 def split_list(v):
     v = (v or "").strip()
     if v.lower() in ("", "none", "-", "[]"):

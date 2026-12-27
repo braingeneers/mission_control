@@ -3,7 +3,7 @@ import argparse
 
 
 def monitor_parser():
-    from . import cli as _m_cli, decisions as _m_decisions, main_chat as _m_main_chat, nrp_task as _m_nrp_task, notify as _m_notify, plan_commands as _m_plan_commands, setup as _m_setup, state as _m_state, task_commands as _m_task_commands, wake as _m_wake
+    from . import cli as _m_cli, decisions as _m_decisions, inbox as _m_inbox, main_chat as _m_main_chat, nrp_task as _m_nrp_task, notify as _m_notify, plan_commands as _m_plan_commands, setup as _m_setup, state as _m_state, task_commands as _m_task_commands, wake as _m_wake
     from .task import registry as _m_task_registry
     ap = argparse.ArgumentParser(description=_m_cli.__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -18,8 +18,21 @@ def monitor_parser():
     x.add_argument("--days", type=float, default=7)
     x.add_argument("--task")
     x.set_defaults(f=_m_decisions.cmd_costs)
+    x = sub.add_parser("inbox", help="this T3 chat's NRP alerts, re-checked now; `inbox ack EVENT --why TEXT` closes one")
+    x.add_argument("--thread", help="T3 thread id or t3-thread:// link (default: this chat)")
+    x.add_argument("--limit", type=int, default=_m_inbox.SHOW_LIMIT)
+    x.add_argument("--peek", action="store_true", help="look without marking anything read or closed")
+    x.add_argument("--json", action="store_true")
+    x.set_defaults(f=_m_inbox.cmd_inbox)
+    x = x.add_subparsers(dest="icmd").add_parser("ack", help="close alerts you have read and handled")
+    x.add_argument("event", nargs="+", help="event id, or its first 6 or more characters")
+    x.add_argument("--thread", default=argparse.SUPPRESS)
+    x.add_argument("--by", choices=("rule", "agent", "coordinator"), default="coordinator", help="who should have handled it")
+    x.add_argument("--why", required=True)
+    x.set_defaults(f=_m_inbox.cmd_inbox_ack)
     x = sub.add_parser("wake-review")
     x.add_argument("name")
+    x.add_argument("--event", help="the wake's event id (or its first 6 or more characters); needed when several wait for a review")
     x.add_argument("--by", choices=("rule", "agent", "coordinator"), required=True)
     x.add_argument("--why", required=True)
     x.set_defaults(f=_m_decisions.cmd_wake_review)

@@ -279,6 +279,10 @@ def cmd_tool(a):
             print("held: step %s (%s)" % x)
         print("plan text: %s   templates: %s   write next TASK files under: %s"
               % (_m_plans.plan_dir(od["plan"]) / "plan.md", _m_plans.plan_dir(od["plan"]) / "files", _m_plans.plan_dir(od["plan"]) / "work"))
+        text, problem = _m_plans.plan_text(od["plan"])       # not every runner has a file reader, so the criteria are printed here
+        if problem:
+            sys.exit("MONITOR FAULT: %s. This says nothing about the step: report STOPPED with this line, not NOT-DONE." % problem)
+        print("\n===== plan text =====\n%s\n===== end of plan text =====" % text.strip())
         return 0
     if c == "next-add":
         return _m_plans.tool_next_add(n, t, rest)

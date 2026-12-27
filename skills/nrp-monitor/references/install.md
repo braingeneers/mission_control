@@ -96,3 +96,16 @@ from the username. Without configuration the monitor tries `kubectl auth whoami`
 If the response cannot supply a DNS-compatible username, set `nrp_username` explicitly.
 Set `kube_context` to override `nautilus`. Run `scripts/install.sh` from the updated
 skill to refresh the binary. Pass `--schedule` to enable or reload the scheduler.
+
+## Inbox hook
+
+`install.sh` copies `nrp-inbox-hook` to `~/.local/bin` but does not enable it. It is used only with `"t3_delivery": "inbox"`
+([operations](operations.md#t3-inbox)). With the owner's approval, add it beside the existing hooks in `~/.claude/settings.json` and
+`~/.codex/hooks.json`, with no matcher so that it runs after every tool:
+
+```json
+{"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/nrp-inbox-hook\"", "timeout": 5}]}]}}
+```
+
+It reads one local file, uses no network, always exits 0, and prints nothing for subagents or for chats without unread alerts. Check it in each
+harness before relying on it: queue a test alert in a scratch `NRP_MONITOR_STATE` and confirm the running chat reports the notice.

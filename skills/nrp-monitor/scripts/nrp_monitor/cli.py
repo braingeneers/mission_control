@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import agents as _m_agents
 from . import cluster as _m_cluster
+from . import inbox as _m_inbox
 from . import legacy as _m_legacy
 from . import main_chat as _m_main_chat
 from . import notify as _m_notify
@@ -76,6 +77,8 @@ def cmd_status(a):
     # --quiet is the session-start hook. Global notices (bad nodes, owner waits, runner usage) go to the one main chat
     # (`nrp-monitor main-chat`); any other chat sees its own items and a pointer to the digest. Plain `status` shows everything.
     here = session_ids()
+    for line in _m_inbox.notice(here):         # first: a stopped scheduler returns early below, and then nothing else tells this chat
+        print(line)
     main = not a.quiet or _m_main_chat.is_main(here)
     hidden = []                                # global notices this chat did not get
 
