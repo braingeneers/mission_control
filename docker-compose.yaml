@@ -1180,7 +1180,7 @@ services:
   # Braingeneers workflow launch and run-monitoring web app.
   # Images are built and pushed from github.com/braingeneers/workflows.
   workflows-backend:
-    image: braingeneers/workflows-backend:20261228-0974566bd743@sha256:7bddb98fccaad18d643405e91d02d33f030e335d26031bf1fd38ffcbed50dfb7
+    image: braingeneers/workflows-backend:20261228-363a4480a426@sha256:a132a6a4183532009ca50983052da0049ec5d2c9f42340fdd3ac704a4c7cabf7
     container_name: workflows-backend
     restart: unless-stopped
     entrypoint: /secrets/entrypoint-secrets-setup.sh
@@ -1237,7 +1237,7 @@ services:
         condition: service_healthy
 
   workflows:
-    image: braingeneers/workflows-frontend:20261228-0974566bd743@sha256:ebe85ea482d88dc693f5b1b154aeebac7ce58b622abc3680a924d7e5ff5470bc
+    image: braingeneers/workflows-frontend:20261228-363a4480a426@sha256:11fd06d02bd501ce3b5bcd72e1a7cd7892cf20d698f6c88c94470a00de721e2c
     container_name: workflows
     restart: unless-stopped
     expose:
