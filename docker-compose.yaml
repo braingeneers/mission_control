@@ -210,7 +210,7 @@ services:
 
   accounts-console:
     profiles: [keycloak-pilot]
-    image: braingeneers/accounts-console:20261223-55a1bac14e1b@sha256:b2d3b4e4dbcb651b91475f38b74b020d8b7d8754f1b958e9a66c8cf79ae014bd
+    image: braingeneers/accounts-console:20261228-1a60f9dae081@sha256:9cfa8983a24c21cec97368b7bd4324a36ab7ebb0b9f897bd929afb4fc5243f44
     restart: unless-stopped
     command:
       - gunicorn
