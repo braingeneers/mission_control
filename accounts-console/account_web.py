@@ -1,7 +1,7 @@
 """Per-person service settings. All actions validate current server-side access."""
 from time import time
 
-from flask import abort, g, redirect, render_template, request, url_for
+from flask import abort, g, make_response, redirect, render_template, request, url_for
 
 import github_store
 from github_web import add_link_routes
@@ -9,7 +9,7 @@ import membership
 
 
 def add_account_routes(app, audit, keycloak, lab, approver, origin, github_login, require_manager):
-    add_link_routes(app, audit, keycloak, lab, origin, github_login)
+    add_link_routes(app, audit, keycloak, lab, approver, origin, github_login)
 
     def target_access(subject):
         own = subject == g.actor["id"]
@@ -29,12 +29,14 @@ def add_account_routes(app, audit, keycloak, lab, approver, origin, github_login
             archived = audit.is_archived(db, subject)
             profile = membership.lookup(db, subject)
             link = github_store.get(db, subject)
+            owner_eligible = own and membership.can_link_owner(
+                audit, db, subject, designated=approver in groups)
             uncertain = g.approver and (subject in audit.uncertain_admissions(db)
                                         or (lab in groups and profile.level == "revoked"))
         admitted = lab in groups
         active = admitted and not archived and membership.verified(target)
         full = active and profile.level == "full"
-        return render_template(
+        response = make_response(render_template(
             "person.html", target=target, admitted=admitted, self_view=own, archived=archived,
             uncertain=uncertain, lab=lab,
             level=profile.level if admitted or profile.level != "legacy" else None,
@@ -42,8 +44,15 @@ def add_account_routes(app, audit, keycloak, lab, approver, origin, github_login
             can_change_level=active and not own and g.approver and profile.level != "revoked",
             github_enabled=g.github_enabled, github=github_store.describe(
                 link, enabled=g.github_enabled, full=full, manager=g.approver, self_view=own,
-                designated=g.designated, grants_paused=g.github_paused),
-        )
+                designated=g.designated, grants_paused=g.github_paused,
+                owner_eligible=active and owner_eligible),
+        ))
+        # Poll only the clean detail URL for a short time. Never reload the
+        # OAuth callback or keep refreshing an offline worker indefinitely.
+        if (own and g.github_enabled and link and link["state"] == "owner_check"
+                and link["due"] is not None and time() - link["due"] < 20):
+            response.headers["Refresh"] = "3"
+        return response
 
     def check_edit(subject):
         if not g.approver or g.actor["id"] == subject or request.headers.get("Origin") != origin:

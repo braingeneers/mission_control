@@ -348,6 +348,31 @@ username in **My access**, verifies it on GitHub, and accepts GitHub's
 GitHub currently grants [Write by default across the organization's repositories](https://docs.github.com/en/organizations/managing-user-access-to-your-organizations-repositories/managing-repository-roles/setting-base-permissions-for-an-organization).
 The one-month delay applies to Accounts management only.
 
+### Verify an existing organization owner
+
+Use the admitted CILogon profile you intend to keep. Eligible managers
+appointed to `lab-approvers`, including existing unclassified approvers,
+can verify their own owner account if they have no other link or GitHub
+grant. This path needs no early exception or membership approval.
+
+1. Open [Accounts](https://accounts.braingeneers.gi.ucsc.edu/) → **My access**.
+   Under **Link an existing owner account**, check the lab email, enter the
+   GitHub username and select **Verify with GitHub**. Stop if the page offers
+   **Connect GitHub** instead. That action starts the ordinary membership flow.
+2. Sign in to the matching GitHub account. Accounts uses the public profile
+   and checks the same numeric ID for an active direct owner role using a
+   separate installation token restricted to **Members** read access.
+3. Look for **Owner linked**, the verified username, numeric ID and time.
+   The page refreshes briefly and also offers **Refresh status**. An incomplete
+   check can be retried. An unconfirmed ID expires after ten minutes.
+
+The link records the identity at verification time. It grants no permissions.
+It stays with the same Accounts profile through subsequent role changes,
+revocation and archive. Accounts will neither invite this ID nor manage
+or remove its membership. Check the two events in **Access history** and
+confirm the owner's role independently. Use a different consenting nonmember
+for an explicitly approved invitation, cancellation, acceptance and removal test.
+
 ### Register the two applications
 
 Use [organization settings](https://github.com/organizations/braingeneers/settings/profile)
@@ -430,30 +455,42 @@ the new credential at the provider. File presence alone cannot establish
 that a previous credential was replaced. Recreate both processes after a
 change to the shared Accounts client or group settings.
 
-Before enabling the integration, confirm a named pilot and approval for
-membership changes. Capture a private SQLite online backup of `/state/audit.sqlite`
-in `accounts-console-state`, verify `PRAGMA integrity_check` on the copy and
-preserve it outside the checkout. Accounts adds tables and columns at
-startup. Earlier invitation rows default to legacy access without GitHub.
+### Activate the staged GitHub pilot
 
-1. Recreate `oauth2-proxy-keycloak` for its protected callback rule. Recreate
-   `service-proxy` with the **current complete overlay sequence** and unchanged
-   edge image for the bind-mounted Accounts log policy. Preserve the running
-   portal, Service Logs and bearer paths. An unauthenticated HTTPS GET to
-   `/connect/github/callback` must return 401 without a login redirect.
-2. Include the GitHub overlay and `--profile keycloak-pilot`. Run the worker
-   image with `python -m github_worker --check` in a one-off container with
-   dependencies disabled to verify the exact installation, organization
-   ID `44212691`, permissions and private invitation visibility. This checks
-   provider reads only. Recreate `accounts-console` before starting the
-   single `accounts-github-worker`. Use targeted `up -d --no-deps --pull never
-   --force-recreate --wait`. Worker health measures the processing loop.
-3. Run `python -m github_worker --inventory` inside the worker for a private
-   roster comparison by verified numeric ID. Review unmatched members and
-   owners without inferring matches from usernames or email addresses.
-   Use the designated pilot to verify linking, cancellation, acceptance,
-   ordinary membership, removal, confirmed absence and audit history.
-   Check the gateway and both existing sign-in paths after the change.
+The GI operator runs this once from the live Mission Control checkout after
+staging and agreeing on the pilot account. Choose a quiet window. Recreating
+the shared edge briefly interrupts other sites. Avoid Accounts edits during
+the backup and cutover. The overlay also includes GitHub in **all new full
+grants and invitations**. Hold those until the membership trial is approved.
+
+```bash
+git pull --ff-only && python3 scripts/activate-accounts-github.py
+```
+
+The [activation script](../scripts/activate-accounts-github.py) preserves
+the shared edge's running Compose file order and checks both proxy images.
+It pulls the common Accounts image, snapshots `/state/audit.sqlite` online
+to a private file under `~/.local/state/mission-control/accounts-backups/`
+and checks integrity and foreign keys. Keep this backup private. It contains
+identities and access history. A one-off `python -m github_worker --check`
+verifies the pinned installation, organization ID `44212691`, invitation
+visibility and read-only owner listing before service changes.
+
+The script recreates only `oauth2-proxy-keycloak` and `service-proxy` before
+checking that an anonymous HTTPS GET to `/connect/github/callback` returns
+401 with no redirect and a `no-referrer` policy. It then recreates
+`accounts-console`, starts a single `accounts-github-worker` and checks the
+callback again. Accounts adds the membership tables and invitation fields
+at startup. Older invitations retain legacy access without GitHub.
+If any step fails, inspect the running services before retrying. An existing
+worker or GitHub record requires review before further activation.
+
+Verify both sign-in paths, bearer access, Service Logs and the token portal
+after the change. Worker health measures the loop. Use the
+[owner test](#verify-an-existing-organization-owner) to check interactive
+OAuth. Run `python -m github_worker --inventory` inside the worker for a
+private roster comparison by verified numeric ID. Review unmatched members
+and owners without inferring matches from usernames or email addresses.
 
 ### Review and recovery
 
@@ -481,10 +518,20 @@ Use `python -m accounts_admin pause-github --by david` inside the console
 to stop new connections and invitations while allowing removals and
 already submitted operations to settle. New lab approvals during a pause
 exclude GitHub. Review queued work and provider state before `resume-github`.
-To stop all provider traffic, stop the worker. To withdraw the integration,
-recreate the same Accounts image without the GitHub overlay. It retains
-removal requests for the worker to process when re-enabled. Keep the
-membership and audit volume. Older images do not enforce guest and
-waiting-period rules. After restoring a backup, keep the worker stopped,
-compare the snapshot with Keycloak and a fresh read-only inventory,
-resolve stale intent and review pending removals before enabling writes.
+To withdraw the integration, stop the worker and recreate the console
+**on the same image** without the GitHub overlay. Leave the protected proxy
+paths in place. Keep the membership and audit volume. Older images cannot
+interpret the owner states and may process a link as a managed grant.
+Do not downgrade either process against this volume.
+
+```bash
+docker compose --profile keycloak-pilot -f docker-compose.yaml -f docker-compose.accounts-github.yaml \
+  stop accounts-github-worker &&
+docker compose --profile keycloak-pilot -f docker-compose.yaml \
+  up -d --no-deps --pull never --force-recreate --wait accounts-console
+```
+
+Removal requests remain queued until the worker resumes. After restoring a
+backup, keep the worker stopped. Compare the snapshot with Keycloak and a
+fresh read-only inventory. Resolve stale intent and review pending removals
+before enabling writes.

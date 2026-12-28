@@ -31,8 +31,9 @@ def configured_org():
 class Worker:
     """One process per Accounts state volume. Never hold a DB lock across GitHub calls."""
 
-    def __init__(self, audit, keycloak, lab, github):
+    def __init__(self, audit, keycloak, lab, github, *, approver=None):
         self.audit, self.keycloak, self.lab, self.github = audit, keycloak, lab, github
+        self.approver = approver
         self.blocked_until = 0
         self.next_sweep = 0
         self.members = []
@@ -77,11 +78,14 @@ class Worker:
             current = github_store.get(db, row["subject"])
             return current["revision"] == row["revision"]
 
-    def _delay(self, row, error):
-        now = int(time.time())
+    def _respect_rate_limit(self, error):
         retry = getattr(error, "retry_after", None)
         if retry is not None or getattr(error, "status", None) == 429:
-            self.blocked_until = now + max(60, retry or 0)
+            self.blocked_until = int(time.time()) + max(60, retry or 0)
+
+    def _delay(self, row, error):
+        now = int(time.time())
+        self._respect_rate_limit(error)
         due = max(self.blocked_until, now + min(3600, 30 * 2 ** min(7, row["failures"])))
         with self.audit.connection() as db:
             changed = db.execute("""
@@ -146,8 +150,7 @@ class Worker:
                 self._save(sending, "missing" if sending["wanted"] else "off", sent=True)
             else:
                 self._save(sending, "uncertain", delay=60, sent=True)
-            if error.retry_after or error.status == 429:
-                self.blocked_until = int(time.time()) + max(60, error.retry_after or 0)
+            self._respect_rate_limit(error)
             return
         self._save(sending, "pending", delay=PENDING_INTERVAL, managed=True, invitation_id=invitation, sent=True)
 
@@ -179,6 +182,47 @@ class Worker:
     def _review(self, row, state="review"):
         self._save(row, state, delay=MEMBER_INTERVAL, managed=row["managed"],
                    invitation_id=row["invitation_id"])
+
+    def _verify_owner(self, row):
+        """Confirm an OAuth identity without entering membership reconciliation."""
+        subject = row["subject"]
+        state = "owner_error"
+        designated = False
+        try:
+            if not github_store.owner_check_expired(row):
+                record = self.github.membership(row["login"], read_only=True)
+                if (record and record["state"] == "active" and record["role"] == "admin"
+                        and record["direct_membership"] and not record["enterprise_teams_providing_indirect_membership"]
+                        and record["user"]["id"] == row["account_id"]):
+                    user = self.keycloak.user(subject)
+                    groups = self.keycloak.user_groups(subject) if membership.verified(user) else set()
+                    designated = (self.approver in groups and self.lab in groups
+                                  and user.get("id") == subject and self.keycloak.is_linked(subject))
+                    state = "owner"
+                else:
+                    state = "owner_denied"
+        except (GitHubError, KeycloakError) as error:
+            self._respect_rate_limit(error)
+            logging.warning("Owner verification failed (%s, status %s)", type(error).__name__, error.status)
+
+        # Discard unconfirmed IDs so another profile can prove its own login.
+        # A changed grant or a newer sign-in wins over an old response.
+        with self.audit.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if state == "owner" and (
+                github_store.owner_check_expired(row) or github_store.paused(db)
+                or not membership.can_link_owner(self.audit, db, subject, designated=designated)
+            ):
+                state = "owner_error"
+            confirmed = state == "owner"
+            changed = db.execute("""
+                UPDATE github_access SET state=?, account_id=?, login=?, checked_at=?, due=NULL, revision=revision+1
+                WHERE subject=? AND revision=? AND state='owner_check' AND wanted=0 AND managed=0
+            """, (state, row["account_id"] if confirmed else None, row["login"] if confirmed else None,
+                  int(time.time()), subject, row["revision"])).rowcount
+            if changed:
+                action = f"link owner ID {row['account_id']}" if confirmed else "verify owner"
+                self.audit._record(db, ACTOR, {"id": subject}, "GitHub", action, github_store.STATUS[state][0])
 
     def _reconcile(self, row):
         if row["wanted"] and not self._eligible(row["subject"], row["revision"]):
@@ -266,12 +310,15 @@ class Worker:
             return False
         with self.audit.connection() as db:
             row = db.execute("""
-                SELECT * FROM github_access WHERE due<=? AND account_id IS NOT NULL
+                SELECT * FROM github_access WHERE due<=? AND account_id IS NOT NULL AND state != 'owner'
                     AND (NOT ? OR wanted=0 OR state NOT IN ('check','adopting'))
                 ORDER BY wanted, due, subject LIMIT 1
             """, (now, github_store.paused(db))).fetchone()
         if row is None:
             return False
+        if row["state"] == "owner_check":
+            self._verify_owner(row)
+            return True
         try:
             self._reconcile(dict(row))
         except (GitHubError, KeycloakError) as error:
@@ -295,13 +342,14 @@ def main():
         return
     if args.check:
         github.invitations()
-        github.members(role="admin")
-        print("Verified the braingeneers GitHub App installation and invitation visibility.")
+        github.members(role="admin", read_only=True)
+        print("Verified the braingeneers GitHub App installation, invitation visibility and read-only owner lookup.")
         return
     audit = configured_audit()
     with Path(audit.path).with_suffix(".worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        worker = Worker(audit, configured_keycloak(), group_settings()[0], github)
+        lab, approver, _ = group_settings()
+        worker = Worker(audit, configured_keycloak(), lab, github, approver=approver)
         heartbeat = Path(audit.path).with_suffix(".worker.heartbeat")
         while True:
             heartbeat.touch()

@@ -106,6 +106,7 @@ accounts-console-push:
 
 accounts-compose-test:
 	python3 scripts/test-accounts-compose-contract.py
+	python3 -B scripts/test-accounts-activation.py
 	python3 scripts/test-accounts-github-callback.py
 
 lit-map-compose-test:

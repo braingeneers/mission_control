@@ -17,7 +17,7 @@ def compare(github, db):
         row["account_id"]: dict(row)
         for row in db.execute(
             """SELECT account_id, login, subject, state, wanted, managed
-               FROM github_access WHERE account_id IS NOT NULL"""
+               FROM github_access WHERE account_id IS NOT NULL AND state != 'owner_check'"""
         )
     }
     inventory = []

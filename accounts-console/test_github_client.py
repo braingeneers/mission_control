@@ -130,6 +130,48 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(user.args, ("GET", "https://api.github.com/user/101"))
         self.assertEqual(user.kwargs["headers"]["Authorization"], "Bearer fixture-installation-token")
 
+    def test_owner_proof_never_reuses_or_replaces_the_cached_write_token(self):
+        read = self.token | {"token": "owner-proof", "permissions": {"members": "read", "metadata": "read"}}
+        self.setup_token(response(200, self.account), response(200, self.installation), response(201, read),
+                         response(200, self.membership | {"role": "admin"}), response(200, self.account))
+        self.org.user(101)
+        self.assertEqual(self.org.membership("Test-Member", read_only=True)["role"], "admin")
+        self.org.user(101)
+        _, _, before, installation, token, proof, after = self.request.call_args_list
+        self.assertEqual(installation.args[0], "GET")
+        self.assertEqual(token.args, ("POST", "https://api.github.com/app/installations/200/access_tokens"))
+        self.assertEqual(token.kwargs["json"], {"permissions": {"members": "read"}})
+        self.assertEqual(proof.args, ("GET", "https://api.github.com/orgs/braingeneers/memberships/Test-Member"))
+        self.assertEqual(proof.kwargs["headers"]["Authorization"], "Bearer owner-proof")
+        self.assertEqual(before.kwargs["headers"]["Authorization"], after.kwargs["headers"]["Authorization"])
+
+    def test_read_only_lookup_fails_closed_on_excess_permissions_or_masked_membership(self):
+        for permissions in ({"members": "write"}, {"members": "read", "contents": "read"}, None):
+            self.request.reset_mock()
+            self.request.side_effect = [
+                response(200, self.installation), response(201, self.token | {"permissions": permissions}),
+            ]
+            with self.subTest(permissions=permissions), self.assertRaises(GitHubError):
+                self.org.membership("Test-Member", read_only=True)
+            self.assertEqual(self.request.call_count, 2)
+        self.request.reset_mock()
+        self.request.side_effect = [
+            response(200, self.installation), response(201, self.token | {"permissions": {"members": "read"}}),
+            response(404),
+        ]
+        with self.assertRaises(GitHubError):
+            self.org.membership("Test-Member", read_only=True)
+        self.assertEqual(self.request.call_count, 3)
+
+    def test_read_only_owner_roster_checks_the_scoped_token_once_across_pages(self):
+        self.request.side_effect = [
+            response(200, self.installation), response(201, self.token | {"permissions": {"members": "read"}}),
+            response(200, [self.account], {"Link": '<https://example.net/next>; rel="next"'}), response(200, []),
+        ]
+        self.assertEqual(self.org.members(role="admin", read_only=True), [self.account])
+        self.assertEqual(self.request.call_args_list[1].kwargs["json"], {"permissions": {"members": "read"}})
+        self.assertEqual([c.args[0] for c in self.request.call_args_list], ["GET", "POST", "GET", "GET"])
+
     def test_installation_bad_id_permission_or_suspension_rejected(self):
         for change in ({"id": 201}, {"app_id": 101}, {"target_id": 301},
                        {"target_type": "User"}, {"suspended_at": "time"},

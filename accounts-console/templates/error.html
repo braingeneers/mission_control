@@ -2,5 +2,9 @@
 {% block title %}{{ title }}{% endblock %}
 {% block content %}
 <div class="heading"><div><h1>{{ title }}</h1><p>{{ detail }}</p></div></div>
-{% if not hide_return %}<a class="button" href="{{ url_for('directory') }}">Back to lab access</a>{% endif %}
+{% if request.endpoint in ('github_connect', 'github_callback') and g.actor and g.actor.id %}
+<a class="button" href="{{ url_for('person', subject=g.actor.id) }}#github-heading">Back to My access</a>
+{% elif not hide_return %}
+<a class="button" href="{{ url_for('directory') }}">Back to lab access</a>
+{% endif %}
 {% endblock %}
