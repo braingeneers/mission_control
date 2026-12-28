@@ -15,6 +15,12 @@ and reads only the published tree. It uses the file owner ID 0 and backup
 group 1000 with Linux capabilities dropped to read both root-only publications
 and group-readable snapshots without making those files world-readable.
 
+The two Docker volumes can share a disk. The S3 copy provides off-host
+recovery. Preserve the bucket policy denying anonymous object access under
+`services/replicated/` and anonymous requests to list that prefix. Broader
+listings can still expose object names. Keep credentials and sensitive
+details out of filenames. Signed access follows the existing bucket policy.
+
 The image reads NRP credentials directly from
 `/secrets/prp-s3-credentials/credentials`, mounts `/replicated` read-only, and
 stores its lock and latest run status under `/local/replicated-volume-backup`.

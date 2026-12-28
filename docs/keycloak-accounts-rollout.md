@@ -139,7 +139,11 @@ docker compose exec -T secret-fetcher sh -ec '
 
 ## Activate and test
 
-Pull the published revision and console image first. Recreate the shared
+Use this section only for a **new, empty installation**. On the existing
+GI pilot use [the Accounts restart](#activate-the-staged-github-pilot).
+The one-time `init` command prepares the two service directories before
+dropping privileges. It refuses to overwrite an existing database.
+Recreate the shared
 edge during a quiet window so it picks up the new vhost bind mount. Confirm
 the currently running edge image matches the configured local image before
 recreation. The new session cookie requires pilot users to sign in again.
@@ -147,6 +151,7 @@ recreation. The new session cookie requires pilot users to sign in again.
 ```bash
 git pull --ff-only &&
 docker compose --profile keycloak-pilot pull accounts-console &&
+docker compose --profile keycloak-pilot run --rm --no-deps -T --user 0:0 accounts-console python -m accounts_storage init &&
 docker compose --profile keycloak-pilot up -d --no-deps --pull never --wait accounts-console &&
 docker compose up -d --no-deps --pull never --force-recreate --wait service-proxy &&
 docker compose --profile keycloak-pilot up -d --no-deps --pull never --force-recreate --wait oauth2-proxy-keycloak
@@ -189,8 +194,7 @@ Keep the audit volume and realm records for review.
 Changes in the console apply to Keycloak. During the Auth0 rollback window,
 mirror production access changes in Auth0 and confirm both sides before
 switching ordinary routes. Use pilot accounts for the initial tests.
-Membership history is local to the console's Docker volume. Include
-`accounts-console-state` when moving the service to another host.
+Keep the [Accounts database](#accounts-storage) when changing hosts.
 
 To withdraw the preview:
 
@@ -455,35 +459,82 @@ the new credential at the provider. File presence alone cannot establish
 that a previous credential was replaced. Recreate both processes after a
 change to the shared Accounts client or group settings.
 
+### Accounts storage
+
+The console and worker share `/local/accounts-console/audit.sqlite`.
+Both run as UID 10001 and refuse to start with a missing database. The
+console takes a SQLite online backup at startup and each UTC midnight.
+It checks integrity and foreign keys, clears temporary GitHub sign-in proofs
+from the copy and publishes a standalone file by atomic rename. A failed
+snapshot leaves the prior slot intact and retries after five minutes.
+
+The 30 files under `/replicated/accounts-console/` use the same UTC epoch
+day modulo 30 as [PostgreSQL](../sql-db/README.md#backups-and-restore).
+Choose `audit-rotation-NN.sqlite` by modification time. The existing
+[nightly sync](../replicated-volume-backup/README.md) copies these files
+off-host. They contain identities and access history. Keycloak's realm and
+signing material live in its separate [broker database](keycloak-pilot-rollout.md).
+
+To take an extra snapshot, run
+`docker compose --profile keycloak-pilot exec -T accounts-console python -m accounts_storage backup`.
+This refreshes today's slot. For recovery, stop both writers, preserve the
+current directory and validate the selected snapshot on an isolated copy
+with SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+Restore the standalone file into a clean `/local/accounts-console` directory
+owned by 10001:10001 with directory mode 0700 and file mode 0600. Never
+reuse journal or WAL files from a different database. Follow the
+[reconciliation checks](#review-and-recovery) before restarting the worker.
+
 ### Activate the staged GitHub pilot
 
-The GI operator runs this once from the live Mission Control checkout after
-staging and agreeing on the pilot account. Choose a quiet window. Recreating
+Run `dcrestart accounts` from the operator workstation after staging
+and agreeing on the pilot account. Choose a quiet window for the **first**
+update of the original GI pilot. Recreating
 the shared edge briefly interrupts other sites. Avoid Accounts edits during
-the backup and cutover. The overlay also includes GitHub in **all new full
+the move. The overlay also includes GitHub in **all new full
 grants and invitations**. Hold those until the membership trial is approved.
 
-```bash
-git pull --ff-only && python3 scripts/activate-accounts-github.py
-```
+The [restart script](../scripts/restart-accounts.py) also runs directly
+from the GI checkout with `git pull --ff-only && python3 scripts/restart-accounts.py`.
+It detects the original `accounts-console-state` mount. Only this initial
+move activates the staged pilot automatically. On a fresh installation,
+use `--activate-github` explicitly for the first activation.
 
-The [activation script](../scripts/activate-accounts-github.py) preserves
-the shared edge's running Compose file order and checks both proxy images.
-It pulls the common Accounts image, snapshots `/state/audit.sqlite` online
-to a private file under `~/.local/state/mission-control/accounts-backups/`
-and checks integrity and foreign keys. Keep this backup private. It contains
-identities and access history. A one-off `python -m github_worker --check`
+First activation preserves the shared edge's running Compose file order
+and checks both proxy images. The script pulls the common Accounts image
+and checks the OAuth files, database integrity and unresolved changes as
+the application user. A one-off `python -m github_worker --check`
 verifies the pinned installation, organization ID `44212691`, invitation
 visibility and read-only owner listing before service changes.
 
 The script recreates only `oauth2-proxy-keycloak` and `service-proxy` before
 checking that an anonymous HTTPS GET to `/connect/github/callback` returns
-401 with no redirect and a `no-referrer` policy. It then recreates
+401 with no redirect and a `no-referrer` policy. For the original volume
+it stops the sole writer, copies the database from the read-only legacy
+mount, rechecks the copy and installs it only if the target is absent.
+The original volume stays intact. The script then recreates
 `accounts-console`, starts a single `accounts-github-worker` and checks the
 callback again. Accounts adds the membership tables and invitation fields
 at startup. Older invitations retain legacy access without GitHub.
-If any step fails, inspect the running services before retrying. An existing
-worker or GitHub record requires review before further activation.
+
+Later `dcrestart accounts` updates the console and its running worker
+together. It preserves the active overlay, leaves a paused worker stopped
+and skips the proxies. Use Ctrl-C to leave the log stream.
+
+If first activation is interrupted, inspect the containers, mounts and
+database before retrying. With no local copy and the original volume still
+attached, start the original console with `docker start <old-container-id>`
+if stopped, then retry. If a verified local copy exists, keep the legacy
+writer stopped. Confirm the old console has accepted no later writes and
+that both proxy checks passed. For an interrupted first start only, finish
+the missing consumers in order from the GI checkout. If the worker ever
+ran, inspect its state and pending intent before enabling it again.
+
+```bash
+pilot=(docker compose --profile keycloak-pilot -f docker-compose.yaml -f docker-compose.accounts-github.yaml)
+"${pilot[@]}" up -d --no-deps --pull never --wait accounts-console &&
+"${pilot[@]}" up -d --no-deps --pull never --wait accounts-github-worker
+```
 
 Verify both sign-in paths, bearer access, Service Logs and the token portal
 after the change. Worker health measures the loop. Use the
