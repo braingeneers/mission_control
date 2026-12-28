@@ -54,6 +54,22 @@ Common user locations for other hosts are `~/.copilot/skills`,
 `~/.gemini/skills`, and `~/.cursor/skills`. Actual application configuration
 takes precedence over these examples.
 
+## Recovering a router older than the gh 2.108 fix
+
+GitHub CLI 2.108 adds `github-repo-id` to installed skill metadata. A router
+from before December 2026 rejects every download made with that gh as
+"Local instructions modified", including its own update. Replace the router
+once by hand; later updates then work with any gh version:
+
+```bash
+mv ~/.claude/skills/braingeneers-one ~/.claude/.braingeneers-one-old
+gh skill install braingeneers/mission_control skills/braingeneers-one --dir ~/.claude/skills
+python3 ~/.claude/skills/braingeneers-one/scripts/suite.py status --table
+```
+
+If status then reports the router as a modified copy, run
+`suite.py reset braingeneers-one` once. Delete the old copy after checking.
+
 ## Helper behavior
 
 - `status --table` lists local entries and absent catalog members with their

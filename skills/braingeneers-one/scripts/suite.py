@@ -33,7 +33,9 @@ finally:
 
 
 ONE = Path(__file__).resolve().parents[1]
-TRACKING = {"github-repo", "github-ref", "github-tree-sha", "github-path", "github-pinned"}
+# Fields gh skill install writes into SKILL.md metadata. gh 2.108 added github-repo-id;
+# list it so installs from older and newer gh both verify against the upstream header.
+TRACKING = {"github-repo", "github-repo-id", "github-ref", "github-tree-sha", "github-path", "github-pinned"}
 
 
 class Failure(Exception):

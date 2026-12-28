@@ -42,6 +42,7 @@ class MaintenanceTest(unittest.TestCase):
         patch.object(suite, "scheduler_command", return_value=False).start()
         patch.object(suite, "api", side_effect=self.api).start()
         patch.object(suite, "command", side_effect=self.command).start()
+        self.gh_repo_id = None
         self.manager = suite.Suite(self.root, self.base / "state", self.catalog)
 
     def source(self, name, version):
@@ -65,6 +66,8 @@ class MaintenanceTest(unittest.TestCase):
                                       "github-ref": "refs/heads/main", "github-tree-sha": tree}
                 if pinned:
                     header["metadata"]["github-pinned"] = pinned
+                if self.gh_repo_id:
+                    header["metadata"]["github-repo-id"] = self.gh_repo_id
                 content = ("---\n" + suite.yaml.safe_dump(header) + "---\n\n" + body).encode()
             file = folder / relative
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -110,6 +113,17 @@ class MaintenanceTest(unittest.TestCase):
         rows = self.manager.status()["results"]
         self.assertEqual(rows[1]["status"], "current")
         self.assertEqual(rows[2]["status"], "not installed")
+
+    def test_newer_gh_repo_id_metadata_installs_and_enrolls(self):
+        # gh 2.108 writes github-repo-id into SKILL.md metadata; gh 2.100 does not.
+        self.gh_repo_id = "630601787"
+        self.assertEqual(self.manager.install("example")["status"], "installed")
+        self.assertEqual(self.manager.status()["results"][1]["status"], "current")
+        self.write_install(self.root, "missing", 1)
+        self.assertEqual(self.manager.status()["results"][2]["status"], "current")
+        self.gh_repo_id = None
+        self.latest_version = 2
+        self.assertEqual(self.manager.install("example", update=True)["status"], "updated")
 
     def test_unknown_but_pristine_install_is_verified_then_updatable(self):
         self.write_install(self.root, "example", 1)
