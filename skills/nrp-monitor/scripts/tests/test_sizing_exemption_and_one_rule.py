@@ -174,6 +174,7 @@ def test_resize_advice_never_applies_a_multiplier_to_the_flag_line(monitor):
     advice = monitor.resize_advice('LOW p cpu 0.1/1 (10%) mem 2.1/5Gi (42%, max 2.1)')
     assert 'limit = max(1.15 x P, P + 300 MiB)' in advice and 'request = limit / 1.2' in advice
     assert 'smallest whole number of cores' in advice and '4Gi' not in advice and '3Gi' not in advice
+    assert "never lowers CPU below the manifest's request" in advice
 
 
 RETIRED = [re.compile(p) for p in (r'(?:x|×|\*)\s?1\.5\b(?!\s*[,;)\]])', r'\b1\.5\s?(?:x|×|\*)\s', r'working-set peak', r'ceil\(\s*(?:need|peak)\b[^)]*1\.5',

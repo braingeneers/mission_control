@@ -235,8 +235,8 @@ def gpu_flag_action(n, sid, pod, line):
         def count_failures(cur):
             nonlocal fails
             stage_ = _m_state.tstage(cur, sid)
-            if not failed:                                  # any readable history ends every pod's run of failures
-                stage_.pop("gpu_query_failures", None)
+            if not failed:                                  # a readable history ends only this pod's run of failures
+                stage_.get("gpu_query_failures", {}).pop(pod, None)
                 return
             seen = stage_.setdefault("gpu_query_failures", {})
             last, now_ = seen.get(pod), _m_state.now()
@@ -674,6 +674,22 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     details += "; " + cpu_note
     if not canary and any(c and c["needs_coordinator"] for c in cpu_info.values()):
         may_restart = False
+    if may_restart and not canary and not s.get("sizing_applied"):     # a canary's exempt size ends NRP's checks: allowed
+        # A low-CPU flag is answered only by a lower CPU request: a limit or memory change would restart and reset the clock for nothing.
+        low = next(((float(use), float(req)) for key, use, req, _, _ in _m_state.FLAG_RES.findall(line)     # req: the pod's live request
+                    if key == "cpu" and float(use) < _m_config.util_policy().get("cpu_band", [.2, 1.5])[0] * float(req)), None)
+        rss = re.search(r"\brss [\d.]+Gi (\d+)%", line)           # memory is judged on the lower of working set and RSS
+        memory_low = any(key == "mem" and min(int(pct), int(rss.group(1)) if rss else int(pct))
+                         < 100 * _m_config.util_policy().get("memory_band", [.2, 1.5])[0]
+                         for key, _, _, pct, _ in _m_state.FLAG_RES.findall(line))
+        memory_cut = memory_low and restart_shrinks_memory(           # flagged memory that does shrink still restarts
+            {c["name"]: c.get("resources", {}) for c in cs},
+            {name: {"requests": {"memory": v["memory"]}} for name, v in sizes.items()})
+        if low and not memory_cut and sum(_m_sizing.cpu_quantity(v["cpu"]) for v in sizes.values()) >= low[1] - 1e-9:
+            may_restart = False
+            info = cpu_info[cs[0]["name"]] or {}
+            details = "Low-CPU flag, not restarted (no lower CPU request): request %g, last-10-minute use %g, peak %s, cap %s cores. %s" % (
+                low[1], low[0], "unknown" if info.get("peak") is None else "%g" % info["peak"], info.get("cap", "unknown"), details)
     shadow_utilization(t, s, pod, line, "legacy resize/restart" if may_restart else "coordinator review")
     live_resources = {c["name"]: c.get("resources", {}) for c in cs}
     proposed_resources = {name: {k: {field: values.get(field if k == "requests" else field + "_limit") for field in ("cpu", "memory")

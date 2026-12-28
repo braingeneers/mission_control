@@ -405,3 +405,24 @@ def test_unreadable_submitted_memory_counts_as_different(monitor):
     m.task_txn('sample', lambda t: t['stages'][0].update(submitted_resources=[{'name': 'worker', 'requests': bad, 'limits': bad}]))
     with patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
         assert m.utilization_restart('sample', 'a', '3', '10Gi')[0] and kc.called
+
+
+def test_low_cpu_flag_without_a_lower_request_wakes_once_and_keeps_the_clock(monitor):
+    m = monitor
+    running(m, True)
+    set_resources(m, '4', '4', nrp_flag_since=9999)
+    evidence = {'right_gi': 5, 'right_limit_gi': 6, 'need_gi': 4}       # a memory cut alone is no reason to restart either
+    line = 'LOW work-17-abc cpu 0.7/4 (18%) mem 6/10Gi (60%) rule=nrp'
+    with patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'now', return_value=10000), \
+         patch.object(m, 'namespace_offenders', return_value=[]), patch.object(m, 'memory_low_evidence', return_value=evidence), \
+         patch.object(m._modules['sizing'], 'thanos_peak_cpu', return_value=2.0), \
+         patch.object(m._modules['sizing'], 'thanos_mean_cpu', return_value=0.9), \
+         patch.object(m, 'thanos_query', return_value=[]), patch.object(m, 'save_task_logs'), \
+         patch.object(m, 'delete_owned_job') as kc, patch.object(m, 'queue_task_webhook', return_value='w') as wake, \
+         patch.object(m, 'push'):
+        for _ in range(2):
+            m.utilization_band_action('sample', 'a', 'work-17-abc', line)
+    s = m.task_load('sample')['stages'][0]
+    assert not kc.called and s['state'] == 'running' and s['nrp_flag_since'] == 9999
+    assert wake.call_count == 1
+    assert 'request 4, last-10-minute use 0.7, peak 2, cap 4.5 cores' in wake.call_args.kwargs['summary']

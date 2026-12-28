@@ -53,7 +53,7 @@ def resize_advice(line):
         elif kind == "cpu":
             if use < req:
                 out.append("cpu %g: limit at least measured peak x 1.10, request the smallest whole number of cores that "
-                           "gives it (limit 1.2 x, equal from 100 pods; never below the mean rounded up to 0.1); no peak: keep the manifest's CPU; above max(1 core, mean / 0.2): ask the coordinator" % req)
+                           "gives it (limit 1.2 x, equal from 100 pods; never below the mean rounded up to 0.1); the monitor never lowers CPU below the manifest's request; no peak: keep the manifest's CPU; above max(1 core, mean / 0.2): ask the coordinator" % req)
         else:
             out.append("gpu at %s%% of %g GPU: run on CPU or bundle more work per GPU" % (pct, req))
     return "; ".join(out) or "see the flag line"

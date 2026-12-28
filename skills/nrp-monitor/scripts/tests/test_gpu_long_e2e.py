@@ -399,3 +399,20 @@ def test_gpu_query_failures_over_30_minutes_apart_are_not_consecutive(env, gap, 
     env.m.task_txn(env.name, lambda t: t["stages"][0]["gpu_query_failures"][POD].update(ts=env.m.now() - gap))
     run_pass(env)
     assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+def test_gpu_another_pods_readable_query_keeps_the_failure_count(env):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)                   # both seen warm
+    query = env.m.thanos_query
+    other = POD + "-b"
+    line = "LOW %s gpu 0%% (gpu 0, A100)" % POD
+    run_pass(env)
+    act = env.m._modules["util"].gpu_flag_action
+    for i in range(3):
+        env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+        act(env.name, "a", POD, line)
+        if i < 2:
+            env.patch.setattr(env.m, "thanos_query", query)
+            act(env.name, "a", other, line)
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "failed"
