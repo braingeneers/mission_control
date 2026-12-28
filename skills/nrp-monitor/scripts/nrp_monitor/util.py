@@ -680,14 +680,19 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
                     if key == "cpu" and float(use) < _m_config.util_policy().get("cpu_band", [.2, 1.5])[0] * float(req)), None)
         rss = re.search(r"\brss [\d.]+Gi (\d+)%", line)           # memory is judged on the lower of working set and RSS
         memory_low = any(key == "mem" and min(int(pct), int(rss.group(1)) if rss else int(pct))
-                         < 100 * _m_config.util_policy().get("memory_band", [.2, 1.5])[0]
+                         <= 100 * _m_config.util_policy().get("memory_band", [.2, 1.5])[0]    # printed rounded: 19.6% shows as 20%
                          for key, _, _, pct, _ in _m_state.FLAG_RES.findall(line))
         live = {c["name"]: c for c in _m_stage_jobs.submitted_size(s)}       # exact values, not the line's two decimals
         def change(name, kind, key):                                          # proposed minus submitted; None when not comparable
             new = sizes[name][key if kind == "requests" else key + "_limit"]
             old = live.get(name, {}).get(kind, {}).get(key)
             read = _m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes
-            return read(new) - read(old) if new and old else None
+            if not (new and old):
+                return None
+            try:
+                return read(new) - read(old)
+            except (ValueError, TypeError):                                   # unreadable: counts as growth, so the old path runs
+                return float("inf")
         memory = [(kind, change(name, kind, "memory")) for name in sizes for kind in ("requests", "limits")]
         cpu_changes = [change(name, "requests", "cpu") for name in sizes]
         grows = any((d or 0) > 0 for _, d in memory) or sum(d or 0 for d in cpu_changes) > 1e-9

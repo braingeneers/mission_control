@@ -442,3 +442,33 @@ def test_low_cpu_judged_on_the_submitted_request_not_the_flag_line(monitor, requ
          patch.object(m, 'save_task_logs'), patch.object(m, 'push'):
         m.utilization_band_action('sample', 'a', 'work-17-abc', 'LOW work-17-abc cpu 0.3/2 (15%) mem 6/10Gi (60%) rule=nrp')
     assert rs.called == restarted
+
+
+@pytest.mark.parametrize('old_memory,mem', [('10240Mi', '2/10Gi (20%)'), ('1Pi', '6/10Gi (60%)'), ('1e10', '6/10Gi (60%)')])
+def test_low_cpu_keeps_the_old_restart_for_rounded_or_unreadable_memory(monitor, old_memory, mem):
+    m = monitor
+    running(m, True)
+    set_resources(m, '2', '2400m')
+    size = {'cpu': '2', 'memory': old_memory}
+    m.task_txn('sample', lambda t: t['stages'][0].update(submitted_resources=[{'name': 'worker', 'requests': size, 'limits': size}]))
+    with patch.object(m._modules['sizing'], 'cpu_sizing', return_value={
+            'request': '2000m', 'limit': '2400m', 'peak': 1.0, 'mean': .3, 'cap': 2, 'reason': '', 'needs_coordinator': False}), \
+         patch.object(m, 'utilization_restart', return_value=(True, 'ok')) as rs, \
+         patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'now', return_value=10000), \
+         patch.object(m, 'namespace_offenders', return_value=[]), patch.object(m, 'thanos_query', return_value=[{'value': [0, '0.3']}]), \
+         patch.object(m, 'memory_low_evidence', return_value={'right_gi': 5, 'right_limit_gi': 6, 'need_gi': 4}), \
+         patch.object(m, 'save_task_logs'), patch.object(m, 'push'):
+        m.utilization_band_action('sample', 'a', 'work-17-abc', 'LOW work-17-abc cpu 0.3/2 (15%%) mem %s rule=nrp' % mem)
+    assert rs.called
+
+
+def test_one_pods_flag_error_does_not_stop_the_other_pods(monitor):
+    m = monitor
+    running(m, True)
+    lines = ''.join('LOW %s age 30m, 10m mean: cpu 0.1/2 (5%%) [NRP violation] rule=nrp\n' % p for p in ('p1', 'p2'))
+    with patch.object(m, 'my_pods', return_value={'p1': 'j', 'p2': 'j'}), patch.object(m, 'gpu_long_pass'), \
+         patch.object(m, 'acct_alarm'), patch.object(m, 'task_of_job', return_value=('sample', 'a')), \
+         patch('subprocess.run', return_value=SimpleNamespace(returncode=4, stdout=lines, stderr='')), \
+         patch.object(m, 'task_pod_flag', side_effect=[TypeError('boom'), None]) as flag:
+        m.check_pods(SimpleNamespace(fake_util=None, dry_run=False), {'pods': {}, 'strikes': {}, 'errors': 0})
+    assert [c.args[3] for c in flag.call_args_list] == ['p1', 'p2']

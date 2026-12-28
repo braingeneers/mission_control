@@ -98,3 +98,5 @@ Weaker: a CPU request between 20% and 40% used is no longer flagged or refused.
   Exceptions that still restart: a sizing canary's exempt-size restart, and a flag also low on memory whose memory request shrinks.
 - GPU history failures: a readable query clears only that pod's count (replaces "any readable query clears the stage's counts").
 - The resize note says the monitor never lowers CPU below the manifest's request.
+- Review fixes: a printed memory percent at the band floor (rounded) counts as memory-low; an unreadable submitted quantity
+  counts as growth (old restart path); an error on one pod's flag is logged and the other pods are still checked.
