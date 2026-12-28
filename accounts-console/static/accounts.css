@@ -39,7 +39,8 @@ button { cursor: pointer; }
 .button:hover, button:hover { border-color: var(--accent); }
 input[type="search"], input[type="email"], input[type="text"], select { padding: .45rem .6rem; border: 1px solid #415560; background: var(--background); color: var(--text); border-radius: .4rem; font: inherit; font-size: .875rem; width: min(13rem, 100%); }
 .search input[type="search"] { width: 100%; min-width: 0; }
-.table-wrap { overflow-x: auto; }
+/* Keep the table's absolutely positioned labels inside its scroll area. */
+.table-wrap { position: relative; overflow-x: auto; }
 .table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 table { width: 100%; border-collapse: collapse; text-align: left; font-size: .9rem; }
 thead { background: #131d24; }
