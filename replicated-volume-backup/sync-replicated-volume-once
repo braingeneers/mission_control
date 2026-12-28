@@ -51,6 +51,7 @@ echo "Using NRP endpoint: ${nrp_endpoint}"
 
 set +e
 "$aws_cli" --endpoint-url "$nrp_endpoint" s3 sync "${source_dir}/" "$destination" \
+    --no-follow-symlinks \
     --exclude ".*" \
     --exclude "*/.*" \
     --exclude "*.tmp" \

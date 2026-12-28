@@ -33,6 +33,7 @@ grep -Fx -- '--endpoint-url' "$args_log" >/dev/null
 grep -Fx -- 'https://example.invalid' "$args_log" >/dev/null
 grep -Fx -- "${source_dir}/" "$args_log" >/dev/null
 grep -Fx -- 's3://braingeneersdev/services/replicated/' "$args_log" >/dev/null
+grep -Fx -- '--no-follow-symlinks' "$args_log" >/dev/null
 grep -Fx -- '.*' "$args_log" >/dev/null
 grep -Fx -- '*/.*' "$args_log" >/dev/null
 grep -Fx -- '*.tmp' "$args_log" >/dev/null

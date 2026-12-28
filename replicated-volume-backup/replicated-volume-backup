@@ -3,20 +3,24 @@ set -eu
 
 state_dir="${REPLICATED_SYNC_STATE_DIR:-/local/replicated-volume-backup}"
 
-prepare_state_dir() {
-    install -d -o backup -g backup "$state_dir"
+run_backup() {
+    # Producers also publish root-owned 0600 files. Match their owner and the
+    # backup group without granting a general filesystem permission override.
+    install -d -o backup -g backup -m 0770 "$state_dir"
+    # Keep the old scheduler's lock inode, including installations with umask 077.
+    if [ -f "$state_dir/sync.lock" ] && [ ! -L "$state_dir/sync.lock" ]; then
+        chmod g+r "$state_dir/sync.lock"
+    fi
+    exec setpriv --regid backup --clear-groups --bounding-set=-all --no-new-privs "$@"
 }
 
 command="${1:-schedule}"
 case "$command" in
     schedule)
-        prepare_state_dir
-        exec su-exec backup:backup \
-            supercronic /etc/replicated-volume-backup/crontab
+        run_backup supercronic /etc/replicated-volume-backup/crontab
         ;;
     sync)
-        prepare_state_dir
-        exec su-exec backup:backup sync-replicated-volume
+        run_backup sync-replicated-volume
         ;;
     healthcheck)
         exec replicated-volume-backup-healthcheck
