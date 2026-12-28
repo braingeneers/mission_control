@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 import time
 
 
+OWNER_CHECK_TTL = 600
+
+
 def initialize(db):
     db.execute("""
         CREATE TABLE IF NOT EXISTS github_access (
@@ -51,12 +54,64 @@ def unresolved(row):
     return bool(row and (row["wanted"] or row["managed"] or row["state"] in ("sending", "uncertain", "review")))
 
 
+def owner_check_expired(row):
+    return bool(row and row["state"] == "owner_check" and row["due"] + OWNER_CHECK_TTL <= time.time())
+
+
+def expire_owner_checks(audit, db):
+    """Release stale reservations even if the worker is offline or rate limited."""
+    now = int(time.time())
+    expired = db.execute("""
+        UPDATE github_access SET state='owner_error', account_id=NULL, login=NULL,
+            checked_at=?, due=NULL, revision=revision+1
+        WHERE state='owner_check' AND wanted=0 AND managed=0 AND due<=?
+        RETURNING subject
+    """, (now, now - OWNER_CHECK_TTL))
+    for row in expired:
+        audit._record(db, {"id": "accounts-console", "email": ""}, {"id": row["subject"]}, "GitHub",
+                      "verify owner", "Expired")
+
+
+def can_start_owner_link(row):
+    """A proof of an existing owner role cannot replace a grant or a linked ID."""
+    if not row:
+        return True
+    if unresolved(row):
+        return False
+    return owner_check_expired(row) or (row["account_id"] is None and row["state"] in (
+        "off", "owner_link", "owner_denied", "owner_error",
+    ))
+
+
+def start_owner_link(db, subject):
+    # Give the OAuth proof its own revision, even on a retry. A concurrent
+    # membership request must never be able to consume this callback.
+    db.execute("""
+        INSERT INTO github_access(subject, wanted, state) VALUES (?, 0, 'owner_link')
+        ON CONFLICT(subject) DO UPDATE SET state='owner_link', account_id=NULL, login=NULL, revision=revision+1,
+            checked_at=NULL, due=NULL, failures=0
+    """, (subject,))
+
+
 def request(db, subject, grant):
     """Change the desired entitlement. Never infer ownership from a login."""
     row = get(db, subject)
     if not row:
         if grant:
             db.execute("INSERT INTO github_access(subject, wanted, state) VALUES (?, 1, 'link')", (subject,))
+        return
+    if row["state"] == "owner":
+        # This ID was linked for attribution only. Even a later full lab
+        # grant or withdrawal cannot make it a managed organization member.
+        return
+    if row["state"].startswith("owner_"):
+        # Invalidate a pending proof. A new membership grant requires a new
+        # OAuth sign-in, never the ID from an unfinished owner check.
+        db.execute("DELETE FROM github_authorizations WHERE subject=?", (subject,))
+        db.execute("""
+            UPDATE github_access SET account_id=NULL, login=NULL, wanted=?, state=?,
+                due=NULL, failures=0, checked_at=NULL, revision=revision+1 WHERE subject=?
+        """, (grant, "link" if grant else "off", subject))
         return
     if bool(row["wanted"]) == grant:
         return
@@ -84,6 +139,11 @@ def request(db, subject, grant):
 
 STATUS = {
     "off": ("Off", "No managed GitHub access."),
+    "owner_link": ("Ready to link", "Sign in to verify an existing organization owner account."),
+    "owner_check": ("Checking owner role", "GitHub sign-in succeeded. Accounts is checking the owner role in braingeneers. If this takes more than ten minutes, refresh to try again."),
+    "owner": ("Owner linked", "GitHub confirmed this account was a braingeneers owner when checked. Accounts does not manage this membership."),
+    "owner_denied": ("Owner not verified", "GitHub did not confirm an active, direct owner of braingeneers. No account was linked or invited."),
+    "owner_error": ("Verification incomplete", "Accounts could not finish the owner check. No account was linked or invited. Try signing in again."),
     "link": ("Ready to connect", "Verify the GitHub account to request organization membership."),
     "check": ("Checking membership", "Accounts will check for existing membership before inviting this account."),
     "sending": ("Sending invitation", "Waiting for GitHub to confirm the invitation."),
@@ -105,16 +165,24 @@ STATUS = {
 
 
 def label(row):
+    if owner_check_expired(row):
+        return STATUS["owner_error"][0]
     if row and row["failures"]:
         return "Removal delayed" if not row["wanted"] else "Check delayed"
     return STATUS[row["state"] if row else "off"][0]
 
 
-def describe(row, *, enabled, full, manager, self_view, designated=False, grants_paused=False):
+def describe(row, *, enabled, full, manager, self_view, designated=False, grants_paused=False,
+             owner_eligible=False):
     state = row["state"] if row else "off"
+    unconfirmed = state == "owner_check"
+    if owner_check_expired(row):
+        state = "owner_error"
     wanted = bool(row and row["wanted"])
+    owner_form = enabled and self_view and owner_eligible and can_start_owner_link(row)
+    owner_check = state == "owner_check"
     actions = []
-    if manager and not self_view:
+    if manager and not self_view and state != "owner" and not unconfirmed:
         if enabled and full and not wanted and not unresolved(row):
             actions.append(("grant", "Enable GitHub"))
         if enabled and full and wanted and designated and state == "existing":
@@ -128,16 +196,19 @@ def describe(row, *, enabled, full, manager, self_view, designated=False, grants
     detail = STATUS[state][1]
     if row and row["failures"]:
         detail = "The last check failed. Accounts will retry. " + detail
-    if grants_paused:
+    if grants_paused and state != "owner":
         detail = "New GitHub grants are paused. The worker continues to process removals."
-    elif not enabled:
+    elif not enabled and state != "owner":
         detail = "GitHub is paused. Removals are saved and will run when processing resumes. Verify outstanding access before closing this account."
     return dict(
-        present=row is not None, login=row["login"] if row else None, account_id=row["account_id"] if row else None,
+        present=row is not None, login=row["login"] if row and not unconfirmed else None,
+        account_id=row["account_id"] if row and not unconfirmed else None,
         revision=row["revision"] if row else 0,
-        label=label(row), detail=detail, actions=actions,
+        label="Ready to link" if owner_form and state == "off" else label(row), detail=detail, actions=actions,
+        owner_form=owner_form, owner_check=owner_check, owner_linked=state == "owner",
         can_connect=enabled and full and self_view and wanted and state == "link",
-        warning=bool(row and (row["failures"] or state in ("uncertain", "protected", "outside", "missing", "review"))),
+        warning=bool(row and (row["failures"] or state in ("uncertain", "protected", "outside", "missing", "review",
+                                                           "owner_denied", "owner_error"))),
         checked_at=(datetime.fromtimestamp(row["checked_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                     if row and row["checked_at"] else None),
         pending=state == "pending", active=state == "active",

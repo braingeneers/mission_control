@@ -20,6 +20,8 @@
 <p class="notice">Your lab access is active. <a href="{{ url_for('person', subject=g.actor.id) }}#github-heading">Connect GitHub</a> to join the braingeneers organization.</p>
 {% elif own_github == 'pending' %}
 <p class="notice">Your GitHub invitation is ready. <a href="https://github.com/braingeneers" rel="noreferrer">Open GitHub to accept</a> within seven days.</p>
+{% elif own_github == 'owner_link' %}
+<p class="notice">Already an owner of braingeneers on GitHub? <a href="{{ url_for('person', subject=g.actor.id) }}#github-heading">Link your owner account</a> without changing membership.</p>
 {% endif %}
 {% if uncertain %}
 <p class="notice warning" role="status">Lab access needs review for {{ uncertain }} {{ 'person' if uncertain == 1 else 'people' }}. Open the flagged account or check access history before retrying.</p>

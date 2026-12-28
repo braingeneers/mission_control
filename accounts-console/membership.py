@@ -79,6 +79,13 @@ def lookup(connection, subject):
     return Member(*row) if row else Member()
 
 
+def can_link_owner(audit, db, subject, *, designated):
+    """Only an existing designated manager can request this read-only proof."""
+    return (designated and lookup(db, subject).can_manage(designated)
+            and not audit.is_archived(db, subject)
+            and not audit.has_unresolved_access_change(db, subject))
+
+
 def prepare(connection, subject):
     # Commit before the remote grant. An uncertain Keycloak result must
     # never let a new (possibly guest) account fall back to legacy access.

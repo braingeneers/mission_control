@@ -1,4 +1,4 @@
-"""Link one verified GitHub ID to the currently signed-in full member."""
+"""Verify the signed-in person's GitHub ID for membership or an owner link."""
 import base64
 import hashlib
 import os
@@ -36,12 +36,21 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def add_link_routes(app, audit, keycloak, lab, origin, login):
-    def check_eligible(db, subject):
-        if (github_store.paused(db) or membership.lookup(db, subject).level != "full" or audit.is_archived(db, subject)
-                or audit.has_pending_removal(db, subject)):
+def add_link_routes(app, audit, keycloak, lab, approver, origin, login):
+    def check_eligible(db, subject, *, designated, purpose=None):
+        if github_store.paused(db) or audit.is_archived(db, subject) or audit.has_pending_removal(db, subject):
             abort(403)
         row = github_store.get(db, subject)
+        # Only the initial POST selects a purpose. Callbacks are bound to the
+        # stored state and revision, never to a query parameter or user ID.
+        if purpose == "owner" or (purpose is None and row and row["state"] == "owner_link"):
+            if not membership.can_link_owner(audit, db, subject, designated=designated):
+                abort(403)
+            if not github_store.can_start_owner_link(row):
+                abort(409)
+            return row
+        if membership.lookup(db, subject).level != "full":
+            abort(403)
         if not row or not row["wanted"] or row["state"] != "link" or row["account_id"] is not None:
             abort(409)
         return row
@@ -50,6 +59,10 @@ def add_link_routes(app, audit, keycloak, lab, origin, login):
     def github_connect():
         if not login or request.headers.get("Origin") != origin:
             abort(403)
+        purpose = request.form.get("purpose", "membership")
+        if (purpose not in ("membership", "owner") or len(request.form.getlist("purpose")) > 1
+                or len(request.form.getlist("login")) > 1):
+            abort(400)
         try:
             handle = validate_login(request.form.get("login", "").strip())
         except ValueError:
@@ -60,7 +73,11 @@ def add_link_routes(app, audit, keycloak, lab, origin, login):
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         with audit.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = check_eligible(db, subject)
+            github_store.expire_owner_checks(audit, db)
+            row = check_eligible(db, subject, designated=g.designated, purpose=purpose)
+            if purpose == "owner":
+                github_store.start_owner_link(db, subject)
+                row = github_store.get(db, subject)
             now = int(time())
             db.execute("DELETE FROM github_authorizations WHERE expires<=? OR subject=?", (now, subject))
             db.execute("""
@@ -83,7 +100,7 @@ def add_link_routes(app, audit, keycloak, lab, origin, login):
         # browser or signed-in user cannot consume the legitimate callback.
         with audit.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = check_eligible(db, subject)
+            row = check_eligible(db, subject, designated=g.designated)
             flow = db.execute("""
                 SELECT * FROM github_authorizations WHERE subject=? AND revision=?
                   AND state_digest=? AND browser_digest=? AND expires>?
@@ -105,22 +122,32 @@ def add_link_routes(app, audit, keycloak, lab, origin, login):
             return render_template("error.html", title="Different GitHub account",
                                    detail="Sign in with the username you entered and try again."), 409
 
-        if (not membership.verified(keycloak.user(subject)) or not keycloak.is_linked(subject)
-                or lab not in keycloak.user_groups(subject)):
+        user = keycloak.user(subject)
+        groups = keycloak.user_groups(subject) if membership.verified(user) and user.get("id") == subject else set()
+        if lab not in groups or not keycloak.is_linked(subject):
             abort(403)
         with audit.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = check_eligible(db, subject)
+            row = check_eligible(db, subject, designated=approver in groups)
             if row["revision"] != flow["revision"] or flow["expires"] <= time():
                 abort(409)
-            if db.execute("SELECT 1 FROM github_access WHERE account_id=?", (identity["id"],)).fetchone():
+            github_store.expire_owner_checks(audit, db)
+            existing = db.execute("SELECT state FROM github_access WHERE account_id=?", (identity["id"],)).fetchone()
+            if existing and existing["state"] == "owner_check":
+                return render_template("error.html", title="GitHub verification in progress",
+                                       detail="Wait for the previous check to finish before trying again."), 409
+            if existing:
                 return render_template("error.html", title="GitHub account already linked",
                                        detail="Ask a lab administrator to review the existing link."), 409
+            owner = row["state"] == "owner_link"
             db.execute("""
-                UPDATE github_access SET account_id=?, login=?, state='check', revision=revision+1, due=?
+                UPDATE github_access SET account_id=?, login=?, state=?, revision=revision+1, due=?
                 WHERE subject=?
-            """, (identity["id"], identity["login"], int(time()), subject))
-            audit._record(db, g.actor, g.actor, "GitHub", "link account", "Applied")
+            """, (identity["id"], identity["login"], "owner_check" if owner else "check", int(time()), subject))
+            if owner:
+                audit._record(db, g.actor, g.actor, "GitHub", "verify owner", "Queued")
+            else:
+                audit._record(db, g.actor, g.actor, "GitHub", "link account", "Applied")
         response = redirect(url_for("person", subject=subject), code=303)
         response.delete_cookie(COOKIE, secure=True, httponly=True, samesite="Lax")
         return response

@@ -196,13 +196,16 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
                 row = github_store.get(connection, g.actor["id"])
                 if row and row["wanted"]:
                     own_github = row["state"]
+                elif (github_store.can_start_owner_link(row)
+                      and access.can_link_owner(audit, connection, g.actor["id"], designated=g.designated)):
+                    own_github = "owner_link"
         if g.approver:
             with audit.connection() as connection:
                 uncertain = audit.uncertain_admissions(connection)
                 levels = dict(connection.execute("SELECT subject,level FROM lab_membership"))
                 uncertain.update(subject for subject in active if levels.get(subject) == "revoked")
                 github_status = {row["subject"]: github_store.label(row)
-                                 for row in connection.execute("SELECT subject,state,failures,wanted FROM github_access")}
+                                 for row in connection.execute("SELECT subject,state,failures,wanted,due FROM github_access")}
         users = []
         counts = {"all": 0, "members": 0, "pending": 0, "invitations": len(invite_rows), "deleted": 0}
         for user in keycloak.users():

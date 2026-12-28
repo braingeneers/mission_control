@@ -78,5 +78,5 @@ class SetupTests(TestCase):
                 patch("github_worker.configured_audit") as audit:
             main()
             self.assertEqual([call[0] for call in provider.return_value.method_calls], ["invitations", "members"])
-            provider.return_value.members.assert_called_once_with(role="admin")
+            provider.return_value.members.assert_called_once_with(role="admin", read_only=True)
             audit.assert_not_called()

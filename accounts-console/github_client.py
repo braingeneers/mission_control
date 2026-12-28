@@ -146,8 +146,8 @@ class GitHubLogin:
         return _identity(_json(profile, dict))
 
 
-def _allowed_permissions(permissions):
-    return permissions in ({"members": "write"}, {"members": "write", "metadata": "read"})
+def _allowed_permissions(permissions, members="write"):
+    return permissions in ({"members": members}, {"members": members, "metadata": "read"})
 
 
 def _invitation(value):
@@ -186,9 +186,12 @@ class GitHubOrg:
         if identity["id"] != self.organization_id or identity["login"].lower() != ORG:
             raise GitHubError()
 
-    def _installation_token(self):
+    def _installation_token(self, *, read_only=False):
         with self._token_lock:
-            if self._token and self._expires > time.time() + 60:
+            # Owner proofs use a separate, downscoped token. Never give the
+            # proof a cached write token or use its read token for a mutation.
+            permission = "read" if read_only else "write"
+            if not read_only and self._token and self._expires > time.time() + 60:
                 return self._token
             now = int(time.time())
             assertion = jwt.encode(
@@ -214,9 +217,9 @@ class GitHubOrg:
             self._check_org(installation.get("account"))
             data = _json(_request(
                 "POST", API + path + "/access_tokens", 201, token=assertion,
-                json={"permissions": {"members": "write"}},
+                json={"permissions": {"members": permission}},
             ), dict)
-            if not _allowed_permissions(data.get("permissions")):
+            if not _allowed_permissions(data.get("permissions"), permission):
                 raise GitHubError()
             try:
                 expires = datetime.fromisoformat(data["expires_at"])
@@ -227,7 +230,10 @@ class GitHubOrg:
                     raise ValueError()
             except (KeyError, ValueError, TypeError, OverflowError, OSError):
                 raise GitHubError() from None
-            self._token = _secret(data.get("token"))
+            token = _secret(data.get("token"))
+            if read_only:
+                return token
+            self._token = token
             self._expires = expires.timestamp()
             return self._token
 
@@ -250,13 +256,15 @@ class GitHubOrg:
             raise GitHubError()
         return identity
 
-    def membership(self, login: str) -> dict | None:
+    def membership(self, login: str, *, read_only=False) -> dict | None:
         login = validate_login(login)
-        token = self._installation_token()
+        token = self._installation_token(read_only=read_only)
         try:
             response = self._api("GET", f"{ORG_PATH}/memberships/{login}", token=token)
         except GitHubError as exc:
-            if exc.status != 404:
+            # An owner proof needs a positive match. Never look at anyone
+            # else's invitations or infer absence from a masked 404 for it.
+            if exc.status != 404 or read_only:
                 raise
             # GitHub masks permission failures as 404. Verify both organization
             # identity and working nonpublic Members access before accepting it.
@@ -286,15 +294,16 @@ class GitHubOrg:
             "enterprise_teams_providing_indirect_membership": indirect,
         }
 
-    def members(self, role="all") -> list[dict]:
+    def members(self, role="all", *, read_only=False) -> list[dict]:
         """Read organization membership, including nonpublic members."""
         if role not in ("all", "admin"):
             raise ValueError("Invalid GitHub membership role filter.")
         members = []
         ids = set()
+        token = self._installation_token(read_only=True) if read_only else None
         for page in range(1, 1001):
             response = self._api(
-                "GET", f"{ORG_PATH}/members",
+                "GET", f"{ORG_PATH}/members", token=token,
                 params={"role": role, "page": page, "per_page": 100},
             )
             for raw in _json(response, list):

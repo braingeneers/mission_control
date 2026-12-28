@@ -70,18 +70,20 @@ tbody th { font-weight: 650; }
 select { width: auto; max-width: 100%; }
 td > form + .button { margin-top: .35rem; }
 .approval-controls { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
-.detail-panel { max-width: 46rem; min-width: 0; padding: clamp(1rem, 3vw, 1.6rem); }
+.detail-panel { max-width: 46rem; min-width: 0; overflow-wrap: anywhere; padding: clamp(1rem, 3vw, 1.6rem); }
 .detail-panel h2 { margin: 0 0 1rem; font-size: 1.25rem; }
 .account-details { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: .65rem 1.5rem; margin: 0; }
 .account-details dt { color: var(--muted); }
 .account-details dd { margin: 0; overflow-wrap: anywhere; }
 .account-details .status { white-space: normal; }
 .detail-controls { margin-top: 1.2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.detail-controls h3 { margin: 0; font-size: 1.05rem; }
 .detail-controls form + form { margin-top: 1rem; }
 .detail-controls form p { margin: 0 0 .65rem; }
 .detail-controls button { white-space: normal; text-align: left; }
-.connect { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; margin-top: .85rem; }
-.connect label { font-size: .9rem; font-weight: 650; }
+.connect { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .45rem .6rem; margin-top: 1rem; }
+.connect label { grid-column: 1 / -1; font-size: .9rem; font-weight: 650; }
+.connect input[type="text"] { width: 100%; min-width: 0; }
 .service-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
 .service-actions form + form { margin-top: 0; }
 .warning, .caution { color: var(--warn); }
@@ -90,5 +92,6 @@ td > form + .button { margin-top: .35rem; }
   select, input[type="search"], input[type="email"], input[type="text"] { min-height: 44px; }
   .account-details { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
   .account-details dd + dt { margin-top: .5rem; }
-  .connect { align-items: flex-start; flex-direction: column; }
+  .connect { grid-template-columns: minmax(0, 1fr); }
+  .connect button { text-align: center; }
 }

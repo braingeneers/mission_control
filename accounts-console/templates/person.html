@@ -59,27 +59,40 @@
   {% endif %}
 </section>
 {% if show_github %}
-<section class="panel detail-panel{% if self_view and (github.can_connect or github.pending) %} next-action{% endif %}" aria-labelledby="github-heading">
+<section class="panel detail-panel{% if self_view and (github.can_connect or github.pending or github.owner_form or github.owner_check or github.owner_linked) %} next-action{% endif %}" aria-labelledby="github-heading">
   <h2 id="github-heading">GitHub</h2>
   <dl class="account-details">
     {% if github.login %}
+    {% if github.owner_linked %}
+    <dt>Username at verification</dt><dd>{{ github.login }}</dd>
+    {% else %}
     <dt>GitHub username</dt><dd><a href="https://github.com/{{ github.login }}" rel="noreferrer">{{ github.login }}</a></dd>
+    {% endif %}
     <dt>GitHub ID</dt><dd><code>{{ github.account_id }}</code></dd>
     {% endif %}
-    <dt>Access status</dt><dd><span class="status{% if github.warning or github.pending %} pending{% elif github.active %} active{% endif %}">{{ github.label }}</span></dd>
+    <dt>{{ 'Link status' if github.owner_form or github.owner_check or github.owner_linked else 'Access status' }}</dt><dd><span class="status{% if github.warning or github.pending or github.owner_check %} pending{% elif github.active or github.owner_linked %} active{% endif %}">{{ github.label }}</span></dd>
     {% if github.checked_at %}<dt>Last checked</dt><dd>{{ github.checked_at }}</dd>{% endif %}
   </dl>
-  {% if github.detail and not github.can_connect %}<p{% if github.warning %} class="warning"{% endif %}>{{ github.detail }}</p>{% endif %}
+  {% if github.detail and not github.can_connect and (not github.owner_form or github.warning) %}<p{% if github.warning %} class="warning" role="alert"{% endif %}>{{ github.detail }}</p>{% endif %}
+  {% if self_view and github.owner_check %}
+  <p><a href="{{ url_for('person', subject=target.id) }}#github-heading">Refresh status</a></p>
+  {% endif %}
   {% if self_view and github.pending %}
   <p><a class="button" href="https://github.com/braingeneers" rel="noreferrer">Open braingeneers on GitHub</a></p>
   {% endif %}
-  {% if github.can_connect %}
+  {% if github.can_connect or github.owner_form %}
     <div class="detail-controls">
+      {% if github.owner_form %}
+      <h3>Link an existing owner account</h3>
+      <p id="github-owner-note">Sign in to GitHub to verify your owner role in <strong>braingeneers</strong>. The link stays with <strong>{{ target.email }}</strong>, even after archiving. Your permissions stay the same.</p>
+      {% else %}
       <p>Sign in to GitHub to verify your username and receive an invitation to braingeneers. Joining gives you Write access across the organization’s repositories.</p>
+      {% endif %}
       <form class="connect" method="post" action="{{ url_for('github_connect') }}">
+        {% if github.owner_form %}<input type="hidden" name="purpose" value="owner">{% endif %}
         <label for="github-login">GitHub username</label>
-        <input type="text" name="login" id="github-login" required maxlength="39" autocomplete="username" autocapitalize="none" spellcheck="false">
-        <button class="primary">Connect GitHub</button>
+        <input type="text" name="login" id="github-login" required maxlength="39" autocomplete="username" autocapitalize="none" spellcheck="false"{% if github.owner_form %} aria-describedby="github-owner-note"{% endif %}>
+        <button class="primary">{{ 'Verify with GitHub' if github.owner_form else 'Connect GitHub' }}</button>
       </form>
     </div>
   {% endif %}

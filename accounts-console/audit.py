@@ -13,10 +13,15 @@ class AccountArchived(ValueError):
     pass
 
 
-APPROVAL_EVIDENCE = """(
-    (action IN ('grant', 'accept invitation') AND outcome != 'Rejected')
-    OR (action = 'revoke' AND outcome IN ('Applied', 'Unknown'))
-)"""
+# A verified owner was admitted even if the original appointment predated
+# Accounts. Keep the profile with its linked ID on archive, never delete it
+# as a pending sign-in after an external group change.
+ADMITTED_SUBJECTS = """
+    SELECT subject FROM membership_events
+    WHERE (action IN ('grant', 'accept invitation') AND outcome != 'Rejected')
+       OR (action = 'revoke' AND outcome IN ('Applied', 'Unknown'))
+    UNION SELECT subject FROM github_access WHERE state='owner'
+"""
 
 
 def timestamp():
@@ -160,17 +165,12 @@ class Audit:
 
     def has_admission_history(self, connection, subject):
         return connection.execute(f"""
-            SELECT 1 FROM membership_events
-            WHERE subject = ? AND {APPROVAL_EVIDENCE}
-            LIMIT 1
+            SELECT 1 FROM ({ADMITTED_SUBJECTS}) WHERE subject = ? LIMIT 1
         """, (subject,)).fetchone() is not None
 
     def admitted_subjects(self):
         with self.connection() as connection:
-            return {row["subject"] for row in connection.execute(f"""
-                SELECT DISTINCT subject FROM membership_events
-                WHERE {APPROVAL_EVIDENCE}
-            """)}
+            return {row["subject"] for row in connection.execute(ADMITTED_SUBJECTS)}
 
     def has_pending_removal(self, connection, subject):
         return connection.execute("""
