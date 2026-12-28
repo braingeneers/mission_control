@@ -92,7 +92,8 @@ Weaker: a CPU request between 20% and 40% used is no longer flagged or refused.
   (it also failed before these changes).
 
 ## 7. Third follow-up (these replace the matching lines above)
-- Low-CPU band flag, stage without a sizing record: if the proposed CPU request is not below the flag line's request, no
+- Low-CPU band flag, stage without a sizing record: if nothing needs to grow (memory request or limit, CPU request) and the CPU request is not below the
+  submitted one (`stage_jobs.submitted_size`: submitted_resources, else sizing_applied, else manifest), no
   restart, `nrp_flag_since` kept, one coordinator wake with request, last-10-minute use, peak and cap. The grace stop is unchanged.
   Exceptions that still restart: a sizing canary's exempt-size restart, and a flag also low on memory whose memory request shrinks.
 - GPU history failures: a readable query clears only that pod's count (replaces "any readable query clears the stage's counts").

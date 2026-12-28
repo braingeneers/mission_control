@@ -675,21 +675,29 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     if not canary and any(c and c["needs_coordinator"] for c in cpu_info.values()):
         may_restart = False
     if may_restart and not canary and not s.get("sizing_applied"):     # a canary's exempt size ends NRP's checks: allowed
-        # A low-CPU flag is answered only by a lower CPU request: a limit or memory change would restart and reset the clock for nothing.
-        low = next(((float(use), float(req)) for key, use, req, _, _ in _m_state.FLAG_RES.findall(line)     # req: the pod's live request
+        # A low-CPU flag is answered only by a lower CPU request (or growth something needs): else the restart only resets the clock.
+        low = next(((float(use), float(req)) for key, use, req, _, _ in _m_state.FLAG_RES.findall(line)     
                     if key == "cpu" and float(use) < _m_config.util_policy().get("cpu_band", [.2, 1.5])[0] * float(req)), None)
         rss = re.search(r"\brss [\d.]+Gi (\d+)%", line)           # memory is judged on the lower of working set and RSS
         memory_low = any(key == "mem" and min(int(pct), int(rss.group(1)) if rss else int(pct))
                          < 100 * _m_config.util_policy().get("memory_band", [.2, 1.5])[0]
                          for key, _, _, pct, _ in _m_state.FLAG_RES.findall(line))
-        memory_cut = memory_low and restart_shrinks_memory(           # flagged memory that does shrink still restarts
-            {c["name"]: c.get("resources", {}) for c in cs},
-            {name: {"requests": {"memory": v["memory"]}} for name, v in sizes.items()})
-        if low and not memory_cut and sum(_m_sizing.cpu_quantity(v["cpu"]) for v in sizes.values()) >= low[1] - 1e-9:
+        live = {c["name"]: c for c in _m_stage_jobs.submitted_size(s)}       # exact values, not the line's two decimals
+        def change(name, kind, key):                                          # proposed minus submitted; None when not comparable
+            new = sizes[name][key if kind == "requests" else key + "_limit"]
+            old = live.get(name, {}).get(kind, {}).get(key)
+            read = _m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes
+            return read(new) - read(old) if new and old else None
+        memory = [(kind, change(name, kind, "memory")) for name in sizes for kind in ("requests", "limits")]
+        cpu_changes = [change(name, "requests", "cpu") for name in sizes]
+        grows = any((d or 0) > 0 for _, d in memory) or sum(d or 0 for d in cpu_changes) > 1e-9
+        memory_cut = memory_low and any(kind == "requests" and (d or 0) < 0 for kind, d in memory)   # flagged memory that shrinks
+        lower = None in cpu_changes or sum(cpu_changes) < -1e-9
+        if low and not grows and not memory_cut and not lower:
             may_restart = False
             info = cpu_info[cs[0]["name"]] or {}
             details = "Low-CPU flag, not restarted (no lower CPU request): request %g, last-10-minute use %g, peak %s, cap %s cores. %s" % (
-                low[1], low[0], "unknown" if info.get("peak") is None else "%g" % info["peak"], info.get("cap", "unknown"), details)
+                sum(_m_sizing.cpu_quantity(c["requests"].get("cpu", "0")) for c in live.values()), low[0], "unknown" if info.get("peak") is None else "%g" % info["peak"], info.get("cap", "unknown"), details)
     shadow_utilization(t, s, pod, line, "legacy resize/restart" if may_restart else "coordinator review")
     live_resources = {c["name"]: c.get("resources", {}) for c in cs}
     proposed_resources = {name: {k: {field: values.get(field if k == "requests" else field + "_limit") for field in ("cpu", "memory")

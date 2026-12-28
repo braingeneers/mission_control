@@ -359,6 +359,19 @@ def _do_submit(n, sid, reason, by):
                                                                        len(_m_state.task_load(n)["attempts"]), t["max_retries"])
 
 
+def submitted_size(s):
+    """What the running Job was submitted with; older records have only the applied sizing, else the manifest."""
+    from .task import registry as _m_task_registry
+    live = s.get("submitted_resources")
+    if not live:
+        applied = (s.get("sizing_applied") or {}).get("resources") or {}
+        live = resource_values(_m_task_registry.manifest_doc(s["manifest"]))
+        for c in live:
+            for kind in ("requests", "limits"):
+                c[kind].update((applied.get(c["name"]) or {}).get(kind) or {})
+    return live
+
+
 def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=None, coordinator_sized=False):
     """Explicit replacement, without a failure or retry. Delete only a registered stage Job."""
     from . import ladder as _m_ladder
@@ -413,14 +426,7 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
     from . import sizing_health
     if sizing_health.breaker_active() and not coordinator_sized:
         return False, "sizing circuit breaker is observe-only"
-    # What the running Job was submitted with; older records have only the applied sizing, else the manifest.
-    live = s.get("submitted_resources")
-    if not live:
-        applied = (s.get("sizing_applied") or {}).get("resources") or {}
-        live = resource_values(_m_task_registry.manifest_doc(s["manifest"]))
-        for c in live:
-            for kind in ("requests", "limits"):
-                c[kind].update((applied.get(c["name"]) or {}).get(kind) or {})
+    live = submitted_size(s)
     def amount(key, value):
         try:
             return (_m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes)(str(value))

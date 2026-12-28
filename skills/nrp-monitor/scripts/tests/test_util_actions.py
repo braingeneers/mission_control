@@ -426,3 +426,19 @@ def test_low_cpu_flag_without_a_lower_request_wakes_once_and_keeps_the_clock(mon
     assert not kc.called and s['state'] == 'running' and s['nrp_flag_since'] == 9999
     assert wake.call_count == 1
     assert 'request 4, last-10-minute use 0.7, peak 2, cap 4.5 cores' in wake.call_args.kwargs['summary']
+
+
+@pytest.mark.parametrize('request_,restarted', [('2000m', False), ('2004m', True)])
+def test_low_cpu_judged_on_the_submitted_request_not_the_flag_line(monitor, request_, restarted):
+    m = monitor
+    running(m, True)
+    set_resources(m, request_, '2400m')          # both print as 2 in the flag line; the proposal is 2000m
+    with patch.object(m._modules['sizing'], 'cpu_sizing', return_value={
+            'request': '2000m', 'limit': '2400m', 'peak': 1.0, 'mean': .3, 'cap': 2, 'reason': '', 'needs_coordinator': False}), \
+         patch.object(m, 'utilization_restart', return_value=(True, 'ok')) as rs, \
+         patch.object(m, 'job_pods', return_value=[]), patch.object(m, 'now', return_value=10000), \
+         patch.object(m, 'namespace_offenders', return_value=[]), patch.object(m, 'thanos_query', return_value=[{'value': [0, '0.3']}]), \
+         patch.object(m, 'memory_low_evidence', return_value={'right_gi': 10, 'right_limit_gi': 12, 'need_gi': 6}), \
+         patch.object(m, 'save_task_logs'), patch.object(m, 'push'):
+        m.utilization_band_action('sample', 'a', 'work-17-abc', 'LOW work-17-abc cpu 0.3/2 (15%) mem 6/10Gi (60%) rule=nrp')
+    assert rs.called == restarted
