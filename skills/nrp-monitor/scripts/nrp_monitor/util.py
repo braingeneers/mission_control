@@ -161,6 +161,7 @@ def _gpu_runtime(pods, name):
 
 WARM_PCT, WARM_SAMPLES, NEVER_WARM_S, POST_WARM_S, IDLE_WINDOW_S = 80, 3, 900, 180, 600
 QUERY_FAILS = 3             # consecutive failed history queries before the old flag-window stop applies
+QUERY_FAIL_GAP_S = 1800     # failures further apart than this are not consecutive
 
 
 def gpu_warm_judgement(samples, start, now, floor_pct, limit_s=NEVER_WARM_S):
@@ -233,13 +234,16 @@ def gpu_flag_action(n, sid, pod, line):
 
         def count_failures(cur):
             nonlocal fails
-            seen = _m_state.tstage(cur, sid).setdefault("gpu_query_failures", {})
-            if not failed:
-                seen.pop(pod, None)
+            stage_ = _m_state.tstage(cur, sid)
+            if not failed:                                  # any readable history ends every pod's run of failures
+                stage_.pop("gpu_query_failures", None)
                 return
-            fails = seen[pod] = seen.get(pod, 0) + 1
+            seen = stage_.setdefault("gpu_query_failures", {})
+            last, now_ = seen.get(pod), _m_state.now()
+            fails = last["n"] + 1 if isinstance(last, dict) and now_ - last["ts"] <= QUERY_FAIL_GAP_S else 1
+            seen[pod] = {"n": fails, "ts": now_}
             _m_state.tev(cur, "GPU history query failed for %s (%d in a row)" % (pod, fails))
-        if failed or pod in (stage.get("gpu_query_failures") or {}):
+        if failed or stage.get("gpu_query_failures"):
             _m_state.task_txn(n, count_failures)
         if failed:                    # skip and retry, unless never seen warm by the deadline or the query keeps failing
             verdict = "unread" if age >= never_warm and not warm else "wait"

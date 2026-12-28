@@ -98,7 +98,7 @@ def test_above_the_exemption_the_verdict_still_refuses(sz):
 
 def test_the_exemption_is_judged_on_the_sized_request_not_the_manifest_or_the_limit(sz):
     peaked = [dict(r, peak_cpu_cores=0.6) for r in S21_RATES]                          # 0.6 cores x 1.1 -> 1 core
-    out, res = sized(sz, peaked, doc=prod_doc(cpu='8', mem='64Gi'))                    # a huge manifest is resized into the exemption
+    out, res = sized(sz, peaked, doc=prod_doc(cpu='1', mem='64Gi'))                    # a huge memory manifest is resized into the exemption
     assert out['exempt'] is True and res['requests']['memory'] == '783Mi'
     # limit 2.4e9 is fine as long as the request stays at or under 2,000,000,000 bytes (D6 tests requests)
     big = [dict(r, peak_anon_shmem_bytes=int(2.025e9), lowest_10m_anon_shmem_bytes=.1e9) for r in S21_RATES]

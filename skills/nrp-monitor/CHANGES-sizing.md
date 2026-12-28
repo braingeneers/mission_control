@@ -77,6 +77,16 @@ Weaker: a CPU request between 20% and 40% used is no longer flagged or refused.
 - A restart whose CPU and memory requests and limits are each within 5% of current is refused like an equal one (all restart
   paths, including a coordinator's resize); `nrp_flag_since` is kept.
 
+## 6. Second follow-up (these replace the matching lines above)
+- CPU: the request is never below the stage manifest's (the sampled peak is noisy: 2.23 and 3.04 on two reads of one job, and
+  the manifest carries the pilot's sizing). Request = max(rule, manifest); limit 1.2 x, equal from 100 pods. Above NRP's
+  band cap it holds and wakes, never trimmed. The sizing line says "kept the manifest's request". A measured peak therefore
+  never lowers a CPU request, so a manifest above 1 CPU is no longer sized into NRP's small-pod exemption.
+- The 5% no-restart refusal compares with what was submitted (`submitted_resources`, written at submit; else
+  `sizing_applied`, else the manifest). An unreadable quantity counts as different.
+- GPU history failures: any readable query clears the stage's counts, a submit clears them, and failures more than 30 minutes
+  apart are not consecutive.
+
 ## Not changed
 - `test_the_digest_says_how_many_tasks_are_still_grandfathered` fails because its 2026-12-17 date has passed
   (it also failed before these changes).

@@ -237,9 +237,12 @@ def test_gpu_safety_stop_requires_changed_manifest_to_resubmit(env, monkeypatch,
         apply.assert_not_called()
         doc["spec"]["template"]["spec"]["containers"][0]["args"].extend(["--prefetch-workers", "4"])
         path.write_text(json.dumps(doc))
+        m.task_txn(env.name, lambda t: t["stages"][0].update(gpu_query_failures={POD: {"n": 2, "ts": m.now()}}))
         assert m.cmd_tool(args) == 0
         apply.assert_called_once()
-    assert m.task_load(env.name)["stages"][0]["state"] == "running"
+    stage = m.task_load(env.name)["stages"][0]
+    assert stage["state"] == "running"
+    assert "gpu_query_failures" not in stage and stage["submitted_resources"]      # a submit starts both afresh
 
 
 def test_gpu_stop_retries_failed_delete_without_repeating_wake(env):
@@ -381,5 +384,18 @@ def test_gpu_failed_history_query_is_not_no_samples(env, age, warm, stopped):
         run_pass(env)
     short_flag(env, age)
     env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+@pytest.mark.parametrize("gap,stopped", [(1700, True), (1900, False)])
+def test_gpu_query_failures_over_30_minutes_apart_are_not_consecutive(env, gap, stopped):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)
+    run_pass(env)
+    env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    run_pass(env)
+    run_pass(env)
+    env.m.task_txn(env.name, lambda t: t["stages"][0]["gpu_query_failures"][POD].update(ts=env.m.now() - gap))
     run_pass(env)
     assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped

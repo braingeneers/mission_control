@@ -381,3 +381,27 @@ def test_band_restart_of_a_throttled_pod_raises_cpu(monitor):
     band(m, '3.4')                                                     # 85% of the limit
     s = m.task_load('sample')['stages'][0]
     assert m.manifest_doc(s['manifest'])['spec']['template']['spec']['containers'][0]['resources']['limits']['cpu'] == '4800m'
+
+
+@pytest.mark.parametrize('field', ['submitted_resources', 'sizing_applied'])
+def test_equal_is_judged_against_what_was_submitted(monitor, field):
+    m = monitor
+    running(m, True)
+    set_resources(m, '8', '8', nrp_flag_since=9999)                     # the manifest is not what runs
+    sized = {kind: {'cpu': cpu, 'memory': mem} for kind, cpu, mem in (('requests', '3', '10Gi'), ('limits', '3600m', '12Gi'))}
+    value = [{'name': 'worker', **sized}] if field == 'submitted_resources' else {'resources': {'worker': sized}}
+    m.task_txn('sample', lambda t: t['stages'][0].update({field: value}))
+    with patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job') as kc, patch.object(m, 'push'):
+        ok, why = m.utilization_restart('sample', 'a', container_resources={
+            'worker': {'cpu': '3000m', 'cpu_limit': '3.6', 'memory': '10Gi', 'memory_limit': '12Gi'}})
+    assert not ok and 'equal' in why and not kc.called
+
+
+def test_unreadable_submitted_memory_counts_as_different(monitor):
+    m = monitor
+    running(m, True)
+    set_resources(m, '3', '3600m')
+    bad = {'cpu': '3', 'memory': 'lots'}
+    m.task_txn('sample', lambda t: t['stages'][0].update(submitted_resources=[{'name': 'worker', 'requests': bad, 'limits': bad}]))
+    with patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
+        assert m.utilization_restart('sample', 'a', '3', '10Gi')[0] and kc.called

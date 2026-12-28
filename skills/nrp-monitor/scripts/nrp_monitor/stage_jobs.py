@@ -308,8 +308,9 @@ def _do_submit(n, sid, reason, by):
             if s2.get("pod_evidence"):                                # earlier attempts keep node + outcome only (details are in the saved logs)
                 _m_pod_evidence.compact(s2["pod_evidence"], s2["attempt"])
             t["failure"] = None
-        s2.update(state="running", submitted=_m_state.now(), submitted_job_fingerprint=fingerprint)
-        for key in ("gpu_stopped_fingerprint", "gpu_stop_notified", "gpu_ramp_up_logged", "gpu_warm_pods"):
+        s2.update(state="running", submitted=_m_state.now(), submitted_job_fingerprint=fingerprint,
+                  submitted_resources=resource_values(doc))
+        for key in ("gpu_stopped_fingerprint", "gpu_stop_notified", "gpu_ramp_up_logged", "gpu_warm_pods", "gpu_query_failures"):
             s2.pop(key, None)
         if sizing:
             if (s2.get("sizing_applied") or {}).get("record") != sizing["record"]:
@@ -412,12 +413,25 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
     from . import sizing_health
     if sizing_health.breaker_active() and not coordinator_sized:
         return False, "sizing circuit breaker is observe-only"
-    live = _m_task_registry.manifest_doc(s["manifest"])
-    def amounts(d):
-        return [(c["name"], kind, key, (_m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes)(str(value)))
-                for c in resource_values(d) for kind in ("requests", "limits") for key, value in sorted(c[kind].items())]
-    old, new = amounts(live), amounts(doc)
-    noop = [a[:3] for a in old] == [a[:3] for a in new] and all(a[3] == b[3] or abs(b[3] - a[3]) < .05 * a[3] for a, b in zip(old, new))
+    # What the running Job was submitted with; older records have only the applied sizing, else the manifest.
+    live = s.get("submitted_resources")
+    if not live:
+        applied = (s.get("sizing_applied") or {}).get("resources") or {}
+        live = resource_values(_m_task_registry.manifest_doc(s["manifest"]))
+        for c in live:
+            for kind in ("requests", "limits"):
+                c[kind].update((applied.get(c["name"]) or {}).get(kind) or {})
+    def amount(key, value):
+        try:
+            return (_m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes)(str(value))
+        except (ValueError, TypeError):
+            return None
+    def amounts(values):
+        return [(c["name"], kind, key, amount(key, value))
+                for c in values for kind in ("requests", "limits") for key, value in sorted(c[kind].items())]
+    old, new = amounts(live), amounts(resource_values(doc))
+    noop = [a[:3] for a in old] == [a[:3] for a in new] and all(          # an unreadable quantity counts as different
+        a[3] is not None and b[3] is not None and (a[3] == b[3] or abs(b[3] - a[3]) < .05 * a[3]) for a, b in zip(old, new))
     if noop and s["state"] == "running" and (cpu or mem or container_resources):
         return False, "proposed resources equal the current ones (each within 5%): not restarted"
     new_text = resource_text(doc)
@@ -518,7 +532,7 @@ def below_peak_floor(t, s, doc, cpu, mem, container_resources):
 
 
 def resource_values(doc):
-    return [{"name": c["name"], **{kind: {key: value for key, value in
+    return [{"name": c.get("name", ""), **{kind: {key: value for key, value in
             c.get("resources", {}).get(kind, {}).items() if key in ("cpu", "memory")}
             for kind in ("requests", "limits")}}
             for c in doc["spec"]["template"]["spec"]["containers"]]

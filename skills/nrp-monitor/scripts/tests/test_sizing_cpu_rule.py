@@ -18,7 +18,7 @@ RECORD = {"version": 1, "samples": [{"container": "worker", "input": str(i), "me
 def test_replay_peak_304_gives_3000m(sz):
     old, new = sz.replay_cpu(RECORD, peak=3.04)["worker"]
     assert old == "939m" and (new["request"], new["limit"], new["needs_coordinator"]) == ("3000m", "3600m", False)
-    resources, verdict = sz.measured_resources(2**30, 2**29, max(MEANS), 10, peak_cpu=3.04, manifest_cpu=("4000m", "4800m"))
+    resources, verdict = sz.measured_resources(2**30, 2**29, max(MEANS), 10, peak_cpu=3.04, manifest_cpu=("1000m", "1200m"))
     assert verdict == "pass"
     assert (resources["requests"]["cpu"], resources["limits"]["cpu"]) == ("3000m", "3600m")
     assert sz.measured_resources(2**30, 2**29, max(MEANS), 100, peak_cpu=3.04)[0]["limits"]["cpu"] == "4000m"
@@ -60,7 +60,7 @@ def test_record_gets_the_canary_peak_and_an_over_cap_request_holds_the_fan_out(m
     monkeypatch.setattr(sz, "resolve_canary", lambda task, sizing: (task, canary))
     monkeypatch.setattr(sz, "sizing_identity", lambda *a: good_record()["identity"])
     monkeypatch.setattr(sz, "thanos_peak_cpu", lambda *a: 3.04)
-    doc = prod_doc(cpu="4000m")
+    doc = prod_doc(cpu="1000m")
     built = sz.build_sizing_record({"namespace": "x"}, stage_(), doc, [{"nrp_sizing": good_record()["samples"]}])
     assert all(r["peak_cpu_cores"] == 3.04 for r in built["samples"])
     assert built["cpu"]["worker"]["request"] == "3000m" and built["cpu"]["worker"]["mean"] == 1.0
@@ -90,7 +90,7 @@ def test_lab_floor_does_not_flag_a_rule_sized_cpu(monitor):  # noqa: F811
 
 
 def test_mean_under_a_fifth_of_a_core_sizes_to_one_core_and_passes(sz):
-    one = sz.cpu_sizing(0.05, 0.4, ("4", "4"))
+    one = sz.cpu_sizing(0.05, 0.4, ("1", "1"))
     assert (one["request"], one["limit"], one["cap"], one["needs_coordinator"]) == ("1000m", "1200m", 1, False)
     doc_verdict = sz.measured_resources(3 * 2**30, 2**31, 0.05, 10, peak_cpu=0.4)[1]
     assert doc_verdict == "pass"
@@ -120,3 +120,16 @@ def test_peak_query_matches_only_this_jobs_pods(monitor, sz, monkeypatch):  # no
     assert not found.fullmatch("x-full-abcde") and not found.fullmatch("x-full-3-abcde")
     exact = pattern(("x-abcde", "x-fghij"))
     assert exact.fullmatch("x-fghij") and not exact.fullmatch("x-zzzzz")
+
+
+@pytest.mark.parametrize("manifest,peak,request_,limit,held", [
+    ("3000m", 2.1, "3000m", "3600m", False), ("1000m", 3.04, "3000m", "3600m", False),
+    ("4000m", 3.04, "4000m", "4800m", False), ("8000m", 3.04, "8000m", "9600m", True)])
+def test_replay_never_below_the_manifest_request(sz, manifest, peak, request_, limit, held):
+    record = {"samples": [dict(r, mean_cpu_cores=m) for r, m in zip(RECORD["samples"], (.938, .91, .866))]}
+    new = sz.replay_cpu(record, peak=peak, manifest=(manifest, manifest))["worker"][1]
+    assert (new["request"], new["limit"], new["needs_coordinator"]) == (request_, limit, held)
+    assert ("kept the manifest's request" in sz.cpu_text(new)) == (manifest != "1000m")
+    if manifest == "4000m":
+        assert new["cap"] == 4.33
+    assert sz.cpu_sizing(.938, peak, (manifest, manifest), 100)["limit"] == sz.cpu_sizing(.938, peak, (manifest, manifest), 100)["request"]
