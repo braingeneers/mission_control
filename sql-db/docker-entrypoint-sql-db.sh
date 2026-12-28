@@ -2,8 +2,8 @@
 set -eu
 
 if [ "${1:-}" = "postgres" ]; then
-  mkdir -p /local/sql-db/backups /replicated/sql-db/postgres
-  crond -b -l 8
+  # Keep cron's inherited log streams when the upstream entrypoint switches to postgres.
+  TZ=UTC crond -f -d 8 &
 fi
 
 exec /usr/local/bin/docker-entrypoint.sh "$@"
