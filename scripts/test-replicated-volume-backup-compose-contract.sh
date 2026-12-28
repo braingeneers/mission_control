@@ -33,6 +33,8 @@ fi
     fail 'replicated-volume-backup must mount the shared local volume'
 [[ "$(service_value '.volumes[] | select(.target == "/secrets") | .source')" == 'secrets' ]] || \
     fail 'replicated-volume-backup must mount fetched secrets'
+[[ "$(service_value '.volumes[] | select(.target == "/secrets") | .read_only')" == 'true' ]] || \
+    fail 'replicated-volume-backup must not be able to modify secrets'
 [[ "$(service_value ' | (.ports // []) | length')" == '0' ]] || \
     fail 'replicated-volume-backup must not publish ports'
 [[ "$(service_value ' | (.expose // []) | length')" == '0' ]] || \

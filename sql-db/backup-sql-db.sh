@@ -10,7 +10,18 @@ local_dir="${SQL_DB_BACKUP_LOCAL_DIR:-/local/sql-db/backups}"
 replicated_dir="${SQL_DB_BACKUP_REPLICATED_DIR:-/replicated/sql-db/postgres}"
 rotation_days="${SQL_DB_BACKUP_ROTATION_DAYS:-30}"
 
-mkdir -p "$local_dir" "$replicated_dir"
+# Keep shared-volume parent directories traversable when first created.
+umask 022
+install -d -m 0700 "$local_dir"
+# Match the group used by the existing read-only replicated volume sync.
+install -d -o 0 -g 1000 -m 0750 "$replicated_dir"
+umask 077
+
+exec 9>"${local_dir}/.backup.lock"
+if ! flock -n 9; then
+  echo "sql-db backup: another backup is already running" >&2
+  exit 1
+fi
 
 attempts=0
 until pg_isready -h "$db_host" -U "$db_user" -d "$db_name" >/dev/null 2>&1; do
@@ -45,9 +56,9 @@ printf '{"created_at":"%s","database":"%s","source_service":"sql-db","rotation_s
   "$stamp" "$db_name" "$slot" > "$tmp_meta"
 mv "$tmp_meta" "$local_meta"
 
-cp "$local_dump" "$replicated_tmp_dump"
+install -o 0 -g 1000 -m 0640 "$local_dump" "$replicated_tmp_dump"
+install -o 0 -g 1000 -m 0640 "$local_meta" "$replicated_tmp_meta"
 mv "$replicated_tmp_dump" "$final_dump"
-cp "$local_meta" "$replicated_tmp_meta"
 mv "$replicated_tmp_meta" "$final_meta"
 
 echo "[${stamp}] completed ${db_name} database backup slot ${slot}"

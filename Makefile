@@ -193,11 +193,9 @@ replicated-volume-backup-test: replicated-volume-backup-build
 	./replicated-volume-backup/test-replicated-volume-backup.sh
 	docker run --rm \
 		$(REPLICATED_VOLUME_BACKUP_IMAGE):$(REPLICATED_VOLUME_BACKUP_TAG) validate
-	docker run --rm \
-		--tmpfs /local \
-		--tmpfs /replicated \
-		-e AWS_CLI=/bin/true \
-		$(REPLICATED_VOLUME_BACKUP_IMAGE):$(REPLICATED_VOLUME_BACKUP_TAG) sync
+	docker run --rm --network none --tmpfs /local --tmpfs /replicated \
+		-v "$(CURDIR)/replicated-volume-backup/test-permissions.sh:/test-permissions.sh:ro" \
+		--entrypoint sh $(REPLICATED_VOLUME_BACKUP_IMAGE):$(REPLICATED_VOLUME_BACKUP_TAG) /test-permissions.sh
 
 data-lifecycle-build:
 	@test -n "$(DATA_LIFECYCLE_VERSION)" || { echo 'data-lifecycle/VERSION is empty' >&2; exit 2; }

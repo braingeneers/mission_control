@@ -202,6 +202,11 @@ Slots are selected from the UTC epoch day modulo 30, so old backups are
 overwritten by filename. Work is staged under `/local`; only completed dump and
 metadata files are published into `/replicated`.
 
+Scheduled backup output appears in `docker compose logs sql-db`. The staging
+directory is accessible only to root. Published files are readable by the
+replicated volume sync through group ID `1000`. Treat the dumps as sensitive
+because they contain application table data.
+
 Run a manual backup and inspect a selected dump:
 
 ```bash

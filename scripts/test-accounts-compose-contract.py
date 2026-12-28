@@ -18,17 +18,15 @@ def mounts(service):
     return {m["target"]: (m["source"], m.get("read_only", False)) for m in service.get("volumes", [])}
 
 
-def users(services, source):
-    return {name for name, settings in services.items()
-            if any(m.get("source") == source for m in settings.get("volumes", []))}
-
-
 base = render()
 service = "accounts-console"
 worker = "accounts-github-worker"
 assert worker not in base["services"]
 assert not any("GITHUB" in k for k in base["services"][service]["environment"])
-assert users(base["services"], "accounts-console-state") == {service}
+assert "accounts-console-state" not in base["volumes"]
+assert mounts(base["services"][service]) == {
+    "/local": ("local", False), "/replicated": ("replicated", False), "/secrets": ("secrets", True),
+}
 assert "accounts-github-login" not in base["volumes"]
 assert "accounts-github-members" not in base["volumes"]
 assert re.fullmatch(r"braingeneers/accounts-console:\d{8}-[a-f0-9]{12}@sha256:[a-f0-9]{64}",
@@ -51,15 +49,14 @@ for prior in ([], [f"docker-compose.{name}.yaml" for name in overlays]):
     assert "healthcheck" in job
     for consumer in (web, job):
         assert consumer["depends_on"]["secret-fetcher"]["condition"] == "service_healthy"
-        assert mounts(consumer) == {
-            "/state": ("accounts-console-state", False),
-            "/secrets": ("secrets", True),
-        }
+    assert mounts(web) == mounts(base["services"][service])
+    assert mounts(job) == {"/local": ("local", False), "/secrets": ("secrets", True)}
+    assert "accounts_storage import LIVE" in job["healthcheck"]["test"][-1]
     assert model["volumes"]["secrets"]["driver_opts"]["type"] == "tmpfs"
     assert set(job["networks"]) == {"accounts-github-egress"}
     assert not any("accounts-github-egress" in s.get("networks", {})
                    for name, s in services.items() if name != worker)
-    assert users(services, "accounts-console-state") == {service, worker}
+    assert "accounts-console-state" not in model["volumes"]
     assert not {"accounts-worker-session", "accounts-github-login", "accounts-github-members"} & set(model["volumes"])
     for key in ("ACCOUNTS_ADMIN_CLIENT_ID", "ACCOUNTS_KEYCLOAK_ISSUER",
                 "ACCOUNTS_ADMIN_SECRET_FILE", "ACCOUNTS_GROUPS_FILE"):

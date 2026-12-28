@@ -8,7 +8,7 @@ services:
 
   accounts-github-worker:
     profiles: [keycloak-pilot]
-    image: braingeneers/accounts-console:20261228-1a60f9dae081@sha256:9cfa8983a24c21cec97368b7bd4324a36ab7ebb0b9f897bd929afb4fc5243f44
+    image: braingeneers/accounts-console:20261228-de5dfe9dfc43@sha256:ada73dbe1229e131ab31d4fbd6797d71c07325c8de45271722310c5a6a73f6ec
     restart: unless-stopped
     command: ["python", "-m", "github_worker", "--run"]
     read_only: true
@@ -26,11 +26,11 @@ services:
       secret-fetcher:
         condition: service_healthy
     volumes:
-      - accounts-console-state:/state
+      - local:/local
       - secrets:/secrets:ro
     networks: [accounts-github-egress]
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, time, sys; sys.exit(time.time() - os.stat('/state/audit.worker.heartbeat').st_mtime > 120)"]
+      test: ["CMD", "python", "-c", "import time, sys; from accounts_storage import LIVE; sys.exit(time.time() - LIVE.with_suffix('.worker.heartbeat').stat().st_mtime > 120)"]
       interval: 15s
       timeout: 5s
       retries: 3

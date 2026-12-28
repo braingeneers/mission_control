@@ -211,7 +211,7 @@ services:
 
   accounts-console:
     profiles: [keycloak-pilot]
-    image: braingeneers/accounts-console:20261228-1a60f9dae081@sha256:9cfa8983a24c21cec97368b7bd4324a36ab7ebb0b9f897bd929afb4fc5243f44
+    image: braingeneers/accounts-console:20261228-de5dfe9dfc43@sha256:ada73dbe1229e131ab31d4fbd6797d71c07325c8de45271722310c5a6a73f6ec
     restart: unless-stopped
     command:
       - gunicorn
@@ -237,7 +237,8 @@ services:
         aliases:
           - accounts-console-ingress
     volumes:
-      - accounts-console-state:/state
+      - local:/local
+      - replicated:/replicated
       - secrets:/secrets:ro
     depends_on:
       secret-fetcher:
@@ -946,13 +947,13 @@ services:
 
   # Daily backup of the shared replicated volume; headless infrastructure service.
   replicated-volume-backup:
-    image: braingeneers/replicated-volume-backup:20260818-b1f8776fecc1
+    image: braingeneers/replicated-volume-backup:20261228-de5dfe9dfc43
     container_name: replicated-volume-backup
     restart: unless-stopped
     networks:
       - braingeneers-net
     volumes:
-      - secrets:/secrets
+      - secrets:/secrets:ro
       - local:/local
       - replicated:/replicated:ro
     depends_on:
@@ -1099,7 +1100,7 @@ services:
   # Shared internal SQL database service for Mission Control applications.
   # The image is owned by this repository and stores mutable data under local.
   sql-db:
-    image: braingeneers/sql-db:20260714-72d1ea85b21d
+    image: braingeneers/sql-db:20261228-de5dfe9dfc43
     container_name: sql-db
     restart: unless-stopped
     environment:
@@ -1326,10 +1327,6 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: size=16m,mode=0755
-
-  # Accounts owns membership records and audit history. Its optional
-  # GitHub worker records provider decisions in the same SQLite database.
-  accounts-console-state:
 
   # A shared volume for secrets only in-memory for security this is populated by the secret-fetcher service
   secrets:

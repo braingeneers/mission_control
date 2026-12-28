@@ -9,6 +9,7 @@ from uuid import UUID
 from flask import Flask, Response, abort, g, redirect, render_template, request, url_for
 
 from audit import AccountArchived, AccountRemovalPending, Audit
+import accounts_storage
 from account_web import add_account_routes
 import github_store
 from github_web import configured_login
@@ -37,7 +38,7 @@ def configured_keycloak():
 
 
 def configured_audit():
-    return Audit(os.environ.get("ACCOUNTS_AUDIT_FILE", "/state/audit.sqlite"))
+    return Audit(accounts_storage.database_path())
 
 
 def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, send_invitation=None,
@@ -415,4 +416,6 @@ def create_app(keycloak=None, audit=None, groups=None, invitation_login=None, se
         return render_template("error.html", title="This access change is unavailable",
                                detail="Reload the directory and check the account and its current access."), 409
 
+    if Path(audit.path) == accounts_storage.LIVE:
+        accounts_storage.start_backups()
     return app

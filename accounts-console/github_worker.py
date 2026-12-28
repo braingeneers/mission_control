@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 from app import configured_audit, configured_keycloak, group_settings
+from accounts_storage import database_path
 from github_client import GitHubError, GitHubOrg
 from github_inventory import compare
 import github_store
@@ -335,7 +336,7 @@ def main():
     args = parser.parse_args()
     github = configured_org()
     if args.inventory:
-        path = Path(os.environ.get("ACCOUNTS_AUDIT_FILE", "/state/audit.sqlite"))
+        path = database_path()
         with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as db:
             db.row_factory = sqlite3.Row
             print(json.dumps(compare(github, db), indent=2))

@@ -6,7 +6,6 @@ ARG SUPERCRONIC_SHA1=016b7c9aebfc8d9fd9526e8ba33b191fc524485f
 RUN apk add --no-cache \
         aws-cli \
         ca-certificates \
-        su-exec \
         tzdata \
         util-linux \
     && wget -q \
