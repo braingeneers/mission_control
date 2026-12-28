@@ -6,8 +6,8 @@ LABEL org.opencontainers.image.source="https://github.com/braingeneers/mission_c
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && install -d -o 10001 -g 10001 -m 0700 /state
+RUN pip install --no-cache-dir -r requirements.txt
+COPY accounts_storage.py ./
 COPY app.py audit.py account_web.py accounts_admin.py membership.py invitation_web.py invitations.py keycloak.py ./
 COPY github_client.py github_inventory.py github_store.py github_web.py github_worker.py ./
 COPY templates/ templates/
