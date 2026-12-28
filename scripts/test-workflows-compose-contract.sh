@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 compose_file="${repo_dir}/docker-compose.yaml"
-compose_json="$(docker compose -f "${compose_file}" config --format json)"
+compose_json="$(WORKFLOWS_HEARTBEAT_START_EPOCH= docker compose -f "${compose_file}" config --format json)"
 
 fail() {
     echo "$1" >&2
@@ -72,6 +72,34 @@ case "$(service_value workflows-backend '.environment.HEARTBEAT_MODE')" in
     off|observe|guard) ;;
     *) fail "Workflows heartbeat mode is invalid" ;;
 esac
+assert_equal \
+    "$(service_value workflows-backend '.environment.HEARTBEAT_START_EPOCH')" \
+    "" \
+    "Workflows worker start authorization is disabled by default"
+
+test_epoch="78ed88e9-b49f-4303-8ab3-574aaf69b5dc"
+enabled_json="$(WORKFLOWS_HEARTBEAT_START_EPOCH="${test_epoch}" docker compose -f "${compose_file}" config --format json)"
+assert_equal \
+    "$(jq -r '.services["workflows-backend"].environment.HEARTBEAT_START_EPOCH' <<<"${enabled_json}")" \
+    "${test_epoch}" \
+    "Workflows worker start epoch override"
+assert_equal \
+    "$(jq -r '.services | to_entries[] | select(.value.environment.HEARTBEAT_START_EPOCH != null) | .key' <<<"${enabled_json}")" \
+    "workflows-backend" \
+    "Workflows worker start epoch is passed only to the backend"
+
+workflows_vhost="workflows.braingeneers.gi.ucsc.edu"
+assert_equal "$(service_value workflows '.environment.VIRTUAL_HOST')" "${workflows_vhost}" "Workflows frontend vhost"
+assert_equal \
+    "$(service_value service-proxy '.volumes[] | select(.target == "/etc/nginx/vhost.d/workflows.braingeneers.gi.ucsc.edu") | [.source, .read_only] | @tsv')" \
+    "${repo_dir}/service-proxy/${workflows_vhost}"$'\ttrue' \
+    "Workflows proxy override bind mount"
+for service in service-proxy workflows-backend; do
+    assert_equal \
+        "$(service_value "${service}" '.networks | has("braingeneers-net")')" \
+        "true" \
+        "${service} is on the shared network"
+done
 
 assert_equal \
     "$(service_value workflows-backend '.environment.WORKSPACE_PVC_CLAIM')" \

@@ -101,3 +101,11 @@ docker run --rm --network none --entrypoint sh \
 docker run --rm --network none --entrypoint sh --add-host oauth2-proxy:127.0.0.1 \
     --volume "${script_dir}:/etc/nginx/vhost.d:ro" --volume "${script_dir}:/test:ro" \
     nginxproxy/nginx-proxy:latest /test/test-keycloak-token-portal.sh
+
+# Use Docker DNS without connecting the test to any other services.
+test_network="$(docker network create --internal "test-workflows-proxy-$$")"
+trap 'docker network remove "${test_network}" >/dev/null' EXIT
+docker run --rm --network "${test_network}" --network-alias workflows-backend \
+    --entrypoint sh --add-host oauth2-proxy:127.0.0.1 \
+    --volume "${script_dir}:/etc/nginx/vhost.d:ro" --volume "${script_dir}:/test:ro" \
+    nginxproxy/nginx-proxy:latest /test/test-workflows-worker-start.sh

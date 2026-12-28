@@ -1,0 +1,43 @@
+include /etc/nginx/vhost.d/default;
+
+# Keep the generated server's security headers inherited by this location.
+set $worker_start_cache_control "";
+add_header Cache-Control $worker_start_cache_control always;
+
+# Workflows validates the Pod bearer token on this machine endpoint.
+location = /api/heartbeat/worker-start/v1 {
+    set $worker_start_cache_control "no-store";
+    if ($https != on) { return 404; }
+    # Nginx selects the location using a normalized URI.
+    if ($request_uri != "/api/heartbeat/worker-start/v1") { return 404; }
+    if ($request_method != POST) { return 405; }
+
+    auth_request off;
+    client_max_body_size 1k;
+    client_body_timeout 5s;
+    send_timeout 5s;
+    proxy_connect_timeout 3s;
+    proxy_send_timeout 5s;
+    proxy_read_timeout 10s;
+    proxy_request_buffering on;
+    proxy_next_upstream off;
+
+    proxy_pass_request_headers off;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Content-Type $http_content_type;
+
+    proxy_intercept_errors off;
+    proxy_ignore_headers X-Accel-Redirect;
+    proxy_redirect off;
+    proxy_hide_header Location;
+    proxy_hide_header Set-Cookie;
+    proxy_cache off;
+    proxy_hide_header Cache-Control;
+
+    # Resolve through Docker at request time so proxy reloads and backend
+    # recreations are independent.
+    resolver 127.0.0.11 ipv6=off valid=10s;
+    resolver_timeout 3s;
+    set $worker_start_backend workflows-backend:8000;
+    proxy_pass http://$worker_start_backend/api/heartbeat/worker-start/v1;
+}
