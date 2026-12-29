@@ -218,9 +218,11 @@ def gpu_flag_action(n, sid, pod, line):
     if age is not None:
         now = _m_state.now()
         rows = _m_cluster.thanos_query('DCGM_FI_DEV_GPU_UTIL{namespace=%s,pod=%s}[%ds]' % (json.dumps(t["namespace"]), json.dumps(pod), int(age) + 60))
+        warm = pod in (stage.get("gpu_warm_pods") or [])
+        if warm and not isinstance(rows, _m_cluster.QueryFailed) and not any(float(ts) >= now - age for r in rows for ts, _ in r.get("values", [])):
+            rows = _m_cluster.QueryFailed()                             # a pod already seen warm has a history: an empty answer is a failed read
         judged = [gpu_warm_judgement([(float(ts), float(v)) for ts, v in r.get("values", [])], now - age, now,
                                      100 * _m_config.gpu_floor(), never_warm) for r in rows]
-        warm = pod in (stage.get("gpu_warm_pods") or [])
         if any(j[1] is not None for j in judged) and not warm:          # remembered for a later pass whose history query fails
             _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).setdefault("gpu_warm_pods", []).append(pod))
         for wanted in ("idle", "never_warm", "wait", "healthy"):            # any GPU that fails stops the pod

@@ -388,6 +388,20 @@ def test_gpu_failed_history_query_is_not_no_samples(env, age, warm, stopped):
     assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
 
 
+@pytest.mark.parametrize("empty_passes,stopped", [(1, False), (2, False), (3, True)])
+def test_gpu_empty_history_for_a_pod_seen_warm_is_a_failed_read(env, empty_passes, stopped):
+    """27 December 2026, a real pod: warm on one pass, an empty answer on a later one, stopped at once on the window mean."""
+    short_flag(env, 12, series=lambda t: 95)
+    run_pass(env)                                              # one readable pass sees it warm
+    short_flag(env, 38)
+    env.patch.setattr(env.m, "thanos_query", lambda q: [])
+    for _ in range(empty_passes):
+        run_pass(env)
+    task = env.m.task_load(env.name)
+    assert (task["stages"][0]["state"] == "failed") is stopped
+    assert sum("GPU history query failed for" in str(e) for e in task["events"]) == empty_passes
+
+
 @pytest.mark.parametrize("gap,stopped", [(1700, True), (1900, False)])
 def test_gpu_query_failures_over_30_minutes_apart_are_not_consecutive(env, gap, stopped):
     failed = env.m._modules["cluster"].QueryFailed
