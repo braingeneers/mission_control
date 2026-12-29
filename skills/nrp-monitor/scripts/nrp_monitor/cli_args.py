@@ -7,6 +7,14 @@ def monitor_parser():
     from .task import registry as _m_task_registry
     ap = argparse.ArgumentParser(description=_m_cli.__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    from . import migration
+    x = sub.add_parser("migration-preflight", help="read-only host inventory; never starts a pass")
+    x.add_argument("--bin-dir", help="installed programs (default ~/.local/bin)")
+    x.add_argument("--target-home", help="show proposed home-relative path mappings")
+    mode = x.add_mutually_exclusive_group()
+    mode.add_argument("--inventory", action="store_true", help="emit peer comparison JSON")
+    mode.add_argument("--peer", action="store_true", help="compare with --inventory JSON on stdin")
+    x.set_defaults(f=migration.command)
     r = sub.add_parser("run", help="one pass")
     r.add_argument("--shadow", action="store_true", help="isolated read-only comparison; requires scratch NRP_MONITOR_STATE")
     r.add_argument("--dry-run", action="store_true", help="print what would be launched; no claude, no notification, no state change")

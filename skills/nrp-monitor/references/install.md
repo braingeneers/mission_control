@@ -96,3 +96,35 @@ from the username. Without configuration the monitor tries `kubectl auth whoami`
 If the response cannot supply a DNS-compatible username, set `nrp_username` explicitly.
 Set `kube_context` to override `nautilus`. Run `scripts/install.sh` from the updated
 skill to refresh the binary. Pass `--schedule` to enable or reload the scheduler.
+
+### Read-only migration preflight
+
+Run from the skill's scripts directory on each host. The command inspects the
+installed programs in ~/.local/bin even when invoked from a source checkout.
+Use --bin-dir for another installation. NRP_MONITOR_STATE selects the state.
+No pass, cluster request, wake, snapshot, service change or lock is performed.
+
+```sh
+python3 -B nrp-monitor migration-preflight --target-home /home/example
+```
+
+The report contains local task names and paths. Keep it private. Proposed paths
+only substitute the home directory. Check actual project locations, revisions,
+permissions and interpreters on the target. Closed continuations are counted
+separately. Terminal tasks with queued events still need their original routes.
+
+For comparison, supply the other host's --inventory JSON on standard input
+to migration-preflight --peer. Inventory contains program and policy hashes,
+version, runner names and configuration presence, without task records or
+credential values. A null differences field means no comparison was made.
+An empty list covers only these fields. Verify owner identity, runner settings,
+authentication and environment-specific delivery separately.
+
+Exit 1 flags inventory differences, missing required files or version, absent
+username or pod annotation in config.json, queued events, missing routes or
+paths, or stale heartbeat with routes or legacy watches. Environment overrides
+are not checked. Exit 2 means incomplete inspection or invalid input. Exit 0
+only covers these automated checks. Scheduler evidence is advisory and omits
+cron and custom units. The report reads changing files without locking.
+Before cutover, verify the target is idle, all writers are accounted for and
+the source can be restored. Follow the rollback checks printed in the report.

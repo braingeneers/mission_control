@@ -261,3 +261,5 @@ one owner DM and pauses idle coordinator check-ins. The owner continues with
 `nrp-monitor plan resume PLAN [--note TEXT]` or `nrp-monitor plan sync PATH#PLAN`
 after updating approval. For a finished task linked to a plan, `task needs-owner`
 hands the plan to the owner without changing the task.
+
+For host moves, run `nrp-monitor migration-preflight` on both hosts. See [read-only migration checks](references/install.md#read-only-migration-preflight).
