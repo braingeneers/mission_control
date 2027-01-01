@@ -613,15 +613,19 @@ def stage_wait_reason(t, s):
         return text[len("WAITING FOR RESHIP:"):].lstrip() if text.startswith("WAITING FOR RESHIP:") else text
     if s.get("sizing_hold"):
         return s["sizing_hold"]
+    from .task import model as _m_model
+    held = _m_model.scoped_hold(t)
+    if held and not _m_model.stage_independent(t, s, held):
+        return "coordinator hold for stage %s: independence is not established" % held
     undone = [x for x in s.get("after", []) if tstage(t, x)["state"] != "done"]
     if undone:
         return "waiting for stage(s) %s to finish" % ", ".join(undone)
     if s.get("waiting_on"):
         return "waiting for %d S3 key(s): %s" % (len(s["waiting_on"]), ", ".join(s["waiting_on"])[:200])
-    if t.get("status") in TASK_HELD:
+    if t.get("status") in TASK_HELD and not held:
         return "task is %s: nothing is submitted until it is resumed%s" % (
             t["status"], " (%s)" % t["reason"][:150] if t.get("reason") else "")
-    if t.get("failure"):
+    if t.get("failure") and not held:
         from . import sizing as _m_sizing
         f = t["failure"]
         if not _m_sizing.stage_local_oom(t):                      # an OOM on a record-sized stage concerns that stage only

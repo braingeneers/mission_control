@@ -159,7 +159,61 @@ def _gpu_runtime(pods, name):
     return max(0, state.now() - max(gpu_starts)) if gpu_starts else None
 
 
-def gpu_flag_action(n, sid, pod, line):
+def unconfirmed_util_pods(stage, pods, violating):
+    """Names of live siblings without matching enforcement evidence, or missing fan-out inventory."""
+    from .task import registry
+
+    active = {p["metadata"]["name"] for p in pods
+              if p.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+              and not p["metadata"].get("deletionTimestamp")}
+    if active:
+        return sorted(active - violating)
+    if stage and stage.get("manifest"):
+        try:
+            if _m_sizing.pod_count(registry.manifest_doc(stage["manifest"])) > 1:
+                return ["fan-out pod inventory unavailable"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return ["Job size unavailable"]
+    return []
+
+
+def report_partial_util(task, stage, rule, offenders, unconfirmed):
+    """Record a review hold on destructive utilization action and send one warning per changed offender set."""
+    from . import notify, state, wake
+
+    names = sorted(offenders)
+    summary = (f"Utilization review for Job {stage['job']} ({rule}): flagged pods: {', '.join(names)}. "
+               f"Whole-Job action held. {len(unconfirmed)} pod(s) or inventory checks lack matching enforcement evidence.")
+    queued = False
+
+    def record(cur):
+        nonlocal queued
+        live = state.tstage(cur, stage["id"])
+        if live["state"] != "running" or live.get("submitted") != stage.get("submitted"):
+            return False
+        previous = live.setdefault("partial_util_holds", {})
+        if previous.get(rule) == names:
+            return False
+        previous[rule] = names
+        queued = bool(wake.queue_task_webhook(cur, "util_partial", summary=summary))
+        state.tev(cur, summary)
+
+    if state.task_txn(task["name"], record):
+        notify.digest("util-partial", summary, task["name"])
+        if not queued:
+            notify.push(summary, f"util-partial:{task['name']}:{stage['id']}:{rule}:{','.join(names)}",
+                        refs=["task:" + task["name"]])
+
+
+def measured_gpu_low(line, floor):
+    readings = re.findall(r"\bgpu (\d+(?:\.\d+)?)% \(gpu [^,]+, ([^)]*)\)", line)
+    if readings and "no DCGM series" not in line:
+        pct, model = min(readings, key=lambda item: float(item[0]))
+        if float(pct) < 100 * floor:
+            return pct, model
+
+
+def gpu_flag_action(n, sid, pod, line, snapshot=None):
     """Handle a measured GPU flag. Return False for observations without a usable measurement."""
     from . import cluster as _m_cluster
     from . import config as _m_config
@@ -170,17 +224,17 @@ def gpu_flag_action(n, sid, pod, line):
     from . import wake as _m_wake
     from .task import registry as _m_registry
 
-    readings = re.findall(r"\bgpu (\d+(?:\.\d+)?)% \(gpu [^,]+, ([^)]*)\)", line)
-    if not readings or "no DCGM series" in line:
+    floor = _m_config.gpu_floor()
+    reading = measured_gpu_low(line, floor)
+    if not reading:
         return False
-    pct, model = min(readings, key=lambda item: float(item[0]))
-    if float(pct) >= 100 * _m_config.gpu_floor():                       # only NRP's own floor authorizes a stop; a stricter lab floor goes to review
-        return False
+    pct, model = reading
     t = _m_state.task_load(n)
     stage = _m_state.tstage(t, sid)
     if stage["state"] != "running":
         return True
-    age = _gpu_runtime(_m_cluster.job_pods(t["namespace"], stage["job"]), pod)
+    pods = _m_cluster.job_pods(t["namespace"], stage["job"])
+    age = _gpu_runtime(pods, pod)
     ramp_up = 60 * _m_config.gpu_ramp_up_minutes()
     if age is None or age < ramp_up:
         def log_wait(cur):
@@ -190,6 +244,17 @@ def gpu_flag_action(n, sid, pod, line):
                 age_text = "GPU container start unknown" if age is None else "GPU container running %.2fm" % (age / 60)
                 _m_state.tev(cur, "GPU ramp-up wait for %s (%s, %gm required): %s" % (pod, age_text, ramp_up / 60, line))
         _m_state.task_txn(n, log_wait)
+        return True
+
+    offenders = {pod}
+    for other, sample in (snapshot or {}).items():
+        if flag_rule(sample) == "gpu" and measured_gpu_low(sample, floor):
+            other_age = _gpu_runtime(pods, other)
+            if other_age is not None and other_age >= ramp_up:
+                offenders.add(other)
+    unconfirmed = unconfirmed_util_pods(stage, pods, offenders)
+    if unconfirmed:
+        report_partial_util(t, stage, "gpu", offenders, unconfirmed)
         return True
 
     cpu = next((value + "%" for key, _, _, value, _ in _m_state.FLAG_RES.findall(line) if key == "cpu"), "unreported")
@@ -245,26 +310,41 @@ def gpu_flag_action(n, sid, pod, line):
     return True
 
 
-def task_pod_flag(st, n, sid, pod, kind, line):
+def task_pod_flag(st, n, sid, pod, kind, line, snapshot=None):
     """Route measured GPU and NRP band flags to safety rules, and other util flags to review."""
     from . import ladder as _m_ladder  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
-    if kind == "STUCK":
-        _m_ladder.task_fail(n, sid, "infra", "stuck:" + _m_state.norm_sig(line.split(" ", 2)[-1])[:60], "pod %s STUCK: %s" % (pod, line[:200]))
-        return
     rule = flag_rule(line)
-    if rule == "lab":
+    if kind != "STUCK" and rule == "lab":
         current_task = _m_state.task_load(n)
         shadow_utilization(current_task, _m_state.tstage(current_task, sid), pod, line, "legacy utilization review")
-    if rule == "lab" and active_waiver(_m_state.task_load(n), sid):               # the owner-side lab floor only, and the fix agent showed the Job is healthy
+    if kind != "STUCK" and rule == "lab" and active_waiver(_m_state.task_load(n), sid):               # the owner-side lab floor only, and the fix agent showed the Job is healthy
         st["strikes"].pop(pod, None)
         return
     t = _m_state.task_load(n)
     stage = _m_state.tstage(t, sid)
-    if rule == "gpu" and gpu_flag_action(n, sid, pod, line):
-        return
-    if rule == "nrp":
-        utilization_band_action(n, sid, pod, line)
+    if kind != "STUCK":
+        if rule == "gpu" and gpu_flag_action(n, sid, pod, line, snapshot):
+            return
+        if rule == "nrp":
+            utilization_band_action(n, sid, pod, line)
+            return
+    # The legacy fixer can also request deletion or replacement of an entire Job.
+    if stage["state"] == "running":
+        from . import cluster
+        try:
+            pods = cluster.job_pods(t["namespace"], stage["job"])
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            pods = []
+        names = {item["metadata"]["name"] for item in pods}
+        offenders = {pod} | {other for other, sample in (snapshot or {}).items() if other in names
+                             and sample.startswith(kind + " ") and flag_rule(sample) == rule}
+        unconfirmed = unconfirmed_util_pods(stage, pods, offenders)
+        if unconfirmed:
+            report_partial_util(t, stage, rule if kind != "STUCK" else "stuck", offenders, unconfirmed)
+            return
+    if kind == "STUCK":
+        _m_ladder.task_fail(n, sid, "infra", "stuck:" + _m_state.norm_sig(line.split(" ", 2)[-1])[:60], "pod %s STUCK: %s" % (pod, line[:200]))
         return
     evidence = _m_sizing.memory_low_evidence(t, stage, pod) if kind == "LOW" and any(k == "mem" and int(pct) < 20 for k, use, req, pct, mx in _m_state.FLAG_RES.findall(line)) else None
     if evidence and evidence["ramp_up"]:
@@ -420,7 +500,7 @@ def canary_stop_plan(t, s, pod):
         return None, "peak evidence unavailable (%s: %s); no restart was attempted" % (type(exc).__name__, str(exc)[:120])
 
 
-def utilization_band_action(n, sid, pod, line, scheduled=False):
+def utilization_band_action(n, sid, pod, line, scheduled=False, offenders=None):
     """An NRP band flag always has a bounded lifetime, even for watch-only tasks."""
     from . import stage_jobs as _m_stage_jobs
     from . import cluster as _m_cluster
@@ -469,10 +549,28 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
             "nrp_stop_observation", {"deadline": first + grace, "pod": pod, "line": line}))
 
     try:
-        count = sum(1 for o in _m_cluster.namespace_offenders(t["namespace"]) if o["ours"])
+        if offenders is None:
+            offenders = _m_cluster.namespace_offenders(t["namespace"])
+        count = sum(1 for o in offenders if o["ours"])
     except Exception:
         count = 0
     stop = scheduled or _m_state.now() - first >= grace or count >= int(_m_config.util_policy().get("account_block_after_violating_pods", 4)) - 1
+    try:
+        pods = _m_cluster.job_pods(t["namespace"], s["job"])
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pods = []
+    violating = {pod}
+    ages = _m_sizing.job_pod_ages(t, s, pods)
+    for offender in offenders or []:
+        other, sample = offender.get("pod"), offender.get("line", "")
+        if other in ages and flag_rule(sample) == "nrp" and sample.split(maxsplit=1)[0] == line.split(maxsplit=1)[0]:
+            match = _m_state.AGE_RE.search(sample)
+            if (int(match.group(1)) * 60 if match else ages[other]) >= ramp_up:
+                violating.add(other)
+    unconfirmed = unconfirmed_util_pods(s, pods, violating)
+    if unconfirmed:
+        report_partial_util(t, s, "nrp", violating, unconfirmed)
+        return
     canary_note = ""
     if stop and s.get("sizing_canary") and not s.get("coordinator_sized"):
         # A canary is never shrunk below what it needed: it restarts at NRP's exempt size when its peak fits there, otherwise it is
@@ -725,12 +823,13 @@ def due_nrp_stops():
                 live.pop("nrp_stop_observation", None)
                 live.pop("nrp_flag_since", None)
             try:
-                flagged = {o["pod"]: o["line"] for o in _m_cluster.namespace_offenders(task["namespace"])}
+                offenders = _m_cluster.namespace_offenders(task["namespace"])
+                flagged = {o["pod"]: o["line"] for o in offenders}
             except Exception:
                 flagged = None
             if flagged is not None:
                 if pod in flagged:
-                    utilization_band_action(name, stage["id"], pod, flagged[pod], scheduled=True)
+                    utilization_band_action(name, stage["id"], pod, flagged[pod], scheduled=True, offenders=offenders)
                 else:
                     state.task_txn(name, release)               # back in band, finished or gone
                 continue

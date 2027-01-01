@@ -155,3 +155,63 @@ class TerminalWakeCommands(Ladder):
 for _name, _value in vars(test_ladder.LadderTests).items():
     if not _name.startswith(('test_', '__')):
         setattr(TerminalWakeCommands, _name, _value)
+
+
+@pytest.mark.parametrize("failure,held", [
+    ("sample", "a"), ("integrity", None), ("authorization", None), ("budget", None),
+])
+def test_stage_hold_submits_only_proven_independent_stages(monitor, failure, held):
+    from test_sizing_rollout import mod
+
+    m = monitor
+    t = task(m)
+    model = mod(m, "task.model")
+    original = t["stages"][0]
+    original.update(failure_scope="stage", after=[], after_declared=True)
+    t["failure"].update(cls="code", sig="code:sample-error")
+    if failure == "integrity":
+        t["failure"].update(cls="outputs", sig="postcheck")
+    if failure == "budget":
+        t["max_retries"] = 1
+        t["attempts"] = [{"stage": "a", "sig": "older", "cls": "code"}]
+    else:
+        t["attempts"] = [{"stage": "a", "sig": "code:sample-error", "cls": "code"}]
+    for sid, edges in (
+        ("independent", {"after": [], "after_declared": True}),
+        ("dependent", {"after": ["a"], "after_declared": True}),
+        ("marker", {"after": [], "after_s3": original["done_s3"], "after_declared": True}),
+        ("transitive", {"after": ["marker"], "after_declared": True}),
+        ("undeclared", {"after": []}),
+        ("unknown", {"after": ["missing"], "after_declared": True}),
+    ):
+        t["stages"].append(dict(original, id=sid, job=sid, state="pending", **{
+            **edges, "after_declared": edges.get("after_declared", False),
+            "done_s3": ["s3://test/" + sid],
+        }))
+    m.task_write(t)
+    args = argparse.Namespace(dry_run=False)
+
+    def submit(name, sid, why, by):
+        def submitted(cur):
+            m.tstage(cur, sid).update(state="running")
+            model.transition(cur, "submit")
+        m.task_txn(name, submitted)
+        return True, "submitted"
+
+    with (
+        patch.dict(m.OWNER, {"deputy_enabled": False}),
+        patch.object(mod(m, "cluster"), "jobs_in", return_value={}),
+        patch.object(m, "tier0_fix", return_value=False),
+        patch.object(m, "s3_exists", return_value=False),
+        patch.object(m, "do_submit", side_effect=submit) as applied,
+    ):
+        if failure == "authorization":
+            m.escalate(t["name"], "shared GPU authorization expired")
+        mod(m, "task.pass_").process_task(t["name"], args)
+    saved = m.task_load(t["name"])
+    assert saved.get("hold_stage") == held
+    assert saved["status"] == ("NEEDS_OWNER" if failure == "authorization" else "WITH_COORDINATOR")
+    assert saved["failure"]["stage"] == "a"
+    assert [call.args[1] for call in applied.call_args_list] == (["independent"] if held else [])
+    assert all(m.tstage(saved, sid)["state"] == "pending"
+               for sid in ("dependent", "marker", "transitive", "undeclared", "unknown"))

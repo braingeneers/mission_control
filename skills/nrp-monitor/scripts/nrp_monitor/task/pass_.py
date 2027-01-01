@@ -239,23 +239,22 @@ def advance_task(n, jobs, a):
             _m_state.task_txn(n, lambda t: _m_model.transition(t, "resubmit"))
     _m_ladder.observe_task(n, jobs)
     _m_tier0.report_long_pending(n, jobs)
-    if _m_state.task_load(n)["status"] in _m_state.TASK_HELD:
-        return
-    _m_util.process_util_event(n, a)
     t = _m_state.task_load(n)
-    if t["status"] in _m_state.TASK_HELD:
+    if t["status"] not in _m_state.TASK_HELD:
+        _m_util.process_util_event(n, a)
+        t = _m_state.task_load(n)
+    if t["status"] not in _m_state.TASK_HELD:
+        _m_ladder.check_record_oom(n, a)
+        t = _m_state.task_load(n)
+    if t["status"] in _m_state.TASK_HELD and not _m_model.scoped_hold(t):
         return
-    _m_ladder.check_record_oom(n, a)                                               # a second OOM on the record: hold it, wake the coordinator once
-    t = _m_state.task_load(n)
-    if t["status"] in _m_state.TASK_HELD:
-        return
-    if t.get("failure"):
+    if t.get("failure") and not _m_model.scoped_hold(t):
         if not _m_tier0.tier0_fix(n, a):                                           # fixed rules first (no model); the agents only when none applies
             _m_ladder.handle_failure(n, a)
         from .. import sizing as _m_sizing
         t = _m_state.task_load(n)
         # An OOM on a record-sized stage (record not held) concerns that stage only: its siblings keep submitting while it is handled.
-        if t["status"] in _m_state.TASK_HELD or not _m_sizing.stage_local_oom(t):
+        if not _m_model.scoped_hold(t) and (t["status"] in _m_state.TASK_HELD or not _m_sizing.stage_local_oom(t)):
             return
     try:
         from .. import sizing as _m_sizing
@@ -264,10 +263,15 @@ def advance_task(n, jobs, a):
         _m_state.log("task %s: automatic sizing record failed: %s: %s" % (n, type(exc).__name__, str(exc)[:160]))
     t = _m_state.task_load(n)
     for s in t["stages"]:
-        if s["state"] == "pending" and all(_m_state.tstage(t, x)["state"] == "done" for x in s["after"]):
-            if a.dry_run:
-                print("[dry-run] task %s: would submit stage %s (%s)" % (n, s["id"], s["job"]))
-                continue
+        if s["state"] != "pending":
+            continue
+        current = _m_state.task_load(n)
+        if current["status"] not in _m_state.TASK_LIVE and not _m_model.scoped_hold(current):
+            return
+        held = _m_model.scoped_hold(current)
+        if held and not _m_model.stage_independent(current, s, held):
+            continue
+        if all(_m_state.tstage(t, x)["state"] == "done" for x in s["after"]):
             if s.get("after_s3") or s.get("waiting_on"):
                 miss = s3_gate(s)
                 note_waiting(n, s["id"], miss)
@@ -309,8 +313,8 @@ def advance_task(n, jobs, a):
                 _m_ladder.escalate(n, msg.split(". Report STOPPED")[0], a)
                 return
             if not ok:
-                _m_ladder.task_fail(n, s["id"], "infra", "apply:" + _m_state.norm_sig(msg), "submit failed: " + msg)
-                _m_ladder.handle_failure(n, a)
+                if _m_ladder.task_fail(n, s["id"], "infra", "apply:" + _m_state.norm_sig(msg), "submit failed: " + msg):
+                    _m_ladder.handle_failure(n, a)
                 return
             if _m_state.task_load(n)["status"] == "blocked":
                 return
@@ -359,6 +363,8 @@ def recover_held_completion(n, jobs):
     from .. import s3 as _m_s3  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .. import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
     t = _m_state.task_load(n)
+    if t.get("hold_requires_review"):
+        return False
     sid = (t.get("failure") or {}).get("stage")
     stages = [s for s in t["stages"] if s["id"] == sid] if sid else [s for s in t["stages"] if s["state"] in ("running", "failed")]
     completed = [s for s in stages if (jobs.get(s["job"]) or {}).get("state") == "ok"]
@@ -403,6 +409,7 @@ def process_tasks(a, st):
 
 
 def process_task(n, a):
+    from . import model as _m_model
     from .. import cluster as _m_cluster  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .. import ladder as _m_ladder  # Local import breaks orchestration cycle; patches stay on the defining module.
     from .. import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -411,7 +418,7 @@ def process_task(n, a):
     t = _m_state.task_load(n)
     try:
         # Deterministic manifest corruption cannot improve by retrying. Do not edit legacy files.
-        if t["status"] not in _m_state.TASK_HELD and not a.dry_run:
+        if (t["status"] not in _m_state.TASK_HELD or _m_model.scoped_hold(t)) and not a.dry_run:
             invalid = None
             for stage in t["stages"]:
                 if stage.get("manifest"):
@@ -433,8 +440,11 @@ def process_task(n, a):
             if t.get("queue_hold") and not a.dry_run:
                 _m_tier0.report_long_pending(n, jobs)
                 t = _m_state.task_load(n)
-            if t["status"] in _m_state.TASK_HELD and (a.dry_run or not recover_held_completion(n, jobs)):
-                return
+            if t["status"] in _m_state.TASK_HELD:
+                if a.dry_run:
+                    return
+                if not recover_held_completion(n, jobs) and not _m_model.scoped_hold(t):
+                    return
         advance_task(n, jobs, a)
         if t.get("task_exception") and not a.dry_run:
             _m_state.task_txn(n, lambda cur: cur.pop("task_exception", None))

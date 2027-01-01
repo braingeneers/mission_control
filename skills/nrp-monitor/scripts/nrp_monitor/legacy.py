@@ -74,6 +74,7 @@ def check_pods(a, st):
         del st["strikes"][pod]                                               # not flagged this pass: reset
     acct_alarm(st, lines, bad, a.dry_run, mine)
     launched = 0
+    snapshot = {pod: line for _, pod, line in flagged}
     for kind, pod, line in flagged:
         strike = 2 if st["strikes"].get(pod) else 1
         gap = 10**9 if kind == "FAILED" else (_m_state.STRIKE_GAP_S if strike == 2 else _m_state.POD_DEDUPE_S)
@@ -93,7 +94,7 @@ def check_pods(a, st):
         if tk:                                                            # route the registered pod through task safety and review rules
             if not a.dry_run:
                 st["pods"][pod] = _m_state.now()
-                _m_util.task_pod_flag(st, tk[0], tk[1], pod, kind, line)
+                _m_util.task_pod_flag(st, tk[0], tk[1], pod, kind, line, snapshot)
             else:
                 print("[dry-run] pod %s belongs to task %s: %s" % (pod, tk[0], line[:120]))
             continue
@@ -106,6 +107,17 @@ def check_pods(a, st):
             else:
                 print("[dry-run] pod %s strike %d: record resize %s" % (pod, strike, _m_task_model.resize_advice(line)))
             continue
+        if owner:
+            siblings = {other for other, job in mine.items() if job == owner}
+            offenders = {other for other_kind, other, sample in flagged
+                         if other in siblings and other_kind == kind and _m_util.flag_rule(sample) == rule}
+            if siblings - offenders:
+                if not a.dry_run:
+                    ref = _m_wake.owner_of_job(st, owner)
+                    _m_notify.push("Job %s has a partial utilization flag (%s). Whole-Job action held."
+                                   % (owner, ", ".join(sorted(offenders))),
+                                   "partial-util:" + owner + ":" + ",".join(sorted(offenders)), refs=[ref] if ref else [])
+                continue
         if launched >= _m_state.MAX_POD_AGENTS:
             break
         launched += 1
@@ -181,6 +193,7 @@ def gpu_long_pass(a, st, mine):
     from . import ladder as _m_ladder  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import state as _m_state  # Local import breaks orchestration cycle; patches stay on the defining module.
+    from . import util as _m_util
     from . import wake as _m_wake  # Local import breaks orchestration cycle; patches stay on the defining module.
     if not mine:
         return
@@ -194,10 +207,35 @@ def gpu_long_pass(a, st, mine):
     seen = st.setdefault("gpu_long", {})
     for pod in [p for p in seen if p not in mine]:
         del seen[pod]
-    for pod, action, pct, age_s, line in gpu_long_actions(warn_lines, enforce_lines, mine):
+    actions = gpu_long_actions(warn_lines, enforce_lines, mine)
+    enforcing = {pod for pod, action, *_ in actions if action == "enforce"}
+    flagged_pods = {pod for pod, *_ in actions}
+    job_pods = {}
+    for pod, owner in mine.items():
+        job_pods.setdefault(owner, set()).add(pod)
+    deleted_jobs = set()
+    for pod, action, pct, age_s, line in actions:
         owner = mine.get(pod)
-        tk = _m_state.task_of_job(owner) if owner else None
+        tk = _m_state.task_of_job(owner, namespace=_m_state.NS) if owner else None
         refs = [_m_wake.owner_of_job(st, owner)] if owner and _m_wake.owner_of_job(st, owner) else []
+        if owner in deleted_jobs:
+            continue
+        if owner:
+            task = _m_state.task_load(tk[0]) if tk else None
+            stage = _m_state.tstage(task, tk[1]) if task else None
+            siblings = job_pods[owner]
+            violating = siblings & (enforcing if action == "enforce" else flagged_pods)
+            pods = _m_cluster.job_pods(_m_state.NS, owner) if task or len(siblings) > 1 else []
+            unconfirmed = _m_util.unconfirmed_util_pods(stage, pods, violating)
+            if not pods and len(siblings) > 1:
+                unconfirmed = ["fan-out pod inventory unavailable"]
+            if unconfirmed:
+                if not a.dry_run and task:
+                    _m_util.report_partial_util(task, stage, "gpu-long", violating, unconfirmed)
+                elif not a.dry_run:
+                    _m_notify.push("GPU utilization review for Job %s: flagged pods %s. Whole-Job action held."
+                                   % (owner, ", ".join(sorted(violating))), "gpu-long-partial:" + owner, refs=refs)
+                continue
         pct_s = "?" if pct is None else "%.0f%%" % pct
         if action == "warn":
             if _m_state.now() - seen.get(pod, {}).get("warned", 0) < _m_state.GPU_WARN_DEDUPE_S:
@@ -248,6 +286,8 @@ def gpu_long_pass(a, st, mine):
             _m_state.log(result.stderr.strip())
         else:
             seen.setdefault(pod, {})["deleted"] = _m_state.now()
+            if owner:
+                deleted_jobs.add(owner)
         _m_state.log("gpu-long ENFORCE %s (%s %s) rc=%s: %s" % (pod, target[0], target[1], rc, line[:200]))
         if tk and rc == 0:
             _m_state.task_txn(n, lambda t: _m_state.tstage(t, sid).update(util_deleted="%s (rule gpu, %d-min window): %s" % (why, _m_state.GPU_ENFORCE_WINDOW_MIN, line[:200])))

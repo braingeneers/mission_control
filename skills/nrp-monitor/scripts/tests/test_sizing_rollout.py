@@ -1264,7 +1264,8 @@ def test_the_digest_says_how_many_tasks_are_still_grandfathered(monitor):
     sh, sz_ = mod(monitor, 'sizing_health'), mod(monitor, 'sizing')
     task(monitor, 'old-one')
     monitor.task_txn('old-one', lambda v: v['stages'][0].update(state='pending'))
-    with patch.object(sz_, 'config_gate_since', return_value=100):
+    with patch.object(sz_, 'config_gate_since', return_value=100), \
+            patch.object(mod(monitor, 'state'), 'now', return_value=sz_.grandfather_until() - 1):
         text = '\n'.join(sh.grandfather_lines())
         assert '1 live task(s) are grandfathered' in text and 'old-one' in text and '2026-12-17' in text
         monitor.task_txn('old-one', lambda v: v['stages'][0].update(state='done'))

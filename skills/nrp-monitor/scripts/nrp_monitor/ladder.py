@@ -107,7 +107,13 @@ def task_fail(n, sid, cls, sig, detail, logs=None, extra=None):
                             s["sizing_oom_pending"] = applied["record"]
         t["failure"]["fingerprint"] = _m_decisions.fingerprint(t, t["failure"])
         _m_state.tev(t, "stage %s FAILED [%s] %s" % (sid, cls, detail[:200]))     # no wake here: a failure goes up the ladder first (Tier 0/1/2 handle it)
-    return _m_state.task_txn(n, f)
+    recorded = _m_state.task_txn(n, f)
+    if not recorded:
+        current = _m_state.task_load(n)
+        held = _m_task_model.scoped_hold(current) if current else None
+        if held and sid != held:
+            to_coordinator(n, "additional stage failure %s [%s]: %s" % (sid, cls, detail), deputy=False)
+    return recorded
 
 
 def check_record_oom(n, a=None):
@@ -177,6 +183,8 @@ def escalate(n, reason, a=None):
     def f(t):
         if not _m_task_model.can(t, "escalate"):
             return False
+        if t.get("hold_stage"):
+            t["hold_requires_review"] = True
         _m_task_model.transition(t, "escalate", "NEEDS_OWNER: " + reason, reason=" ".join(reason.split())[:400],
                                  needs_since=_m_state.now(), escalations=t.get("escalations", 0) + 1)
         out["k"], out["label"] = "task:%s:%d" % (n, t["escalations"]), t["label"]
@@ -190,6 +198,8 @@ def coordinator_summary(t, reason):
     """The short text a Tier 3 wake carries: what happened, and where to look. No logs, no secrets."""
     n, f = t["name"], t.get("failure") or {}
     bits = ["NRP task %s needs its coordinator chat (the owner is NOT notified unless you say so): %s" % (n, reason)]
+    if held := _m_task_model.scoped_hold(t):
+        bits.append("Stage hold: %s and stages without proven independence. Independent approved stages continue." % held)
     if f:
         bits.append("Event: stage %s [%s] %s." % (f.get("stage"), f.get("cls"), (f.get("detail") or "")[:200]))
     if f:
@@ -203,13 +213,14 @@ def coordinator_summary(t, reason):
     return " ".join(bits)[:2400]
 
 
-def to_coordinator(n, reason, a=None, deputy=True):
+def to_coordinator(n, reason, a=None, deputy=True, hold_stage=None):
     """Tier 3: wake the task's coordinator chat (its webhook; same machinery as the done/failure wakes) with a short summary and pointers.
     The task goes to WITH_COORDINATOR, not NEEDS_OWNER: the owner is told only if the chat runs `task needs-owner`. With no webhook
     configured for the task there is nobody to wake, so the owner is told instead (NEEDS_OWNER) and nothing is lost. A wake that cannot
     be delivered (wake_failed) or an answer that never comes (check_coordinator_waits) falls back the same way."""
     t = _m_state.task_load(n)
-    if terminal_task(n) or t["status"] in _m_state.TASK_HELD:
+    if terminal_task(n) or (t["status"] in _m_state.TASK_HELD and
+                            (not _m_task_model.scoped_hold(t) or hold_stage)):
         return
     failure = t.get("failure")
     if deputy and failure and not (a and a.dry_run) and _m_state.OWNER.get("deputy_enabled", True):
@@ -235,9 +246,16 @@ def to_coordinator(n, reason, a=None, deputy=True):
 
     def f(t):
         if not _m_task_model.can(t, "coordinate"):
-            return False
-        _m_task_model.transition(t, "coordinate", reason=reason[:400], coordinator_since=_m_state.now(),
-                                 coordinator_wakes=t.get("coordinator_wakes", 0) + 1)
+            if not _m_task_model.scoped_hold(t) or hold_stage:
+                return False
+        else:
+            _m_task_model.transition(t, "coordinate")
+        if hold_stage and (t.get("failure") or {}).get("stage") == hold_stage:
+            t["hold_stage"] = hold_stage
+        elif t.pop("hold_stage", None):
+            t["hold_requires_review"] = True
+        t.update(reason=reason[:400], coordinator_since=_m_state.now(),
+                 coordinator_wakes=t.get("coordinator_wakes", 0) + 1)
         out["event"] = _m_wake.queue_task_webhook(t, "escalation", summary=coordinator_summary(t, reason))
         _m_state.tev(t, "WITH_COORDINATOR (Tier 3, wake queued): " + reason)
     if _m_state.task_txn(n, f):
@@ -571,4 +589,10 @@ def handle_failure(n, a):
     for step in LADDER:
         d = step(c)
         if d:
+            # Scope only a declared sample-local failure. Shared checks and budgets retain the task-wide stop.
+            if (step in (same_signature, class_budget, fixer) and d.action == "coordinator"
+                    and _m_state.tstage(c.t, f["stage"]).get("failure_scope") == "stage"
+                    and f["cls"] in ("code", "resources", "slow")
+                    and not retry_cap(c) and not systemic_failure(c.t, f) and not gpu_expired(c)):
+                return to_coordinator(c.n, d.reason, c.a, hold_stage=f["stage"])
             return act(c, d)

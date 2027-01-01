@@ -44,6 +44,10 @@ class Base(unittest.TestCase):
         for n in ("claude", "codex"):
             (self.bin / n).write_text(FAKE.replace("@FAKE@", str(self.fake)))
             (self.bin / n).chmod(0o755)
+        # These fake session IDs have no live processes. Keep the wake tests
+        # independent of the host process table and macOS's setuid ps binary.
+        (self.bin / "ps").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "ps").chmod(0o755)
         self.chat_dir = self.tmp / "chat"
         self.chat_dir.mkdir()
         self.env = patch.dict(os.environ, dict(wake_env(self.tmp), PATH="%s:/usr/bin:/bin" % self.bin,

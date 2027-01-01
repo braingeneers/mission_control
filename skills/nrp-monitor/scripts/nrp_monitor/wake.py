@@ -557,6 +557,9 @@ def wake_failed(n, event, why):
     if event.get("event_type") == "gpu_warning" and out.get("tries") == 1:   # a GPU alarm cannot wait ~30 min of retries: tell the owner now
         _m_notify.push("GPU ALARM NOT DELIVERED to the chat (%s); act yourself: %s" % (why[:40], event.get("summary") or ""),
              "gpu-warn-undelivered:%s" % event.get("event_id"), refs=["task:" + n])
+    if (event.get("urgent") or event.get("event_type") == "util_partial") and out.get("tries") == 1:
+        _m_notify.push("NRP warning could not reach its chat (%s): %s" % (why[:120], event.get("summary") or event["event_type"]),
+                       "wake-undelivered:" + event["event_id"], refs=["task:" + n])
     if out.get("reason") is not None:
         _m_ladder.escalate(n, "the coordinator chat could not be woken (delivery failed %d passes in a row: %s). %s" % (out["tries"], why, out["reason"]))
     elif out.get("dropped"):
@@ -620,7 +623,13 @@ def wake_text(t, event, harness="claude"):
                "this task's state folder and this chat's repo, git commit/push to main there, PushNotification. If you cannot finish, put "
                "\"NEEDS YOU:\" and the one thing needed at the top of your reply; this headless reply is not visible in T3, so the monitor "
                "DMs the owner that line.")
-    return head + body[:3000 - len(head) - len(tail)] + tail     # trim the summary, never the instructions
+    budget = 3000 - len(head) - len(tail)
+    if event.get("task_ids"):
+        # Milestone membership is part of the result, even when the details must be trimmed.
+        prefix = body.split(". Tasks: ", 1)[0]
+        members = prefix + ". Tasks: " + ", ".join(event["task_ids"]) + "."
+        budget = max(budget, len(members))
+    return head + body[:budget] + tail
 
 
 def wake_argv(target):
@@ -761,6 +770,10 @@ def stale_util_wake(task, event):
     return None
 
 
+def routine_wake(event):
+    return event.get("event_type") in ("done", "plan-fallback") and not event.get("urgent")
+
+
 def process_task_webhooks(a, st):
     from . import decisions as _m_decisions  # Local import breaks orchestration cycle; patches stay on the defining module.
     from . import notify as _m_notify  # Local import breaks orchestration cycle; patches stay on the defining module.
@@ -768,10 +781,15 @@ def process_task_webhooks(a, st):
     if a.dry_run or os.environ.get("NRP_MONITOR_NO_WAKE"):
         return
     opener = urllib.request.build_opener(NoWebhookRedirect())
+    urgent, routine = [], []
     for n in _m_state.task_names():
         t = _m_state.task_load(n) or {}
-        target = wake_target(t) or {"harness": "t3"}                   # no target: the webhook path fails and is counted like any failed wake
-        for event in (t.get("webhook_outbox") or [])[:10]:
+        target = wake_target(t) or {"harness": "t3"}
+        urgent.extend((n, t, target, event) for event in t.get("webhook_outbox", []) if not routine_wake(event))
+        routine.extend((n, t, target, event) for event in
+                       [event for event in t.get("webhook_outbox", []) if routine_wake(event)][:10])
+    for batch in (urgent, routine):
+        for n, t, target, event in batch:
             current = _m_state.task_load(n) or {}
             if not any(e["event_id"] == event["event_id"] for e in current.get("webhook_outbox", [])):
                 continue
@@ -829,7 +847,7 @@ def process_task_webhooks(a, st):
                         why += " (%s)" % type(e.reason).__name__
                 _m_state.log("task %s %s wake delivery failed: %s; will retry" % (n, target["harness"], why))
                 wake_failed(n, event, why)
-                break
+                continue
             usage = usage if isinstance(usage, dict) else {}
             _m_decisions.cost_event(n, "coordinator_result", "coordinator", "done", runner=target["harness"],
                        model=usage.get("model"), result=usage, event_id=event["event_id"], wake_kind=event.get("event_type"))

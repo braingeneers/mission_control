@@ -72,17 +72,18 @@ def close_continuation(n, status, line):
     if status in ("NOT-DONE", "STOPPED", "FAILED"):
         def reason_wake(cur):
             summary = "Continuation %s: %s" % (status, line)
-            found = False
             for owner in [cur] + _m_plan_wakes.step_siblings(cur, include_cancelled=True):
-                queued = [event for event in owner.get("webhook_outbox", []) if event.get("event_type") == "done"]
-                for event in queued:
-                    event["summary"] = summary
-                    found = True
-                if queued and owner["name"] != cur["name"]:
-                    _m_state.task_write(owner)  # already inside the global task transaction lock
-            if not found:
-                _m_wake.queue_task_webhook(cur, "done", summary=summary)
-        _m_state.task_txn(n, reason_wake)
+                event = next((e for e in owner.get("webhook_outbox", [])
+                              if e.get("event_type") == "done" and _m_wake.routine_wake(e)
+                              and not e.get("milestone")), None)
+                if event:
+                    event.update(summary=summary, urgent=True)
+                    if owner["name"] != cur["name"]:
+                        _m_state.task_write(owner)
+                    return
+            return _m_wake.queue_task_webhook(cur, "done", urgent=True, summary=summary) or False
+        if not _m_state.task_txn(n, reason_wake):
+            _m_notify.push("Continuation %s: %s" % (status, line), "continuation-warning:" + n, refs=["task:" + n])
     else:
         h = _m_plans.plan_header(od["plan"]) or {}
         _, held = _m_plans.next_steps(h, od["from_step"])
@@ -101,15 +102,15 @@ def close_continuation(n, status, line):
                     return  # the group summary carries this planned stop in the same pass
                 summary = "Planned stop reached: " + msg
                 queued = [(owner, event) for owner in [cur] + siblings for event in owner.get("webhook_outbox", [])
-                          if event.get("event_type") == "done"]
+                          if event.get("event_type") == "done" and not event.get("urgent")]
                 if queued:
                     owner, event = queued[-1]
-                    event["summary"] = summary
+                    event.update(summary=summary, urgent=True)
                     cur["stop_event_id"] = event["event_id"]
                     if owner["name"] != cur["name"]:
                         _m_state.task_write(owner)
                 else:
-                    event = _m_wake.queue_task_webhook(cur, "done", summary=summary)
+                    event = _m_wake.queue_task_webhook(cur, "done", summary=summary, urgent=True)
                     if event:
                         cur["stop_event_id"] = event
             _m_state.task_txn(n, stop_wake)

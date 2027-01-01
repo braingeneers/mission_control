@@ -32,6 +32,13 @@ def transition(t, event, why=None, **fields):
     nxt = TRANSITIONS.get(t.get("status"), {}).get(event)
     if nxt is None:
         raise IllegalTransition("task %s: %s is not allowed from %s" % (t.get("name"), event, t.get("status")))
+    # A successful sibling submit must preserve the outstanding coordinator decision.
+    if event == "submit" and t.get("hold_stage"):
+        nxt = "WITH_COORDINATOR"
+    elif event in ("release", "resubmit", "escalate", "cancel"):
+        t.pop("hold_stage", None)
+        if event != "escalate":
+            t.pop("hold_requires_review", None)
     t["status"] = nxt
     t.update(fields)
     if event == "release":
@@ -39,6 +46,35 @@ def transition(t, event, why=None, **fields):
     if why:
         _m_state.tev(t, why)
     return nxt
+
+
+def scoped_hold(t):
+    return t.get("hold_stage") if t.get("status") == "WITH_COORDINATOR" else None
+
+
+def stage_independent(t, stage, held):
+    """Prove independence over explicit stage edges and any matching S3 marker edges."""
+    stages = {s["id"]: s for s in t["stages"]}
+
+    proven = set()
+
+    def independent(sid, visiting):
+        if sid in proven:
+            return True
+        if sid == held or sid in visiting or sid not in stages:
+            return False
+        current = stages[sid]
+        if not current.get("after_declared") or not isinstance(current.get("after"), list):
+            return False
+        gates = current.get("after_s3") or []
+        parents = current["after"] + [other["id"] for other in stages.values()
+                                      if any(key in gates for key in other.get("done_s3", []))]
+        if not all(isinstance(parent, str) and independent(parent, visiting | {sid}) for parent in parents):
+            return False
+        proven.add(sid)
+        return True
+
+    return held in stages and independent(stage["id"], set())
 
 
 def resize_advice(line):

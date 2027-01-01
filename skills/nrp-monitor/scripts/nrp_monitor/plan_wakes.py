@@ -65,7 +65,8 @@ def process_group_wakes(a):
                 if not members or completion_policy(members[0]) != "group" or not group_ready(h, group, members):
                     continue
                 st = _m_plans.plan_state(pid)
-                summary = "Plan %s group %s complete. " % (pid, group)
+                names = sorted(t["name"] for t in members)
+                summary = "Plan %s group %s complete. Tasks: %s. " % (pid, group, ", ".join(names))
                 summary += "; ".join("%s: %d/%d stages done; results %s; postcheck %s; outputs %s; %s" % (
                     t["name"], sum(s["state"] == "done" for s in t["stages"]), len(t["stages"]),
                     _m_plans.plan_dir(pid) / "results.md", json.dumps(t.get("postcheck_result")),
@@ -91,10 +92,9 @@ def process_group_wakes(a):
                     _m_notify.write_json(_m_plans.plan_dir(pid) / "state.json", st)
                     continue
                 t = next((t for t in reversed(members) if _m_wake.wake_target(t)), members[-1])
-                event = _m_wake.queue_task_webhook(t, "done", summary=summary)
+                event = _m_wake.queue_task_webhook(t, "done", summary=summary, milestone=key, task_ids=names)
                 if event:
                     t.setdefault("group_wakes", {})[key] = event
-                    names = sorted(t["name"] for t in members)
                     t.setdefault("group_wake_members", {})[key] = names
                     st.setdefault("group_wake_members", {})[group] = names
                     _m_state.task_write(t)

@@ -573,7 +573,7 @@ def validate_task(raw, warn, plan_gpu=None):
             except (OSError, ValueError, KeyError, TypeError):
                 bad.append("%s: cannot determine smoke/profile pod count" % w)
         after = s.get("after", [])
-        if not isinstance(after, list):
+        if not isinstance(after, list) or not all(isinstance(x, str) for x in after):
             bad.append("%s: after = list of stage ids" % w)
             after = []
         a3 = s.get("after_s3", [])
@@ -594,6 +594,13 @@ def validate_task(raw, warn, plan_gpu=None):
             res = None
         stage = {"id": sid, "job": job, "manifest": os.path.expanduser(m) if isinstance(m, str) else None,
                  "after": after, "done_s3": d3, "state": st0, "attempt": 1}
+        if "after" in s:
+            stage["after_declared"] = True
+        if "failure_scope" in s:
+            if s["failure_scope"] not in ("stage", "task"):
+                bad.append(f"{w}: failure_scope must be stage or task")
+            else:
+                stage["failure_scope"] = s["failure_scope"]
         for key in ("fanout", "sizing_canary"):
             if key in s:
                 if type(s[key]) is not bool:

@@ -305,3 +305,70 @@ def test_ramp_up_age_from_line_or_unknown(monitor, line, pods, acted):
          patch.object(m, 'save_task_logs'), patch.object(m, 'delete_owned_job', return_value=result([])) as kc, patch.object(m, 'push'):
         m.task_pod_flag({}, 'sample', 'a', 'work-17-abc', 'LOW', line)
     assert kc.called == acted
+
+
+@pytest.mark.parametrize("flagged_count", [2, 151])
+def test_fanout_band_stop_requires_evidence_for_every_active_pod(monitor, flagged_count):
+    m = monitor
+    t = running(m, resumable=True)
+    stage = t["stages"][0]
+    doc = m.manifest_doc(stage["manifest"])
+    doc["spec"].update(completions=151, parallelism=151)
+    m.manifest_write(stage["manifest"], doc)
+    pods = [{"metadata": {"name": f"p-{i}"}, "status": {"phase": "Running"}} for i in range(151)]
+    offenders = [{"pod": f"p-{i}", "ours": True, "line": f"LOW p-{i} age 40m cpu 0.1/8 (1%) rule=nrp"}
+                 for i in range(flagged_count)]
+    m.task_txn("sample", lambda cur: cur["stages"][0].update(nrp_flag_since=7000))
+    with (
+        patch.object(m, "now", return_value=10000),
+        patch.object(m, "job_pods", return_value=pods),
+        patch.object(m, "namespace_offenders", return_value=offenders),
+        patch.object(m, "save_task_logs"),
+        patch.object(m, "delete_owned_job", return_value=result([])) as delete,
+        patch.object(m, "utilization_restart") as restart,
+        patch.object(m, "push"),
+    ):
+        m.utilization_band_action("sample", "a", "p-0", offenders[0]["line"])
+    saved = m.task_load("sample")
+    restart.assert_not_called()
+    if flagged_count == 2:
+        delete.assert_not_called()
+        assert saved["stages"][0]["state"] == "running"
+        assert saved["stages"][0]["partial_util_holds"] == {"nrp": ["p-0", "p-1"]}
+        warning, = saved["webhook_outbox"]
+        assert warning["event_type"] == "util_partial"
+        assert "p-0, p-1" in warning["summary"]
+    else:
+        delete.assert_called_once()
+        assert saved["status"] == "WITH_COORDINATOR"
+
+
+@pytest.mark.parametrize("flagged_count", [2, 4])
+def test_gpu_ramp_enforces_only_when_all_active_pods_are_below_floor(monitor, flagged_count):
+    from test_sizing_rollout import mod
+
+    m = monitor
+    running(m)
+    pods = [{
+        "metadata": {"name": f"gpu-{i}"},
+        "spec": {"containers": [{"name": "worker", "resources": {"limits": {"nvidia.com/gpu": 1}}}]},
+        "status": {"phase": "Running", "containerStatuses": [
+            {"name": "worker", "state": {"running": {"startedAt": "1970-01-01T00:01:00Z"}}}
+        ]},
+    } for i in range(4)]
+    snapshot = {f"gpu-{i}": f"LOW gpu-{i} gpu 3% (gpu 1, A10) rule=gpu" for i in range(flagged_count)}
+    with (
+        patch.object(m, "now", return_value=10000),
+        patch.object(m, "job_pods", return_value=pods),
+        patch.object(m, "save_task_logs", return_value=None),
+        patch.object(m, "delete_owned_job", return_value=result([])) as delete,
+    ):
+        assert mod(m, "util").gpu_flag_action("sample", "a", "gpu-0", snapshot["gpu-0"], snapshot)
+    saved = m.task_load("sample")
+    if flagged_count < len(pods):
+        delete.assert_not_called()
+        assert saved["stages"][0]["state"] == "running"
+        assert saved["stages"][0]["partial_util_holds"]["gpu"] == ["gpu-0", "gpu-1"]
+    else:
+        delete.assert_called_once()
+        assert saved["stages"][0]["state"] == "failed"

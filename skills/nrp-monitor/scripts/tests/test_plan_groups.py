@@ -247,3 +247,80 @@ def test_not_done_replaces_sibling_legacy_event(monitor):
     events = [e for n in ('alpha', 'beta') for e in m.task_load(n).get('webhook_outbox', [])]
     assert len(events) == 1
     assert 'missing count' in events[0]['summary']
+
+
+def test_milestone_digest_and_independent_urgent_wakes(monitor, monkeypatch):
+    from test_sizing_rollout import mod
+
+    m = monitor
+    h = header(m, "groups: collect=1; review=2\n")
+    a = member(m, "alpha", "1")
+    b = member(m, "beta", "1", status="running")
+    c = member(m, "warning-a", "2")
+    d = member(m, "warning-b", "2")
+    args = argparse.Namespace(dry_run=False)
+    delivered = []
+    monkeypatch.delenv("NRP_MONITOR_NO_WAKE", raising=False)
+    monkeypatch.setitem(mod(m, "wake").WAKE_EXEC, "codex", lambda target, text: delivered.append(text))
+
+    m.close_continuation(c["name"], "NOT-DONE", "warning one: missing sidecar")
+    m.close_continuation(d["name"], "NOT-DONE", "warning two: row mismatch")
+    incident = task(m, "incident")
+    with patch.dict(m.OWNER, {"deputy_enabled": False}):
+        m.to_coordinator(incident["name"], "urgent escalation", deputy=False)
+    m.process_group_wakes(args)
+    assert not m.group_ready(h, "collect", [a, b])
+    m.process_task_webhooks(args, {})
+    assert len(delivered) == 3
+    assert any("warning one" in text for text in delivered)
+    assert any("warning two" in text for text in delivered)
+    assert any("urgent escalation" in text for text in delivered)
+
+    m.task_txn("beta", lambda cur: cur.update(status="done"))
+    m.process_group_wakes(args)
+    m.process_group_wakes(args)
+    pending = [event for name in ("alpha", "beta")
+               for event in m.task_load(name).get("webhook_outbox", [])]
+    event, = pending
+    assert event["milestone"] == "sample:collect"
+    assert event["task_ids"] == ["alpha", "beta"]
+    m.task_txn("incident", lambda cur: m.queue_task_webhook(cur, "util_partial", summary="warning three"))
+    m.process_task_webhooks(args, {})
+    assert len(delivered) == 5
+    assert "warning three" in delivered[3]
+    assert "Tasks: alpha, beta" in delivered[4]
+    assert not any(m.task_load(name).get("webhook_outbox") for name in m.task_names())
+
+
+def test_warning_retry_does_not_block_other_warnings(monitor, monkeypatch):
+    from test_sizing_rollout import mod
+
+    m = monitor
+    wake = mod(m, "wake")
+    task(m)
+    received = []
+    failed = False
+
+    def deliver(target, text):
+        nonlocal failed
+        if "first warning" in text and not failed:
+            failed = True
+            raise wake.WakeError("temporary receiver failure")
+        received.append(text)
+
+    monkeypatch.delenv("NRP_MONITOR_NO_WAKE", raising=False)
+    monkeypatch.setitem(wake.WAKE_EXEC, "codex", deliver)
+    for kind, summary in (("done", "routine completion"), ("util_partial", "first warning"),
+                          ("escalation", "second warning")):
+        m.task_txn("sample", lambda cur: m.queue_task_webhook(cur, kind, summary=summary))
+    args = argparse.Namespace(dry_run=False)
+    with patch.object(m, "push") as fallback:
+        m.process_task_webhooks(args, {})
+        fallback.assert_called_once()
+    assert "second warning" in received[0]
+    assert "routine completion" in received[1]
+    pending, = m.task_load("sample")["webhook_outbox"]
+    assert pending["summary"] == "first warning"
+    m.process_task_webhooks(args, {})
+    assert "first warning" in received[2]
+    assert m.task_load("sample")["webhook_outbox"] == []

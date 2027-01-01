@@ -182,6 +182,9 @@ def _do_submit(n, sid, reason, by):
         return False, "task is terminal"
     t = _m_state.task_load(n)
     s, ns, f = _m_state.tstage(t, sid), t["namespace"], t.get("failure")
+    held = _m_model.scoped_hold(t)
+    if held and s["state"] == "pending" and not _m_model.stage_independent(t, s, held):
+        return False, "stage %s is waiting on the coordinator hold for %s" % (sid, held)
     retry = s["state"] == "failed"
     if s["state"] not in ("pending", "failed"):
         return False, "stage %s is %s, nothing to submit" % (sid, s["state"])
@@ -336,7 +339,7 @@ def _do_submit(n, sid, reason, by):
         s2.pop("done_ts", None)
         s2.pop("pod_started", None)
         s2["dl"] = {"resubmits": (s2.get("dl") or {}).get("resubmits", 0)}      # a new Job gets fresh deadline tracking (Tier 0, deadline_watch)
-        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "sizing_windows"):
+        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "partial_util_holds", "sizing_windows"):
             s2.pop(key, None)
         s2.pop("util_deleted", None)
         if (t.get("util_event") or {}).get("stage") == sid:
@@ -426,7 +429,7 @@ def utilization_restart(n, sid=None, cpu=None, mem=None, container_resources=Non
             if mem is not None or any("memory" in v for v in (container_resources or {}).values()):
                 # An explicit memory resize: at submit it stands over the sizing record and the OOM floor (sizing.explicit_resize).
                 stage["explicit_resize"] = {"ts": stage["coordinator_sized"], "resources": resource_values(doc)}
-        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "sizing_windows", "submitted"):
+        for key in ("nrp_flag_since", "nrp_woken", "nrp_stopped", "nrp_stop_observation", "partial_util_holds", "sizing_windows", "submitted"):
             stage.pop(key, None)
         cur.pop("util_event", None)
         cur["webhook_outbox"] = []
