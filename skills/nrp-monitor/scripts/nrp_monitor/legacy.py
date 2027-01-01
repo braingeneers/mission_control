@@ -93,7 +93,10 @@ def check_pods(a, st):
         if tk:                                                            # route the registered pod through task safety and review rules
             if not a.dry_run:
                 st["pods"][pod] = _m_state.now()
-                _m_util.task_pod_flag(st, tk[0], tk[1], pod, kind, line)
+                try:
+                    _m_util.task_pod_flag(st, tk[0], tk[1], pod, kind, line)
+                except Exception as e:                                    # one pod's decision never stops the others' checks
+                    _m_state.log("pod %s flag error: %s: %s" % (pod, type(e).__name__, str(e)[:150]))
             else:
                 print("[dry-run] pod %s belongs to task %s: %s" % (pod, tk[0], line[:120]))
             continue

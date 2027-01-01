@@ -182,7 +182,8 @@ class Suppression(Base):
                "spec": {"containers": [{"name": "trainer", "resources": {"requests": {"nvidia.com/gpu": "1"}}}]},
                "status": {"containerStatuses": [{"name": "trainer", "state": {
                    "running": {"startedAt": "2020-01-01T00:00:00Z"}}}]}}
-        with patch.object(m, "job_pods", return_value=[pod]):
+        idle = [{"values": [[m.now() - 3600 + t, "5"] for t in range(0, 3600, 30)]}]     # GPU samples: never warm
+        with patch.object(m, "job_pods", return_value=[pod]), patch.object(m, "thanos_query", return_value=idle):
             self.flag(m, "LOW alice-t1-a-abc age 218m, 10m mean: gpu 5% (gpu 0, A100) [NRP violation] rule=gpu")
         self.assertEqual(len(self.notes()), 1)
 

@@ -60,7 +60,7 @@ def env(monitor, tmp_path, monkeypatch):  # noqa: F811
                patch.dict(m.WAKE_EXEC, {"t3-cli": lambda target, text: wakes.append((target, text))})]
     for p in patches:
         p.start()
-    yield types.SimpleNamespace(m=m, dir=tmp_path, name=t["name"], pushes=pushes, wakes=wakes, kube=kube, pods=pods)
+    yield types.SimpleNamespace(m=m, dir=tmp_path, name=t["name"], pushes=pushes, wakes=wakes, kube=kube, pods=pods, patch=monkeypatch)
     for p in patches:
         p.stop()
 
@@ -129,8 +129,24 @@ def test_healthy_gpu_no_action(env):
     run_pass(env)
     assert not env.wakes and not env.pushes and not env.kube
 
-def short_flag(e, age, reading=None, runtime=None):
+def gpu_samples(e, series):
+    """Fake Thanos: `series(seconds since GPU start)` sampled every 30 s; no CPU throttling series."""
+    def fake(query):
+        if "DCGM" not in query:
+            return []
+        start, run = e.gpu_start, int(e.m.now() - e.gpu_start)
+        return [{"values": [[start + t, str(series(t))] for t in range(0, run + 1, 30)]}]
+    e.patch.setattr(e.m, "thanos_query", fake)
+
+
+def warm_then_idle(t):
+    return 90 if t <= 90 else 3
+
+
+def short_flag(e, age, reading=None, runtime=None, series=warm_then_idle):
     import time
+    e.gpu_start = e.m.now() - (age * 60 if runtime is None else runtime)
+    gpu_samples(e, series)
     def started(seconds):
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(e.m.now() - seconds))
     e.pods[:] = [{"metadata": {"name": POD},
@@ -164,14 +180,14 @@ def test_short_gpu_safety_stop_without_agents(env, mode):
     f = t["failure"]
     assert (f["cls"], f["sig"], f["rule"], f["logs"]) == ("util", "util:gpu", "gpu", "saved.log")
     assert len(env.wakes) == 1
-    for fragment in ("10m", "GPU 3%", "NVIDIA A10", "CPU 30%", "CPU staging stage", "batching", "drop the GPU"):
+    for fragment in ("10m", "GPU 3%", "NVIDIA A10", "CPU 30%", "warmup ", "post-warm GPU mean", "CPU throttled periods unknown"):
         assert fragment in f["detail"]
         assert fragment in env.wakes[0][1]
 
 
 def test_gpu_ramp_up_logs_once_then_enforces_without_pod_dedupe(env, monkeypatch):
     monkeypatch.setenv("NRP_MONITOR_GPU_RAMP_UP_MINUTES", "30")
-    short_flag(env, 19)
+    short_flag(env, 19, series=lambda t: 3)
     run_pass(env)
     run_pass(env)
     t = env.m.task_load(env.name)
@@ -180,7 +196,7 @@ def test_gpu_ramp_up_logs_once_then_enforces_without_pod_dedupe(env, monkeypatch
     assert not t.get("util_event")
     assert not t.get("failure")
     assert not env.kube and not env.wakes
-    short_flag(env, 20)
+    short_flag(env, 20, series=lambda t: 3)
     run_pass(env)
     assert len(env.wakes) == 1
     assert env.m.task_load(env.name)["stages"][0]["state"] == "failed"
@@ -221,9 +237,12 @@ def test_gpu_safety_stop_requires_changed_manifest_to_resubmit(env, monkeypatch,
         apply.assert_not_called()
         doc["spec"]["template"]["spec"]["containers"][0]["args"].extend(["--prefetch-workers", "4"])
         path.write_text(json.dumps(doc))
+        m.task_txn(env.name, lambda t: t["stages"][0].update(gpu_query_failures={POD: {"n": 2, "ts": m.now()}}))
         assert m.cmd_tool(args) == 0
         apply.assert_called_once()
-    assert m.task_load(env.name)["stages"][0]["state"] == "running"
+    stage = m.task_load(env.name)["stages"][0]
+    assert stage["state"] == "running"
+    assert "gpu_query_failures" not in stage and stage["submitted_resources"]      # a submit starts both afresh
 
 
 def test_gpu_stop_retries_failed_delete_without_repeating_wake(env):
@@ -283,3 +302,131 @@ def test_missing_gpu_start_does_not_authorize_delete(env):
     run_pass(env)
     assert not env.kube and not env.wakes
     assert env.m.task_load(env.name)["stages"][0]["state"] == "running"
+
+
+@pytest.mark.parametrize("age,series,stopped", [
+    (14, lambda t: 3, False),                                  # never warm, before 15 minutes
+    (15, lambda t: 3, True),                                   # never warm at 15 minutes
+    (12, lambda t: 95 if t == 60 else 3, False),               # isolated early spike: not warm, still waiting
+    (16, lambda t: 95 if t == 60 else 3, True),                # isolated early spike then idle
+    (8, lambda t: 3 if t < 300 else 90, False),                # late warmup is not judged on the loading phase
+    (6, lambda t: 3 if t < 240 else 90, False),                # under 3 minutes of post-warm samples
+    (20, lambda t: 3 if t < 600 else 60 if t > 690 else 85, False),
+    (20, lambda t: 3 if t < 600 else 10 if t > 690 else 85, True),
+])
+def test_gpu_judged_after_warmup(env, age, series, stopped):
+    short_flag(env, age, series=series)
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+@pytest.mark.parametrize("age,stopped", [(9, False), (10, True)])
+def test_gpu_no_sample_history_keeps_the_old_stop(env, monkeypatch, age, stopped):
+    short_flag(env, age)
+    monkeypatch.setattr(env.m, "thanos_query", lambda q: [])
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+def test_gpu_warm_judgement_sparse_samples(monitor):  # noqa: F811
+    judge = monitor._modules["util"].gpu_warm_judgement
+    assert judge([(0, 90), (60, 90), (120, 90), (240, 10), (360, 10)], 0, 400, 40) == ("healthy", 0, 58)
+    assert judge([(0, 90), (120, 90), (240, 10), (900, 10)], 0, 1000, 40)[0] == "never_warm"      # two samples are not warm
+    assert judge([(0, 90), (60, 90), (240, 10), (900, 10)], 0, 1000, 40)[0] == "never_warm"
+
+
+def test_gpu_never_warm_needs_a_sample_at_the_deadline(monitor):  # noqa: F811
+    judge = monitor._modules["util"].gpu_warm_judgement
+    assert judge([(0, 3), (600, 3), (899, 3)], 0, 1000, 40)[0] == "wait"       # metrics lag: nothing from the deadline yet
+    assert judge([(0, 3), (600, 3), (900, 3)], 0, 1000, 40)[0] == "never_warm"
+
+
+@pytest.mark.parametrize("age,fails,stopped", [(12, 2, False), (12, 3, True), (9, 3, False)])
+def test_gpu_three_failed_history_queries_use_the_flag_window_stop(env, age, fails, stopped):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)                   # seen warm: the never-warm deadline does not apply
+    run_pass(env)
+    short_flag(env, age)
+    env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    for _ in range(fails):
+        run_pass(env)
+    task = env.m.task_load(env.name)
+    assert (task["stages"][0]["state"] == "failed") is stopped
+    assert sum("GPU history query failed for" in str(e) for e in task["events"]) == fails
+
+
+def test_gpu_a_readable_query_resets_the_failure_count(env):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)
+    query = env.m.thanos_query
+    for q in (lambda q: failed(), lambda q: failed(), query, lambda q: failed(), lambda q: failed()):
+        env.patch.setattr(env.m, "thanos_query", q)
+        run_pass(env)
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "running"
+
+
+@pytest.mark.parametrize("age,series,stopped", [
+    (9, lambda t: 95 if t <= 120 else 3, False),               # warm then idle, still inside the 10-minute grace
+    (10, lambda t: 95 if t <= 120 else 3, True),
+    (70, lambda t: 95 if t < 3600 else 3, True),               # whole-life mean stays high; the last 10 minutes are idle
+])
+def test_gpu_idle_is_the_last_ten_minutes_after_the_grace(env, age, series, stopped):
+    short_flag(env, age, series=series)
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+@pytest.mark.parametrize("age,warm,stopped", [(14, False, False), (15, False, True), (30, True, False)])
+def test_gpu_failed_history_query_is_not_no_samples(env, age, warm, stopped):
+    failed = env.m._modules["cluster"].QueryFailed
+    if warm:                                                   # one readable pass sees it warm
+        short_flag(env, 12, series=lambda t: 95)
+        run_pass(env)
+    short_flag(env, age)
+    env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+@pytest.mark.parametrize("empty_passes,stopped", [(1, False), (2, False), (3, True)])
+def test_gpu_empty_history_for_a_pod_seen_warm_is_a_failed_read(env, empty_passes, stopped):
+    """27 December 2026, a real pod: warm on one pass, an empty answer on a later one, stopped at once on the window mean."""
+    short_flag(env, 12, series=lambda t: 95)
+    run_pass(env)                                              # one readable pass sees it warm
+    short_flag(env, 38)
+    env.patch.setattr(env.m, "thanos_query", lambda q: [])
+    for _ in range(empty_passes):
+        run_pass(env)
+    task = env.m.task_load(env.name)
+    assert (task["stages"][0]["state"] == "failed") is stopped
+    assert sum("GPU history query failed for" in str(e) for e in task["events"]) == empty_passes
+
+
+@pytest.mark.parametrize("gap,stopped", [(1700, True), (1900, False)])
+def test_gpu_query_failures_over_30_minutes_apart_are_not_consecutive(env, gap, stopped):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)
+    run_pass(env)
+    env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+    run_pass(env)
+    run_pass(env)
+    env.m.task_txn(env.name, lambda t: t["stages"][0]["gpu_query_failures"][POD].update(ts=env.m.now() - gap))
+    run_pass(env)
+    assert (env.m.task_load(env.name)["stages"][0]["state"] == "failed") is stopped
+
+
+def test_gpu_another_pods_readable_query_keeps_the_failure_count(env):
+    failed = env.m._modules["cluster"].QueryFailed
+    short_flag(env, 12, series=lambda t: 95)                   # both seen warm
+    query = env.m.thanos_query
+    other = POD + "-b"
+    line = "LOW %s gpu 0%% (gpu 0, A100)" % POD
+    run_pass(env)
+    act = env.m._modules["util"].gpu_flag_action
+    for i in range(3):
+        env.patch.setattr(env.m, "thanos_query", lambda q: failed())
+        act(env.name, "a", POD, line)
+        if i < 2:
+            env.patch.setattr(env.m, "thanos_query", query)
+            act(env.name, "a", other, line)
+    assert env.m.task_load(env.name)["stages"][0]["state"] == "failed"

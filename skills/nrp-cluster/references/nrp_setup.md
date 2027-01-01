@@ -2,7 +2,7 @@
 
 Use the upstream `nrp` skill's Access, Usage policies, GPUs, and Storage
 sections for cluster setup, OIDC troubleshooting, GPU selection, and Ceph
-configuration. See the [fallback digest](nrp_rules_digest.md) if unavailable.
+configuration.
 
 Use context `nautilus`, namespace `braingeneers`, and Job names matching
 `<user>-<purpose>`, where `<user>` is your NRP username (for example,

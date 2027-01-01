@@ -159,6 +159,37 @@ def _gpu_runtime(pods, name):
     return max(0, state.now() - max(gpu_starts)) if gpu_starts else None
 
 
+WARM_PCT, WARM_SAMPLES, NEVER_WARM_S, POST_WARM_S, IDLE_WINDOW_S = 80, 3, 900, 180, 600
+QUERY_FAILS = 3             # consecutive failed history queries before the old flag-window stop applies
+QUERY_FAIL_GAP_S = 1800     # failures further apart than this are not consecutive
+
+
+def gpu_warm_judgement(samples, start, now, floor_pct, limit_s=NEVER_WARM_S):
+    """One GPU's [(ts, percent)] since its container started -> (verdict, warmup seconds, post-warm mean of the last 10 minutes).
+    Warmup ends at the first of 3 consecutive samples at 80% or more. Verdicts: wait, healthy, idle, never_warm.
+    never_warm needs a sample at or after the deadline: metrics lag, so an older history says nothing about it yet."""
+    samples = sorted((ts, v) for ts, v in samples if ts >= start)
+    run = []
+    for i, (ts, v) in enumerate(samples):
+        if v < WARM_PCT:
+            run = []
+            continue
+        run.append(i)
+        first = samples[run[0]][0]
+        if first - start > limit_s:
+            break
+        if len(run) >= WARM_SAMPLES:
+            post = samples[run[0]:]
+            last = [x for at, x in post if at >= samples[-1][0] - IDLE_WINDOW_S]
+            mean = sum(last) / len(last)
+            if post[-1][0] - first < POST_WARM_S:
+                return "wait", first - start, None
+            return "idle" if mean < floor_pct else "healthy", first - start, mean
+    if not samples or samples[-1][0] - start < limit_s or (run and samples[run[0]][0] - start <= limit_s):
+        return "wait", None, None                            # no telemetry is not evidence of an idle GPU
+    return "never_warm", None, None
+
+
 def gpu_flag_action(n, sid, pod, line):
     """Handle a measured GPU flag. Return False for observations without a usable measurement."""
     from . import cluster as _m_cluster
@@ -181,19 +212,75 @@ def gpu_flag_action(n, sid, pod, line):
     if stage["state"] != "running":
         return True
     age = _gpu_runtime(_m_cluster.job_pods(t["namespace"], stage["job"]), pod)
-    ramp_up = 60 * _m_config.gpu_ramp_up_minutes()
-    if age is None or age < ramp_up:
+    never_warm = max(NEVER_WARM_S, 60 * _m_config.gpu_ramp_up_minutes())
+    verdict, warmup, post_mean = "wait", None, None
+    grace = 60 * _m_config.gpu_ramp_up_minutes()                        # no stop is ever earlier than this
+    if age is not None:
+        now = _m_state.now()
+        rows = _m_cluster.thanos_query('DCGM_FI_DEV_GPU_UTIL{namespace=%s,pod=%s}[%ds]' % (json.dumps(t["namespace"]), json.dumps(pod), int(age) + 60))
+        warm = pod in (stage.get("gpu_warm_pods") or [])
+        if warm and not isinstance(rows, _m_cluster.QueryFailed) and not any(float(ts) >= now - age for r in rows for ts, _ in r.get("values", [])):
+            rows = _m_cluster.QueryFailed()                             # a pod already seen warm has a history: an empty answer is a failed read
+        judged = [gpu_warm_judgement([(float(ts), float(v)) for ts, v in r.get("values", [])], now - age, now,
+                                     100 * _m_config.gpu_floor(), never_warm) for r in rows]
+        if any(j[1] is not None for j in judged) and not warm:          # remembered for a later pass whose history query fails
+            _m_state.task_txn(n, lambda cur: _m_state.tstage(cur, sid).setdefault("gpu_warm_pods", []).append(pod))
+        for wanted in ("idle", "never_warm", "wait", "healthy"):            # any GPU that fails stops the pod
+            found = next((j for j in judged if j[0] == wanted), None)
+            if found:
+                verdict, warmup, post_mean = found
+                break
+        # No sample history at all: decide as before warmup judging, on the flag's window mean after the ramp-up.
+        failed = isinstance(rows, _m_cluster.QueryFailed)
+        fails = 0
+
+        def count_failures(cur):
+            nonlocal fails
+            stage_ = _m_state.tstage(cur, sid)
+            if not failed:                                  # a readable history ends only this pod's run of failures
+                stage_.get("gpu_query_failures", {}).pop(pod, None)
+                return
+            seen = stage_.setdefault("gpu_query_failures", {})
+            last, now_ = seen.get(pod), _m_state.now()
+            fails = last["n"] + 1 if isinstance(last, dict) and now_ - last["ts"] <= QUERY_FAIL_GAP_S else 1
+            seen[pod] = {"n": fails, "ts": now_}
+            _m_state.tev(cur, "GPU history query failed for %s (%d in a row)" % (pod, fails))
+        if failed or stage.get("gpu_query_failures"):
+            _m_state.task_txn(n, count_failures)
+        if failed:                    # skip and retry, unless never seen warm by the deadline or the query keeps failing
+            verdict = "unread" if age >= never_warm and not warm else "wait"
+            if verdict == "wait" and fails >= QUERY_FAILS and age >= grace:
+                verdict = "query_failed"
+        elif age >= grace and not any(float(ts) >= now - age for r in rows for ts, _ in r.get("values", [])):
+            verdict = "no_samples"
+        if verdict == "idle" and age < grace:
+            verdict = "wait"
+    if verdict in ("wait", "healthy"):
         def log_wait(cur):
             seen = _m_state.tstage(cur, sid).setdefault("gpu_ramp_up_logged", [])
             if pod not in seen:
                 seen.append(pod)
                 age_text = "GPU container start unknown" if age is None else "GPU container running %.2fm" % (age / 60)
-                _m_state.tev(cur, "GPU ramp-up wait for %s (%s, %gm required): %s" % (pod, age_text, ramp_up / 60, line))
+                _m_state.tev(cur, "GPU ramp-up wait for %s (%s, %s; warmup deadline %gm): %s" % (pod, age_text, verdict, never_warm / 60, line))
         _m_state.task_txn(n, log_wait)
         return True
 
     cpu = next((value + "%" for key, _, _, value, _ in _m_state.FLAG_RES.findall(line) if key == "cpu"), "unreported")
     evidence = "pod %s after %.3gm GPU container runtime: GPU %s%% (%s), CPU %s" % (pod, age / 60, pct, model, cpu)
+    if verdict == "idle":
+        evidence += "; warmup %.0f s, post-warm GPU mean %.0f%% over the last 10 minutes at most (floor %.0f%%)" % (warmup, post_mean, 100 * _m_config.gpu_floor())
+    elif verdict == "no_samples":
+        evidence += "; no GPU sample history, stopped on the window mean"
+    elif verdict == "query_failed":
+        evidence += "; GPU history query failed %d passes in a row, stopped on the window mean" % fails
+    elif verdict == "unread":
+        evidence += "; GPU history query failed and the pod was never seen warm by %.0f s" % never_warm
+    else:
+        evidence += "; warmup not reached in %.0f s (no sustained GPU >= %d%%), post-warm mean none" % (age, WARM_PCT)
+    sel = '{namespace=%s,pod=%s}[%ds]' % (json.dumps(t["namespace"]), json.dumps(pod), int(age) + 60)
+    rows = _m_cluster.thanos_query("sum(increase(container_cpu_cfs_throttled_periods_total%s)) / sum(increase(container_cpu_cfs_periods_total%s))" % (sel, sel))
+    share = float(rows[0]["value"][1]) if rows and "value" in rows[0] else None
+    evidence += "; CPU throttled periods " + ("%.0f%%" % (100 * share) if share is not None and 0 <= share <= 1 else "unknown")
     logs = None
     try:
         saved = _m_stage_jobs.save_task_logs(t, stage, "NRP GPU safety stop: " + evidence)
@@ -207,8 +294,7 @@ def gpu_flag_action(n, sid, pod, line):
             error = "delete exited %s" % result.returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
         error = str(exc)
-    detail = ("NRP GPU safety stop for Job %s: %s. Redesign with a CPU staging stage or prefetch, batching, "
-              "several items per pod, or drop the GPU." % (stage["job"], evidence))
+    detail = "NRP GPU safety stop for Job %s: %s." % (stage["job"], evidence)
     if error:
         detail = "GPU safety stop DELETE FAILED (%s); stop Job now. " % error[:120] + detail
     else:
@@ -254,6 +340,12 @@ def task_pod_flag(st, n, sid, pod, kind, line):
         return
     rule = flag_rule(line)
     if rule == "lab":
+        sized = _m_state.tstage(_m_state.task_load(n), sid)
+        if sized.get("cpu_rule") or (sized.get("sizing_applied") or {}).get("cpu"):      # CPU request from cpu_sizing: no lab CPU flag
+            line = re.sub(r"\bcpu [\d.]+/[\d.]+ \(\d+%\)(, )?", "", line)
+            if not re.search(r"\b(mem|gpu) ", line):
+                st["strikes"].pop(pod, None)
+                return
         current_task = _m_state.task_load(n)
         shadow_utilization(current_task, _m_state.tstage(current_task, sid), pod, line, "legacy utilization review")
     if rule == "lab" and active_waiver(_m_state.task_load(n), sid):               # the owner-side lab floor only, and the fix agent showed the Job is healthy
@@ -420,6 +512,21 @@ def canary_stop_plan(t, s, pod):
         return None, "peak evidence unavailable (%s: %s); no restart was attempted" % (type(exc).__name__, str(exc)[:120])
 
 
+def exempt_cpu_block(t, s, containers, sizes, since):
+    """Why an exempt-size restart may not lower CPU under the peak rule (the new limit must reach peak x 1.10), or None."""
+    for c in containers:
+        new, res = sizes[c["name"]], c.get("resources", {})
+        if not any(_m_sizing.cpu_quantity(new[key]) < _m_sizing.cpu_quantity((res.get(kind) or {}).get("cpu") or "0")
+                   for key, kind in (("cpu", "requests"), ("cpu_limit", "limits"))):
+            continue
+        peak = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], c["name"], since, _m_sizing.known_pod_names(t, s))
+        if peak is None:
+            return "CPU not lowered: no measured peak"
+        if round(peak * _m_sizing.CPU_PEAK_HEADROOM, 6) > _m_sizing.cpu_quantity(new["cpu_limit"]):
+            return "CPU not lowered: measured peak %.3g cores needs a limit above %s" % (peak, new["cpu_limit"])
+    return None
+
+
 def utilization_band_action(n, sid, pod, line, scheduled=False):
     """An NRP band flag always has a bounded lifetime, even for watch-only tasks."""
     from . import stage_jobs as _m_stage_jobs
@@ -479,6 +586,11 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
         # stopped as before and the coordinator gets the numbers and the way out (nothing restarts smaller).
         exempt_sizes, canary_note = canary_stop_plan(t, s, pod)
         if exempt_sizes:
+            containers = _m_task_registry.manifest_doc(s["manifest"])["spec"]["template"]["spec"]["containers"]
+            blocked = exempt_cpu_block(t, s, containers, exempt_sizes, s.get("submitted", first))
+            if blocked:
+                exempt_sizes, canary_note = None, canary_note + "; " + blocked
+        if exempt_sizes:
             ok, why = _m_stage_jobs.utilization_restart(n, sid, container_resources=exempt_sizes)
             if ok:
                 _m_state.task_txn(n, lambda cur: _m_state.tev(
@@ -512,7 +624,12 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     evidence = _m_sizing.memory_low_evidence(t, s, pod)
     fleet = _m_sizing.pod_count(doc)
     mean_cpu = _m_sizing.thanos_mean_cpu(t["namespace"], s["job"], cs[0]["name"], s.get("submitted", first))
-    cpu, cpu_limit = _m_sizing.cpu_request(mean_cpu, fleet) or (None, None)
+    def band_cpu(c, mean):
+        peak = _m_sizing.thanos_peak_cpu(t["namespace"], s["job"], c["name"], s.get("submitted", first), _m_sizing.known_pod_names(t, s))
+        res = c.get("resources", {})
+        return None if mean is None else _m_sizing.cpu_sizing(mean, peak, tuple(res.get(k, {}).get("cpu") for k in ("requests", "limits")), fleet)
+    cpu_info = {cs[0]["name"]: band_cpu(cs[0], mean_cpu)}
+    cpu, cpu_limit = [(cpu_info[cs[0]["name"]] or {}).get(k) for k in ("request", "limit")]
     right, right_limit = evidence["right_gi"], evidence["right_limit_gi"]
     mem = "%dMi" % round(right * 1024) if right is not None else None
     mem_limit = "%dMi" % round(right_limit * 1024) if right_limit is not None else None
@@ -534,7 +651,8 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
         peak = _m_sizing.thanos_peak_mem(t["namespace"], s["job"], c["name"], s.get("submitted", first))
         oom = max(s.get("oom_limits_gi", []) or [0]) * 2**30
         cmean = _m_sizing.thanos_mean_cpu(t["namespace"], s["job"], c["name"], s.get("submitted", first))
-        ccpu, ccpu_limit = _m_sizing.cpu_request(cmean, fleet) or (None, None)
+        cpu_info[c["name"]] = band_cpu(c, cmean)
+        ccpu, ccpu_limit = [(cpu_info[c["name"]] or {}).get(k) for k in ("request", "limit")]
         cmem = cmem_limit = None
         if peak is not None or oom:
             cmem_mib, cmem_limit_mib = _m_sizing.memory_sizing(peak or 0, fleet, math.ceil(oom * _m_state.OOM_FACTOR) if oom else 0)
@@ -548,9 +666,45 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     canary = bool(s.get("sizing_canary"))
     if canary:       # a canary is never resized from its evidence: exempt size when its peak fits there, else the coordinator decides
         exempt_sizes, canary_text = _m_sizing.canary_exempt_plan(doc, floors)
+        blocked = exempt_sizes and exempt_cpu_block(t, s, cs, exempt_sizes, s.get("submitted", first))
+        if blocked:
+            exempt_sizes, canary_text = None, canary_text + "; " + blocked
         details += "; sizing canary: " + canary_text
         sizes = exempt_sizes or sizes
         may_restart = bool(exempt_sizes) and not s.get("coordinator_sized")
+    cpu_note = "; ".join("%s %s" % (name, _m_sizing.cpu_text(c)) for name, c in cpu_info.items() if c)
+    details += "; " + cpu_note
+    if not canary and any(c and c["needs_coordinator"] for c in cpu_info.values()):
+        may_restart = False
+    if may_restart and not canary and not s.get("sizing_applied"):     # a canary's exempt size ends NRP's checks: allowed
+        # A low-CPU flag is answered only by a lower CPU request (or growth something needs): else the restart only resets the clock.
+        low = next(((float(use), float(req)) for key, use, req, _, _ in _m_state.FLAG_RES.findall(line)     
+                    if key == "cpu" and float(use) < _m_config.util_policy().get("cpu_band", [.2, 1.5])[0] * float(req)), None)
+        rss = re.search(r"\brss [\d.]+Gi (\d+)%", line)           # memory is judged on the lower of working set and RSS
+        memory_low = any(key == "mem" and min(int(pct), int(rss.group(1)) if rss else int(pct))
+                         <= 100 * _m_config.util_policy().get("memory_band", [.2, 1.5])[0]    # printed rounded: 19.6% shows as 20%
+                         for key, _, _, pct, _ in _m_state.FLAG_RES.findall(line))
+        live = {c["name"]: c for c in _m_stage_jobs.submitted_size(s)}       # exact values, not the line's two decimals
+        def change(name, kind, key):                                          # proposed minus submitted; None when not comparable
+            new = sizes[name][key if kind == "requests" else key + "_limit"]
+            old = live.get(name, {}).get(kind, {}).get(key)
+            read = _m_sizing.cpu_quantity if key == "cpu" else _m_sizing.mem_bytes
+            if not (new and old):
+                return None
+            try:
+                return read(new) - read(old)
+            except (ValueError, TypeError):                                   # unreadable: counts as growth, so the old path runs
+                return float("inf")
+        memory = [(kind, change(name, kind, "memory")) for name in sizes for kind in ("requests", "limits")]
+        cpu_changes = [change(name, "requests", "cpu") for name in sizes]
+        grows = any((d or 0) > 0 for _, d in memory) or sum(d or 0 for d in cpu_changes) > 1e-9
+        memory_cut = memory_low and any(kind == "requests" and (d or 0) < 0 for kind, d in memory)   # flagged memory that shrinks
+        lower = None in cpu_changes or sum(cpu_changes) < -1e-9
+        if low and not grows and not memory_cut and not lower:
+            may_restart = False
+            info = cpu_info[cs[0]["name"]] or {}
+            details = "Low-CPU flag, not restarted (no lower CPU request): request %g, last-10-minute use %g, peak %s, cap %s cores. %s" % (
+                sum(_m_sizing.cpu_quantity(c["requests"].get("cpu", "0")) for c in live.values()), low[0], "unknown" if info.get("peak") is None else "%g" % info["peak"], info.get("cap", "unknown"), details)
     shadow_utilization(t, s, pod, line, "legacy resize/restart" if may_restart else "coordinator review")
     live_resources = {c["name"]: c.get("resources", {}) for c in cs}
     proposed_resources = {name: {k: {field: values.get(field if k == "requests" else field + "_limit") for field in ("cpu", "memory")
@@ -571,7 +725,10 @@ def utilization_band_action(n, sid, pod, line, scheduled=False):
     if may_restart and not sizing_health.breaker_active():
 
         ok, why = _m_stage_jobs.utilization_restart(n, sid, container_resources=sizes)
-        if ok: return
+        if ok:
+            if not canary:
+                _m_state.task_txn(n, lambda cur: (_m_state.tstage(cur, sid).update(cpu_rule=True), _m_state.tev(cur, "restart sizing: " + cpu_note))[0])
+            return
         details += "; restart failed: " + why
     if not s.get("nrp_woken"):
         try:

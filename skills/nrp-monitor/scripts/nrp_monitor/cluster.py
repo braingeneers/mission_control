@@ -387,14 +387,18 @@ def block_should_reapply(n):
     return changed
 
 
+class QueryFailed(list):
+    """An empty result because the query failed, not because there are no samples."""
+
+
 def thanos_query(expr):
     try:
         with urllib.request.urlopen(_m_state.THANOS_URL + "?" + urllib.parse.urlencode({"query": expr}), timeout=60) as r:
             d = json.load(r)
-        return d["data"]["result"] if d.get("status") == "success" else []
+        return d["data"]["result"] if d.get("status") == "success" else QueryFailed()
     except Exception as e:
         _m_state.log("tier0: thanos query failed: %s" % type(e).__name__)
-        return []
+        return QueryFailed()
 
 
 def bad_nodes(gpu=None):

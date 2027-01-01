@@ -49,22 +49,20 @@ read from its tag).
 
 ## Running task observations
 
-**Measured GPU flags (`rule=gpu`) trigger an automatic safety stop.** For a registered running stage, the monitor records one
-ramp-up event per flagged pod during the first 10 minutes of GPU container runtime. The clock starts at the latest
-current running.startedAt among containers requesting or limiting nvidia.com/gpu. Image pulls and init time are excluded.
-Missing start evidence defers this stop until the next check. Stuck-pod checks and long-window alarms remain separate. Set `gpu_ramp_up_minutes` in `config.json` or
-`NRP_MONITOR_GPU_RAMP_UP_MINUTES` to raise the ramp-up to at most 20 minutes. At or after that age, the monitor saves logs and
-descriptions, deletes the owned Job (including for watch-only tasks), records a util/gpu failure, and wakes the coordinator once
-with GPU %, pod age, GPU model and CPU % when reported. Redesign with CPU staging or prefetch, batching, several items per pod,
-or a CPU-only request. A retry with the same manifest and shipped code is refused. Progress, time left and resumability have no
-effect on the stop, and the stop bypasses the judge, fixer and waiver. Flags without a measured DCGM reading remain observations
-and cannot authorize deletion. The 1 h warning and 90 min stop remain backstops for jobs that alternate phases.
+**Measured GPU flags (`rule=gpu`) trigger an automatic safety stop** for a registered running stage, judged on the DCGM
+samples since GPU container start (the latest running.startedAt among GPU containers). Warmup ends at the first of 3 consecutive
+samples at 80% or more (2 samples when they span 2 minutes). A warm pod needs 3 minutes of post-warm samples and is stopped when
+their mean is under NRP's floor. A pod not warm by 15 minutes (`gpu_ramp_up_minutes` can raise this to 20) is stopped, once a sample from that time or later shows it. Without a
+GPU start time the monitor waits; with no sample history, or after 3 consecutive failed history queries, it stops on the flag's window mean after `gpu_ramp_up_minutes`. The stop saves logs, deletes the owned Job (watch-only tasks too), records util/gpu
+and wakes the coordinator once with GPU %, model, CPU %, warmup seconds, post-warm mean and CPU throttling when known. A retry
+with the same manifest and shipped code is refused. The stop bypasses the judge, fixer and waiver. Flags without a measured DCGM
+reading remain observations. The 1 h warning and 90 min stop remain backstops for jobs that alternate phases.
 
 An NRP CPU or memory band flag (`rule=nrp`, LOW or HIGH) waits through pod ramp-up:
 25% of measured stage runtime, capped at 15 minutes, or 10 minutes without measured history.
 Age comes from the flag line (pod start time); an unknown age is treated as past ramp-up. During ramp-up there is no stop, restart, wake or grace timer;
 one event per pod records the wait. After ramp-up the flag requires action. A resumable
-stage with RSS (program memory) and CPU measurements is resized by the sizing rule (`sizing.memory_sizing`: limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2; CPU request = measured mean cores) and restarted without
+stage with RSS (program memory) and CPU measurements is resized by the sizing rule (`sizing.memory_sizing`: limit = max(1.15 x P, P + 300 MiB), request = limit / 1.2; CPU request = the CPU rule under "Sizing and the lab 40% floor") and restarted without
 failure or retry use. Otherwise the coordinator is woken once with mean, peak, current and
 proposed requests and a grace deadline; a spiky workload gets a smaller-shard/resumability warning.
 An NRP review cannot close with “no change”. Lab-only observations retain judge/fixer review.
@@ -107,7 +105,10 @@ image) supersedes it. An OOM on a record-sized stage allows one raised retry; th
 ## Sizing and the lab 40% floor
 
 Sizes come from one script and one record (nrp-cluster SKILL, "Sizing"): `limit = max(1.15 x P, P + 300 MiB)` with P the largest
-anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs), CPU request = measured mean cores. The monitor's submit path
+anon+shmem peak, `request = limit / 1.2` (equal from 100 pods/Jobs). CPU limit is at least measured peak x 1.10; the request is the smallest whole number
+of cores whose limit (1.2 x, equal from 100) reaches that, never below the mean rounded up to 0.1 core; with no measured peak the manifest's request and limit are kept as submitted. A CPU request above
+max(1 core, mean / 0.20) is not lowered: the record is held for the coordinator. The lab 40% floor does not apply to such a CPU
+request. Replay a saved record offline, from `scripts/`: `python3 -m nrp_monitor.sizing RECORD.json --peak CORES`. The monitor's submit path
 applies the record (`stage.sizing_applied`), locks the size (`coordinator_sized`) and refuses a fan-out without a passing record
 (`SIZING HOLD`, one `sizing-hold` digest row; the stage stays pending, nothing is deleted). `nrp-monitor task sizing-gate NAME STAGE`
 shows the decision without changing state (`--stage-json FILE...` previews draft stages, or a whole TASK.json, for a task that is not registered yet). The record is written and
@@ -117,7 +118,7 @@ record). Stages that share one `sizing.record` are one fan-out for the gate, wav
 requirement (the ledger caps still apply) until `sizing_grandfather_until` (`config.json`, `YYYY-MM-DD`, default 2026-12-17). After that date any new
 submit of a fan-out needs a record; running Jobs are never touched. The digest's "Sizing gate" section says how many tasks are still grandfathered.
 
-Rules for a running pod under the lab floor (CPU/memory only, never the GPU floor): under 40% for more than 30 minutes after ramp-up,
+Rules for a running pod under the lab floor (CPU/memory only, never the GPU floor; no CPU rule for a CPU request sized as above): under 40% for more than 30 minutes after ramp-up,
 one automatic restart at the record size per stage per commit when the stage is resumable; if fewer than 30 minutes remain, let it
 finish; otherwise stop it and block the stage for redesign. A second flag invalidates the record. A restart needs a size at least 20%
 different that comes from a record; otherwise the stage stops once, the coordinator is woken once with the feasibility verdict, and
